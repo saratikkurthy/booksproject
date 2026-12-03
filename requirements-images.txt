@@ -1,0 +1,6 @@
+# Local image generation only (Stable Diffusion via diffusers, MPS on Apple Silicon)
+diffusers>=0.30
+torch
+transformers
+accelerate
+safetensors

@@ -1,0 +1,242 @@
+"""PDF rendering, scan preprocessing and Tesseract OCR.
+
+PyMuPDF renders at 300 DPI; digital PDFs with a real text layer skip OCR.
+Preprocessing is deliberately conservative: grayscale, contrast, light
+denoise, margin crop, optional OpenCV deskew, and two-page-spread splitting.
+Aggressive binarisation destroys Devanagari conjuncts, so we do not do it.
+"""
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def parse_page_range(spec: str | None, total: int) -> list[int]:
+    """'1-2' / '1-5,9' -> sorted 1-based page numbers within the book."""
+    if not spec:
+        return list(range(1, total + 1))
+    pages: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if end < start:
+                raise ValueError(f"Invalid page range {part!r}")
+            pages.update(range(start, end + 1))
+        else:
+            pages.add(int(part))
+    bad = [p for p in pages if p < 1 or p > total]
+    if bad:
+        raise ValueError(f"Pages {sorted(bad)} are outside the PDF (1-{total})")
+    return sorted(pages)
+
+
+def _fitz():
+    try:
+        import fitz  # PyMuPDF
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyMuPDF is required: pip install PyMuPDF"
+        ) from exc
+    return fitz
+
+
+def pdf_page_count(path: Path) -> int:
+    fitz = _fitz()
+    with fitz.open(path) as doc:
+        return doc.page_count
+
+
+def digital_text(path: Path, page_no: int) -> str:
+    """Embedded text for a page, or '' if it is a scanned image page."""
+    fitz = _fitz()
+    with fitz.open(path) as doc:
+        text = doc[page_no - 1].get_text("text") or ""
+    # A scanned page sometimes carries a junk OCR layer of a few characters.
+    devanagari = len(re.findall(r"[\u0900-\u097f]", text))
+    return text if devanagari >= 40 else ""
+
+
+def render_page(path: Path, page_no: int, dpi: int):
+    """Render one page to a PIL Image at the requested DPI."""
+    fitz = _fitz()
+    from PIL import Image
+
+    zoom = dpi / 72.0
+    with fitz.open(path) as doc:
+        pix = doc[page_no - 1].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+def _deskew(image):
+    """Best-effort deskew with OpenCV if installed; otherwise unchanged."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return image
+    gray = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    coords = cv2.findNonZero(binary)
+    if coords is None or len(coords) < 500:
+        return image
+    angle = cv2.minAreaRect(coords)[-1]
+    if angle < -45:
+        angle = 90 + angle
+    if abs(angle) < 0.3 or abs(angle) > 15:
+        return image
+    return image.rotate(angle, resample=2, expand=False, fillcolor="white")
+
+
+def _auto_crop(image):
+    from PIL import ImageOps
+
+    gray = ImageOps.grayscale(image)
+    # Bounding box of ink (inverted), with a safety margin.
+    bbox = ImageOps.invert(gray.point(lambda p: 255 if p > 200 else 0)).getbbox()
+    if not bbox:
+        return image
+    margin = 24
+    left = max(0, bbox[0] - margin)
+    upper = max(0, bbox[1] - margin)
+    right = min(image.width, bbox[2] + margin)
+    lower = min(image.height, bbox[3] + margin)
+    if (right - left) * (lower - upper) < 0.4 * image.width * image.height:
+        return image  # crop looks wrong; keep the page
+    return image.crop((left, upper, right, lower))
+
+
+def _split_spread(image):
+    """Split at the emptiest column near the centre gutter."""
+    from PIL import ImageOps
+
+    gray = ImageOps.grayscale(image)
+    w, h = gray.size
+    lo, hi = int(w * 0.40), int(w * 0.60)
+    # Column ink counts on a downscaled copy for speed on 300-DPI pages.
+    small = gray.resize((w // 4 or 1, h // 4 or 1))
+    pixels = small.load()
+    best_x, best_ink = w // 2, None
+    for x in range(lo // 4, max(lo // 4 + 1, hi // 4)):
+        ink = sum(1 for y in range(small.height) if pixels[x, y] < 80)
+        if best_ink is None or ink < best_ink:
+            best_ink, best_x = ink, x * 4
+    return [image.crop((0, 0, best_x, h)), image.crop((best_x, 0, w, h))]
+
+
+def _crop_to_bright_page(image):
+    """Crop a small bright book page out of a black scanner background."""
+    from PIL import ImageOps
+
+    gray = ImageOps.grayscale(image)
+    bbox = gray.point(lambda p: 255 if p > 180 else 0).getbbox()
+    if not bbox:
+        return image
+    area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+    fraction = area / max(1, image.width * image.height)
+    if fraction < 0.02 or fraction > 0.90:
+        return image
+    margin = 16
+    return image.crop((
+        max(0, bbox[0] - margin), max(0, bbox[1] - margin),
+        min(image.width, bbox[2] + margin),
+        min(image.height, bbox[3] + margin),
+    ))
+
+
+def _normalize_polarity(image):
+    """Invert white-on-black scans; Tesseract expects black on white."""
+    from PIL import ImageOps
+
+    gray = ImageOps.grayscale(image)
+    histogram = gray.histogram()
+    total = max(1, image.width * image.height)
+    # Gray paper (mean ~113 in the Gita scan) is not white-on-black.
+    # Only invert when most of the page is truly near-black.
+    dark_fraction = sum(histogram[:50]) / total
+    if dark_fraction > 0.5:
+        return ImageOps.invert(image.convert("RGB"))
+    return image
+
+
+def _contrast_normalize(gray):
+    """Stretch gray paper to white while keeping black text black.
+
+    The median pixel is the paper colour. (Otsu thresholding fails here:
+    bright highlights can pull the threshold above the gray paper and
+    map the whole page to black.)
+    """
+    histogram = gray.histogram()
+    total = max(1, gray.width * gray.height)
+    cumulative = 0
+    median = 255
+    for i, count in enumerate(histogram):
+        cumulative += count
+        if cumulative >= total / 2:
+            median = i
+            break
+    low = max(0, median - 50)
+    high = min(255, median + 15)
+    if high <= low:
+        return gray
+    return gray.point(
+        lambda p: 0 if p <= low else 255 if p >= high
+        else int((p - low) * 255 / (high - low)))
+
+
+def preprocess(image, split_spreads: str = "auto", enabled: bool = True):
+    """Return a list of page images (1, or 2 for a spread)."""
+    from PIL import ImageFilter, ImageOps
+
+    image = _normalize_polarity(_crop_to_bright_page(image))
+    is_spread = image.width > image.height * 1.25
+    if not enabled:
+        if split_spreads == "always" or (split_spreads == "auto" and is_spread):
+            return _split_spread(image)
+        return [image]
+    image = _deskew(image)
+    parts = [image]
+    if split_spreads == "always" or (split_spreads == "auto" and is_spread):
+        parts = _split_spread(image)
+    out = []
+    for part in parts:
+        part = ImageOps.grayscale(part)
+        part = _contrast_normalize(part)
+        part = part.filter(ImageFilter.MedianFilter(size=3))  # light denoise
+        part = _auto_crop(part.convert("RGB"))
+        out.append(part)
+    return out
+
+
+def devanagari_count(text: str) -> int:
+    return len(re.findall(r"[\u0900-\u097f]", text or ""))
+
+
+def ocr_image(image, langs: str = "san+hin", psm: int = 6) -> str:
+    """OCR one image with the local Tesseract CLI (san+hin packs)."""
+    import io
+
+    tesseract = shutil.which("tesseract")
+    if not tesseract:
+        raise RuntimeError(
+            "tesseract not found. On macOS: brew install tesseract tesseract-lang"
+        )
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    proc = subprocess.run(
+        [tesseract, "stdin", "stdout", "-l", langs, "--psm", str(psm)],
+        input=buf.getvalue(),
+        capture_output=True,
+        timeout=600,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"tesseract failed ({proc.returncode}): "
+            + proc.stderr.decode("utf-8", "replace")[:500]
+        )
+    return proc.stdout.decode("utf-8", "replace")

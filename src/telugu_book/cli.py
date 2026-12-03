@@ -1,0 +1,140 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .check_setup import print_checks, run_checks
+from .config import Config
+from .pipeline import run_pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="telugu-book",
+        description=(
+            "Fully local Sanskrit/Hindi scanned PDF -> Telugu book "
+            "(Telugu lipi, pratipadartha, tatparyam, longer summary, images; "
+            "DOCX + PDF with clickable TOC; checkpoint/resume). No cloud APIs."
+        ),
+    )
+    p.add_argument("input_pdf", nargs="?", type=Path, help="Scanned (or digital) Devanagari PDF")
+    p.add_argument("--web", action="store_true",
+                   help="Start the local web interface + chatbot (all progress in browser)")
+    p.add_argument("--host", default="127.0.0.1", help="Web UI bind address")
+    p.add_argument("--port", type=int, default=8765, help="Web UI port")
+    p.add_argument("--web-data-dir", type=Path, default=Path("web-data"),
+                   help="Web UI jobs/outputs folder")
+    p.add_argument("--check", action="store_true",
+                   help="Verify packages, tesseract san+hin, fonts, LibreOffice, local model; fail fast")
+    p.add_argument("--ocr-only", action="store_true",
+                   help="OCR + save raw text only, no LLM calls (judge OCR quality first)")
+    p.add_argument("--sample", action="store_true",
+                   help="Sample-first gate: pages 1-5 unless --pages is given")
+    p.add_argument("--pages", help='Page range, e.g. "1-2" for a trial or "1-5,9"')
+    p.add_argument("--output-dir", type=Path, default=Path("output"))
+    p.add_argument("--output-name", default="telugu-book")
+    p.add_argument("--title", help="Book title (default: input file name)")
+    p.add_argument("--dpi", type=int, default=300)
+    p.add_argument("--ocr-langs", default="san+hin")
+    p.add_argument("--no-ocr", dest="ocr", action="store_false",
+                   help="Digital PDFs only: never OCR")
+    p.add_argument("--no-ocr-correction", dest="ocr_correction", action="store_false",
+                   help="Skip the local-LLM OCR correction pass")
+    p.add_argument("--no-preprocess", dest="preprocess", action="store_false")
+    p.add_argument("--split-spreads", choices=["auto", "always", "never"], default="auto")
+    p.add_argument("--llm-backend", choices=["ollama", "llamacpp"], default="ollama")
+    p.add_argument("--model", dest="llm_model", default="qwen2.5:32b-instruct-q4_K_M",
+                   help="Local model name, e.g. qwen2.5:32b-instruct-q4_K_M (quality) "
+                        "or qwen2.5:14b-instruct-q4_K_M (about twice as fast)")
+    p.add_argument("--llm-url", default="http://127.0.0.1:11434",
+                   help="Local runtime URL only (127.0.0.1/localhost); cloud URLs are refused")
+    p.add_argument("--images", dest="images", action="store_true", default=True)
+    p.add_argument("--no-images", dest="images", action="store_false")
+    p.add_argument("--image-frequency", choices=["verse", "section"], default="verse")
+    p.add_argument("--image-every", type=int, default=1,
+                   help="With per-verse images, generate every Nth verse")
+    p.add_argument("--image-model", default="stabilityai/stable-diffusion-xl-base-1.0")
+    p.add_argument("--image-size", type=int, default=1024)
+    p.add_argument("--image-style",
+                   default="traditional Indian devotional painting, warm natural colours, "
+                           "detailed, reverent, no text, no letters, no watermark")
+    p.add_argument("--summary-min-words", type=int, default=None,
+                   help="Minimum summary words (always also longer than tatparyam)")
+    p.add_argument("--show-devanagari", action="store_true",
+                   help="Also show the original Devanagari verse (off by default)")
+    p.add_argument("--resume", dest="resume", action="store_true", default=True)
+    p.add_argument("--no-resume", dest="resume", action="store_false",
+                   help="Ignore/archive the checkpoint and start fresh")
+    p.add_argument("--retry-failed", action="store_true",
+                   help="Reprocess only previously failed pages/verses/images (plus unfinished)")
+    p.add_argument("--max-verses", type=int, default=None,
+                   help="Stop after N verses (extra sample control)")
+    return p
+
+
+def config_from_args(args: argparse.Namespace) -> Config:
+    pages = args.pages or ("1-5" if args.sample else None)
+    output_name = args.output_name
+    if args.sample and output_name == "telugu-book":
+        output_name = "telugu-book-sample"
+    llm_url = args.llm_url
+    if args.llm_backend == "llamacpp" and llm_url == "http://127.0.0.1:11434":
+        llm_url = "http://127.0.0.1:8080"
+    return Config(
+        input_pdf=args.input_pdf,
+        output_dir=args.output_dir,
+        output_name=output_name,
+        title=args.title,
+        pages=pages,
+        dpi=args.dpi,
+        ocr=args.ocr,
+        ocr_langs=args.ocr_langs,
+        ocr_correction=args.ocr_correction,
+        preprocess=args.preprocess,
+        split_spreads=args.split_spreads,
+        llm_backend=args.llm_backend,
+        llm_model=args.llm_model,
+        llm_url=llm_url,
+        images=args.images,
+        image_frequency=args.image_frequency,
+        image_every=args.image_every,
+        image_model=args.image_model,
+        image_size=args.image_size,
+        image_style=args.image_style,
+        summary_min_words=args.summary_min_words,
+        show_devanagari=args.show_devanagari,
+        resume=args.resume,
+        retry_failed=args.retry_failed,
+        ocr_only=args.ocr_only,
+        max_verses=args.max_verses,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    config = config_from_args(args)
+    try:
+        if args.web:
+            from .web import WebApp
+
+            WebApp(args.web_data_dir).serve(args.host, args.port)
+            return 0
+        config.validate()
+        if args.check:
+            return 0 if print_checks(run_checks(config)) else 1
+        if not config.input_pdf:
+            build_parser().print_usage(sys.stderr)
+            print("error: input_pdf is required (or use --check)", file=sys.stderr)
+            return 2
+        run_pipeline(config)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

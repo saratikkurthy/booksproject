@@ -1,0 +1,5 @@
+PyMuPDF>=1.24
+Pillow>=10
+python-docx>=1.1
+# Optional, for deskew of skewed scans:
+# opencv-python-headless>=4.9

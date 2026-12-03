@@ -1,0 +1,164 @@
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from telugu_book.web import (
+    WebApp,
+    archive_leaf_hint,
+    choose_archive_pdf,
+    parse_multipart,
+    parse_progress,
+    retrieve,
+)
+
+
+class FakeLLM:
+    def generate(self, system, prompt, json_mode=False, temperature=0.2, max_tokens=None):
+        assert "Verse 5" in prompt
+        return "కర్మ చేయకుండా ఎవరూ ఉండలేరు. [Verse 5 (PDF page 107)]"
+
+
+def fake_pipeline(config, progress_callback=None):
+    for message in [
+        "page 1/2 (PDF page 107): rendering/OCR",
+        "page 1/2: OCR correction (local LLM)",
+        "Segmentation: 1 chapter(s), 1 verse(s)/segment(s), 0 unreadable",
+        "verse 1/1: pratipadartha/tatparyam/summary",
+        "verse 1 done (tatparyam 5 words, summary 9 words)",
+        "Word book written: x.docx",
+        "PDF book written: x.pdf",
+        "Done: 1 verses, 0 unreadable, 0 failed, 0 images.",
+    ]:
+        if progress_callback:
+            progress_callback(message)
+    output = config.output_dir
+    checkpoint = output / ".checkpoint-telugu-book" / "verses"
+    checkpoint.mkdir(parents=True, exist_ok=True)
+    (checkpoint / "v000001.json").write_text(json.dumps({
+        "id": "v000001", "number": "5", "global_index": 1, "source_page": 107,
+        "devanagari": "न हि कश्चित्क्षणमपि जातु तिष्ठत्यकर्मकृत्",
+        "telugu": "న హి కశ్చిత్క్షణమపి జాతు తిష్ఠత్యకర్మకృత్",
+        "pratipadartha": [{"word": "కర్మ", "meaning": "పని"}],
+        "tatparyam": "కర్మ చేయకుండా ఎవరూ ఒక్క క్షణం కూడా ఉండలేరు.",
+        "summary": "ప్రతి మనిషి ఏదో ఒక పని చేస్తూనే ఉంటాడు.",
+    }, ensure_ascii=False), encoding="utf-8")
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "telugu-book.pdf").write_bytes(b"%PDF-fake")
+    (output / "telugu-book.docx").write_bytes(b"fake-docx")
+    (output / "telugu-book.corrected.txt").write_text(
+        "--- page 107 ---\nन हि कश्चित्क्षणमपि", encoding="utf-8")
+    return {"pages_processed": [107], "chapters": 1, "verses_found": 1,
+            "unreadable_verses": 0, "failed_verses": 0,
+            "images_generated_or_reused": 0, "images_skipped": 0}
+
+
+class WebUnitTests(unittest.TestCase):
+    def test_archive_helpers(self):
+        self.assertEqual(
+            archive_leaf_hint(
+                "https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"),
+            107,
+        )
+        chosen = choose_archive_pdf([
+            {"name": "book_text.pdf", "source": "derivative", "size": "900"},
+            {"name": "Gita Ananda Bhashya Tika.pdf",
+             "source": "original", "size": "91661363"},
+        ])
+        self.assertEqual(chosen["name"], "Gita Ananda Bhashya Tika.pdf")
+
+    def test_multipart_and_progress(self):
+        body = (
+            b"--BOUND\r\nContent-Disposition: form-data; name=\"pages\"\r\n\r\n"
+            b"107-111\r\n--BOUND\r\nContent-Disposition: form-data; "
+            b"name=\"pdf\"; filename=\"book.pdf\"\r\n"
+            b"Content-Type: application/pdf\r\n\r\n%PDF-1.4 fake\r\n--BOUND--\r\n"
+        )
+        fields, files = parse_multipart(body, "multipart/form-data; boundary=BOUND")
+        self.assertEqual(fields["pages"], "107-111")
+        self.assertEqual(files["pdf"][0], "book.pdf")
+        self.assertTrue(files["pdf"][1].startswith(b"%PDF-"))
+        self.assertEqual(parse_progress("page 1/2 (PDF page 107): rendering/OCR")[0], "ocr")
+        self.assertEqual(parse_progress("verse 1/1: pratipadartha/tatparyam/summary")[0],
+                         "generation")
+
+    def test_retrieval_prefers_matching_verse(self):
+        chunks = [
+            {"id": "a", "label": "Verse 1", "text": "ధర్మక్షేత్రే కురుక్షేత్రే"},
+            {"id": "b", "label": "Verse 5", "text": "కర్మ చేయకుండా ఎవరూ ఉండలేరు"},
+        ]
+        self.assertEqual(retrieve(chunks, "కర్మ గురించి ఏమిటి?")[0]["id"], "b")
+
+
+class WebIntegrationTests(unittest.TestCase):
+    def test_upload_process_progress_and_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = WebApp(Path(tmp), pipeline_runner=fake_pipeline,
+                         llm_factory=lambda model: FakeLLM())
+            server = ThreadingHTTPServer(("127.0.0.1", 0), app.handler_class())
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                with urllib.request.urlopen(base + "/") as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn("Chat with the processed file", html)
+                self.assertIn("All progress", html)
+
+                boundary = "----testboundary"
+                body = b""
+                for name, value in [("pages", "107-111"),
+                                    ("model", "qwen3:32b-q4_K_M"),
+                                    ("images", "0"), ("ocr_correction", "1")]:
+                    body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                             f'name="{name}"\r\n\r\n{value}\r\n').encode()
+                body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                         'name="pdf"; filename="book.pdf"\r\n'
+                         "Content-Type: application/pdf\r\n\r\n").encode()
+                body += b"%PDF-1.4 fake\r\n" + f"--{boundary}--\r\n".encode()
+                request = urllib.request.Request(
+                    base + "/api/jobs", data=body, method="POST",
+                    headers={"Content-Type":
+                             f"multipart/form-data; boundary={boundary}"})
+                with urllib.request.urlopen(request) as resp:
+                    job = json.loads(resp.read())["job"]
+
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    with urllib.request.urlopen(
+                            f"{base}/api/jobs/{job['id']}") as resp:
+                        detail = json.loads(resp.read())
+                    if detail["job"]["status"] == "done":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(detail["job"]["status"], "done")
+                self.assertEqual(detail["job"]["progress"], 100)
+                self.assertTrue(any("rendering/OCR" in e["message"]
+                                    for e in detail["events"]))
+                self.assertTrue(detail["job"]["downloads"])
+
+                request = urllib.request.Request(
+                    f"{base}/api/jobs/{job['id']}/chat",
+                    data=json.dumps({"question": "కర్మ గురించి ఏమిటి?"})
+                    .encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request) as resp:
+                    chat = json.loads(resp.read())
+                self.assertIn("కర్మ", chat["answer"])
+                self.assertEqual(chat["sources"][0]["label"],
+                                 "Verse 5 (PDF page 107)")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,196 @@
+"""Local-only LLM client: Ollama or llama.cpp server on localhost.
+
+No cloud APIs, no API keys. A non-local URL is refused in Config.validate()
+and again here, so a typo can never send the book to a remote service.
+Uses only the standard library.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
+
+from .config import LOCAL_HOSTS
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+def estimate_model_memory_gb(model: str) -> float | None:
+    """Rough resident size from the model name, for the fit warning."""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*b\b", model.lower())
+    if not match:
+        return None
+    params = float(match.group(1))
+    lower = model.lower()
+    if "q4" in lower:
+        bytes_per_param = 0.62
+    elif "q5" in lower:
+        bytes_per_param = 0.72
+    elif "q8" in lower:
+        bytes_per_param = 1.05
+    elif "f16" in lower or "fp16" in lower:
+        bytes_per_param = 2.0
+    else:
+        bytes_per_param = 0.62  # Ollama default tags are usually Q4_K_M
+    return params * bytes_per_param + 2.0  # KV cache / runtime overhead
+
+
+def system_memory_gb() -> float | None:
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True)
+            return int(out.strip()) / (1024 ** 3)
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024 ** 2)
+    except Exception:
+        return None
+    return None
+
+
+def parse_json_response(text: str):
+    """Parse JSON from a local model, tolerating code fences / preamble."""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.MULTILINE)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start, end = cleaned.find(opener), cleaned.rfind(closer)
+        if start != -1 and end > start:
+            try:
+                return json.loads(cleaned[start:end + 1])
+            except json.JSONDecodeError:
+                continue
+    # Salvage complete word objects from truncated pratipadartha JSON.
+    decoder = json.JSONDecoder()
+    words = []
+    for match in re.finditer(r"\{\s*\"word\"\s*:", cleaned):
+        try:
+            obj, _ = decoder.raw_decode(cleaned[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("word") and obj.get("meaning"):
+            words.append(obj)
+    if words:
+        return {"words": words}
+    raise ValueError(f"Model did not return valid JSON: {text[:300]!r}")
+
+
+class LocalLLM:
+    def __init__(
+        self,
+        backend: str = "ollama",
+        model: str = "qwen2.5:32b-instruct-q4_K_M",
+        base_url: str = "http://127.0.0.1:11434",
+        timeout: int = 900,
+        retries: int = 3,
+    ):
+        if urlparse(base_url).hostname not in LOCAL_HOSTS:
+            raise LLMError(f"Refusing non-local LLM URL: {base_url}")
+        self.backend = backend
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.retries = retries
+
+    def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        last_error: Exception | None = None
+        for attempt in range(self.retries):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")[:500]
+                if exc.code < 500:
+                    raise LLMError(f"Local LLM HTTP {exc.code}: {body}") from exc
+                last_error = exc
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                last_error = exc
+            if attempt < self.retries - 1:
+                time.sleep(2 ** attempt)
+        raise LLMError(
+            f"Cannot reach local LLM at {self.base_url} ({last_error}). "
+            "Is Ollama running? Try: ollama serve"
+        )
+
+    def list_models(self) -> list[str]:
+        if self.backend == "ollama":
+            data = self._request("GET", "/api/tags")
+            return [m.get("name", "") for m in data.get("models", [])]
+        data = self._request("GET", "/v1/models")
+        return [m.get("id", "") for m in data.get("data", [])]
+
+    def health(self) -> tuple[bool, str]:
+        try:
+            models = self.list_models()
+        except LLMError as exc:
+            return False, str(exc)
+        if self.backend == "llamacpp":
+            return True, f"llama.cpp server reachable; models: {models or 'default'}"
+        if self.model in models or any(m.split(":")[0] == self.model.split(":")[0] for m in models):
+            return True, f"Ollama reachable; model {self.model} available"
+        return False, (
+            f"Ollama reachable but model {self.model} not found. "
+            f"Run once: ollama pull {self.model}  (installed: {models})"
+        )
+
+    def generate(
+        self,
+        system: str,
+        prompt: str,
+        json_mode: bool = False,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+    ) -> str:
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        if self.backend == "ollama":
+            payload: dict = {
+                "model": self.model,
+                "messages": messages,
+                "stream": False,
+                # Thinking models (e.g. Qwen3) otherwise spend the output
+                # budget reasoning and can break pratipadartha JSON.
+                # Non-thinking models ignore this flag.
+                "think": False,
+                "options": {"temperature": temperature, "num_ctx": 8192,
+                            **({"num_predict": max_tokens} if max_tokens else {})},
+            }
+            if json_mode:
+                payload["format"] = "json"
+            data = self._request("POST", "/api/chat", payload)
+            text = (data.get("message") or {}).get("content", "")
+        else:  # llama.cpp OpenAI-compatible local server
+            payload = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": temperature,
+                **({"max_tokens": max_tokens} if max_tokens else {}),
+            }
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            data = self._request("POST", "/v1/chat/completions", payload)
+            choices = data.get("choices") or []
+            text = (choices[0].get("message") or {}).get("content", "") if choices else ""
+        text = text.strip()
+        if not text:
+            raise LLMError("Local LLM returned an empty response")
+        return text

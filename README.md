@@ -1,0 +1,209 @@
+# Sanskrit/Hindi Scanned PDF → Telugu Book (Fully Local)
+
+Convert a scanned Sanskrit/Hindi book (Devanagari, image PDF) into a complete
+Telugu book. Every verse is presented in this order:
+
+**Verse in Telugu lipi → Pratipadartha (word-by-word) → Tatparyam (full meaning)
+→ Vivaranam (simple, longer summary) → situation image with Telugu caption**
+
+Outputs: **Word (.docx) + PDF** of the same book, with a **clickable Table of
+Contents**, correct Telugu conjunct shaping, and **checkpoint/resume** — an
+interrupted overnight run continues where it stopped instead of restarting.
+
+Everything runs locally. No OpenAI, no Google, no cloud API, no API keys.
+The LLM endpoint must be `127.0.0.1`/`localhost`; a remote URL is refused in code.
+
+## Design in one picture
+
+```
+scanned PDF
+  │  render 300 DPI (PyMuPDF) · deskew/denoise/crop · split 2-page spreads
+  │  (digital PDFs: embedded text is used directly, OCR skipped)
+  ▼
+Tesseract OCR (san+hin) ──► raw_ocr.txt            [checkpoint per page]
+  ▼
+local LLM OCR correction ─► corrected.txt         [checkpoint per page]
+  ▼
+verse segmentation (danda । ॥, verse numbers, adhyaya/sarga headings)
+  ▼
+deterministic Devanagari → Telugu lipi            [checkpoint per verse]
+  ▼
+local LLM: pratipadartha (JSON) → tatparyam → summary (checked: longer
+           than tatparyam, regenerated if not)    [checkpoint per field]
+  ▼
+local Stable Diffusion image per verse/section    [cached, failure = skip]
+  ▼
+DOCX first (Word/LibreOffice shape Telugu correctly; ReportLab does not)
+  ▼
+LibreOffice DOCX → PDF · clickable TOC + PDF bookmarks · TOC page numbers
+filled from the first PDF outline in a second pass
+```
+
+See [DESIGN.md](DESIGN.md) for fingerprint/resume rules, failure handling,
+and how each requirement is met.
+
+## Setup on the M2 Max Mac (64 GB)
+
+One-time downloads only: Python packages, Tesseract, LibreOffice, model files.
+After that the tool works fully offline.
+
+Guided setup script (safe to re-run; large downloads are opt-in):
+
+```bash
+bash scripts/setup_mac.sh --pull-model   # core setup + Qwen2.5-32B + --check
+# bash scripts/setup_mac.sh --pull-model-14b --images
+```
+
+Or manually:
+
+```bash
+brew install tesseract tesseract-lang     # OCR engine + san/hin packs
+brew install --cask libreoffice           # DOCX -> PDF with Telugu shaping
+brew install ollama                       # or install Ollama.app
+ollama pull qwen2.5:32b-instruct-q4_K_M   # quality (~20 GB); fits 64 GB easily
+# faster alternative, roughly half the time at some quality cost:
+# ollama pull qwen2.5:14b-instruct-q4_K_M
+```
+
+Install a Telugu font if you don't have one (Noto Sans Telugu). macOS ships
+Telugu fonts, but Noto Sans Telugu gives consistent shaping in Word/LibreOffice.
+
+```bash
+cd telugu-book-local
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pip install opencv-python-headless        # optional: deskew
+pip install -r requirements-images.txt    # optional: local images (SDXL)
+pip install -e .                          # gives the `telugu-book` command
+```
+
+Verify everything before a long run (fails fast with clear messages):
+
+```bash
+telugu-book --check
+telugu-book --check --model qwen2.5:14b-instruct-q4_K_M
+```
+
+## Web interface + chatbot (main way to use it)
+
+```bash
+source .venv/bin/activate
+telugu-book-web                 # or: telugu-book --web
+# open http://127.0.0.1:8765
+```
+
+In the browser you can do everything:
+
+1. **Select PDF** — upload a local PDF, or paste a direct PDF URL or an
+   archive.org item link (e.g.
+   `https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up`;
+   the item's PDF is resolved and downloaded, and the linked leaf becomes
+   the suggested sample start page).
+2. Choose pages (sample first), local model (Qwen3 / Qwen2.5), images and
+   OCR correction, then **Process PDF**.
+3. **All progress is live in the UI**: upload/download MB and %, stage
+   timeline, overall %, per-page OCR, correction, segmentation, per-verse
+   generation, images, Word/PDF build, full log, failures, report stats,
+   processed-verse browser, and downloads (PDF, Word, report, texts).
+   Jobs persist under `web-data/`; interrupted jobs can be resumed from
+   checkpoints in the UI.
+4. **Chat with the processed file**: after processing, ask questions in
+   Telugu, Hindi, Sanskrit or English. The chatbot retrieves the relevant
+   processed verses/pages, answers with the local model only from that
+   file, and shows its sources.
+
+The web server binds to `127.0.0.1` by default (this Mac only). The only
+outbound network use is downloading a PDF URL you paste.
+
+## Sample-first workflow (do not skip)
+
+A local model is weaker than a cloud model at Sanskrit→Telugu
+pratipadartha/tatparyam, especially on difficult verses. Judge real local
+output on a few pages before committing to a full book.
+
+```bash
+# 1. OCR quality only — no LLM calls
+telugu-book book.pdf --pages 1-2 --ocr-only --output-dir output-sample
+
+# 2. Full sample book (pages 1-5): Word + PDF, images, clickable TOC
+telugu-book book.pdf --sample --output-dir output-sample
+
+#    Faster sample with the 14B model, no images:
+telugu-book book.pdf --sample --model qwen2.5:14b-instruct-q4_K_M \
+    --no-images --output-dir output-sample
+
+# 3. Only after approving the sample: full book (overnight-scale for
+#    ~1,000 verses at 32B; checkpointing makes it safe to interrupt)
+telugu-book book.pdf --output-dir output --output-name my-book
+```
+
+Check the sample visually: Telugu conjuncts shaped (no stray virama),
+per-verse order, pratipadartha/tatparyam/summary quality, images placed,
+TOC links clickable and landing on the right pages.
+
+No input PDF handy? Build a 2-verse layout sample (no OCR/LLM):
+
+```bash
+PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
+```
+
+## Resume, retry, progress
+
+- Checkpoint after **every** page OCR, page correction, verse field and image,
+  written atomically under `output/.checkpoint-<name>/`.
+- Re-running the same command **resumes**: completed units are reused,
+  starting from the first incomplete one. `Ctrl+C` is safe at any time.
+- **Fingerprint guard:** if the source PDF, page range, DPI, preprocessing,
+  model or prompts change, affected checkpoints are ignored with a clear log
+  message instead of silently mixing old and new results. Changing only the
+  LLM model keeps good OCR and redoes correction/generation.
+- Partial failures are logged, marked in the book, and skipped; the job
+  continues. `--retry-failed` reprocesses only failed units (plus unfinished).
+- Progress prints per page/verse (`page 12/97`, `verse 340 done`) and is
+  written to `output/run.log`. A `*.report.json` records verse counts,
+  unreadable verses, failures and summary-length violations honestly.
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `--pages 1-2` / `--sample` | Page range / sample-first run (pages 1–5) |
+| `--output-dir`, `--output-name`, `--title` | Where and what the book is called |
+| `--model NAME` | Local LLM, swappable without code changes |
+| `--llm-backend ollama\|llamacpp` | Ollama (Metal) or llama.cpp server, localhost only |
+| `--no-ocr` | Digital PDFs only |
+| `--no-ocr-correction` | Skip LLM OCR-correction pass |
+| `--images` / `--no-images` | Local image generation on/off |
+| `--image-frequency verse\|section`, `--image-every N` | Image density |
+| `--image-model`, `--image-size`, `--image-style` | Local SD model/size/style phrase |
+| `--summary-min-words N` | Summary floor (always also longer than tatparyam) |
+| `--show-devanagari` | Also show original Devanagari (off by default) |
+| `--resume` / `--no-resume` | Checkpoint reuse on/off |
+| `--retry-failed` | Reprocess only failed units |
+| `--check` | Setup verification |
+| `--ocr-only` | OCR + save text, no LLM calls |
+| `--dpi`, `--ocr-langs`, `--split-spreads`, `--no-preprocess` | Scan handling |
+
+## Honest limitations
+
+- Machine-generated pratipadartha/tatparyam/summaries are a **draft** and are
+  labelled as such in the book. A scholar should verify before publication.
+- Verses that cannot be recovered are marked
+  `[verse text not readable in source]` in place — never dropped, never
+  filled from another edition.
+- Speed on M2 Max with a 32B Q4 model is roughly 30–60 s/verse for
+  pratipadartha+tatparyam+summary; a 1,000-verse book is an overnight run.
+  The 14B model roughly halves that. `--check` warns if the model may not
+  fit available memory.
+- Image generation needs the one-time SDXL download; if it fails for a verse,
+  that image is skipped and the book continues.
+
+## Tests
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Covers transliteration, segmentation (chapters/verses/unreadable),
+fingerprint-guarded checkpoint/resume, summary-longer-than-tatparyam
+regeneration, page ranges, and DOCX TOC field/bookmarks/hyperlinks/layout order.

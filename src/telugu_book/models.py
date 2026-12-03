@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+UNREADABLE = "[verse text not readable in source]"
+
+
+@dataclass
+class WordMeaning:
+    word: str
+    meaning: str
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "WordMeaning":
+        return cls(
+            word=str(data.get("word") or data.get("word_telugu") or "").strip(),
+            meaning=str(data.get("meaning") or data.get("meaning_telugu") or "").strip(),
+        )
+
+
+@dataclass
+class Chapter:
+    index: int
+    title_devanagari: str
+    title_telugu: str
+    source_page: int | None = None
+
+    @property
+    def bookmark(self) -> str:
+        return f"chap_{self.index}"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Chapter":
+        return cls(**data)
+
+
+@dataclass
+class Verse:
+    id: str  # stable within a segmentation, e.g. v000001
+    global_index: int
+    chapter_index: int
+    number: str  # as printed in source if found, else sequential
+    devanagari: str
+    telugu: str = ""
+    pratipadartha: list[WordMeaning] = field(default_factory=list)
+    tatparyam: str = ""
+    summary: str = ""
+    image_path: str | None = None
+    image_caption: str = ""
+    image_prompt: str = ""
+    source_page: int | None = None
+    kind: str = "verse"  # verse | prose | unreadable
+    status: str = "pending"  # pending | done | failed | unreadable
+    error: str = ""
+    generation_fingerprint: str = ""
+    image_fingerprint: str = ""
+
+    @property
+    def is_unreadable(self) -> bool:
+        return self.kind == "unreadable" or self.devanagari.strip() == UNREADABLE
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Verse":
+        data = dict(data)
+        data["pratipadartha"] = [
+            WordMeaning.from_dict(x) if isinstance(x, dict) else x
+            for x in data.get("pratipadartha", [])
+        ]
+        # Ignore unknown keys from older checkpoints instead of crashing.
+        allowed = set(cls.__dataclass_fields__)  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in data.items() if k in allowed})
