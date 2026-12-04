@@ -45,10 +45,14 @@ def should_generate(
 ) -> bool:
     if frequency in {"chapter", "section"}:
         return is_first_in_chapter
+    if frequency == "scene":
+        # Muse-style: a picture at a suitable early scene, then about
+        # every N verses (default 12), not one per chapter/verse.
+        return verse_index_in_book % max(1, every) == 4 % max(1, every)
     return (verse_index_in_book - 1) % every == 0
 
 
-IMAGE_QUALITY_VERSION = "dpmpp-karras-28-guidance-6.5-v2"
+IMAGE_QUALITY_VERSION = "miniature-dpmpp-karras-28-guidance-6.5-v3"
 
 
 class LocalImageGenerator:
@@ -114,22 +118,23 @@ class LocalImageGenerator:
         self._pipe = pipe.to(device)
         return self._pipe
 
-    def generate(self, scene_prompt: str, output_path: Path) -> Path:
+    def generate(self, scene_prompt: str, output_path: Path,
+                 width: int | None = None, height: int | None = None) -> Path:
         pipe = self._load()
         prompt = f"{scene_prompt}, {self.style}" if self.style else scene_prompt
         try:
             result = pipe(
                 prompt=prompt,
                 negative_prompt=(
-                    "cartoon, illustration, painting, CGI, 3d render, "
-                    "plastic or waxy skin, artificial, fabricated, deformed "
+                    "cartoon, CGI, 3d render, photograph, plastic or waxy skin, "
+                    "artificial, fabricated, deformed "
                     "hands, deformed faces, extra fingers, extra limbs, "
                     "duplicate people, crowd, modern clothing, smartphone, "
                     "text, letters, watermark, logo, low resolution, blurry, "
                     "oversaturated, noisy"
                 ),
-                width=self.size,
-                height=self.size,
+                width=width or self.size,
+                height=height or self.size,
                 num_inference_steps=28,
                 guidance_scale=6.5,
             )

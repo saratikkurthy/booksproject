@@ -1,6 +1,8 @@
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -35,6 +37,8 @@ class FakeLLM:
     def generate(self, system, prompt, json_mode=False, temperature=0.2,
                  max_tokens=None, context_tokens=None):
         self.calls.append(prompt)
+        if json_mode and "bhavam" in prompt:
+            return json.dumps({"bhavam": "ధర్మక్షేత్రంలో ఏమి జరిగిందో ప్రశ్న.", "note": ""}, ensure_ascii=False)
         if json_mode:
             return json.dumps({"w": [
                 ["ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో"],
@@ -80,6 +84,21 @@ class SegmentationTests(unittest.TestCase):
         self.assertEqual(verses[0].number, "1")
         self.assertIn("ధర్మక్షేత్రే", verses[0].telugu)
         self.assertTrue(any(v.is_unreadable for v in verses))
+
+    def test_typeset_numbered_verses_speaker_and_colophon(self):
+        text = (
+            "वारुणोपपुराणम्\nश्री गणेशाय नमः\nप्रथमोऽध्यायः\n"
+            "यस्मिन् नाम च रूपं च कल्पितं परमार्थतः\n"
+            "अविक्रियं सर्वगं यत्तद्ब्रह्मपरमं भजे १\n"
+            "ऋषयः\nपुरा सरस्वतीतीरे शौनकाद्या महर्षयः २\n"
+            "इति श्रीवारुणोपपुराणे आख्यानकथनं प्रथमोऽध्यायः\n"
+            "द्वितीयोऽध्यायः\nधर्मः कर्म च फलम् १\n")
+        chapters, verses = segment_pages([(1, text)])
+        self.assertEqual(len(chapters), 2)
+        self.assertEqual([v.number for v in verses], ["1", "2", "1"])
+        self.assertEqual(verses[1].speaker_devanagari, "ऋषयः")
+        self.assertEqual(chapters[0].subtitle_devanagari, "आख्यानकथनं")
+        self.assertEqual(chapters[0].invocation_devanagari, "श्री गणेशाय नमः")
 
     def test_one_unreadable_line_does_not_swallow_readable_commentary(self):
         text = (
@@ -161,16 +180,25 @@ class CheckpointTests(unittest.TestCase):
                 verse.tatparyam = "ధృతరాష్ట్రుడు అడుగుతున్నాడు."
                 verse.summary = ("ధృతరాష్ట్రుడు కురుక్షేత్రంలో ఏమి "
                                  "జరిగిందో తెలుసుకోవాలని అడుగుతున్నాడు.")
+                verse.bhavam = "ఏమి జరిగిందో ప్రశ్న."
                 verse.status = "done"
+                pos = readable.index(verse)
+                context_parts = [f"Chapter: {_chapters[0].title_devanagari}"]
+                if pos > 0:
+                    context_parts.append(f"Previous verse: {readable[pos-1].devanagari}")
+                if pos + 1 < len(readable):
+                    context_parts.append(f"Next verse: {readable[pos+1].devanagari}")
                 verse.generation_fingerprint = fingerprint({
                     "verse": verse.devanagari, "model": old_model,
                     "backend": "ollama", "prompt_version": PROMPT_VERSION,
                     "summary_min_words": None,
+                    "context": "\n".join(context_parts),
                 })
                 store.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
             config = Config(
                 input_pdf=input_pdf, output_dir=output, pages="30-30",
                 llm_model=new_model, images=False,
+                introduction="పుస్తక పరిచయం.",
                 keep_completed_on_model_change=keep,
                 previous_llm_models=(old_model,) if keep else (),
             )
@@ -201,6 +229,79 @@ class CheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             report, _logs = run(tmp, keep=False)
             self.assertGreater(report["failed_verses"], 0)
+
+
+class ParallelPipelineTests(unittest.TestCase):
+    def test_verse_generation_runs_concurrently_and_checkpoints(self):
+        from telugu_book import pipeline
+
+        class ConcurrentLLM:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.active = 0
+                self.max_active = 0
+                self.total_stats = {"output_tokens": 0, "eval_seconds": 0.0}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                with self.lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                try:
+                    time.sleep(0.03)
+                    if json_mode and "bhavam" in prompt:
+                        return json.dumps(
+                            {"bhavam": "ధర్మం గురించిన భావం.", "note": ""},
+                            ensure_ascii=False)
+                    if json_mode:
+                        return json.dumps(
+                            {"w": [["ధర్మం", "ధర్మం"]]}, ensure_ascii=False)
+                    if "vivaranam" in prompt or "expanded explanation" in prompt:
+                        return ("ఇది సామాన్య పాఠకుడికి సులభంగా అర్థమయ్యే "
+                                "వివరణ. ధర్మం గురించి ఇక్కడ వివరంగా "
+                                "చెప్పబడింది. మనిషి తన కర్తవ్యాన్ని "
+                                "శ్రద్ధగా చేయాలి.")
+                    return "ధర్మం గురించి చెప్పబడింది."
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+        words = ["धर्मः", "कर्म", "भक्तिः", "ज्ञानम्", "शान्तिः", "सत्यम्",
+                 "दया", "क्षमा", "योगः", "मोक्षः", "आत्मा", "ब्रह्म"]
+        text = "\n".join(
+            f"{word} धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ॥ {i} ॥"
+            for i, word in enumerate(words, 1))
+        llm = ConcurrentLLM()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_pdf = root / "input.pdf"
+            input_pdf.write_bytes(b"%PDF-fake")
+            config = Config(
+                input_pdf=input_pdf, output_dir=root / "output",
+                pages="1-1", images=False, ocr_correction=False, workers=4,
+                introduction="పుస్తక పరిచయం.")
+            logs = []
+            originals = {name: getattr(pipeline, name) for name in (
+                "pdf_page_count", "digital_text", "build_docx",
+                "convert_docx_to_pdf", "pdf_outline_pages")}
+            pipeline.pdf_page_count = lambda _p: 1
+            pipeline.digital_text = lambda _p, _n: text
+            pipeline.build_docx = lambda *a, **k: None
+            pipeline.convert_docx_to_pdf = lambda *a, **k: None
+            pipeline.pdf_outline_pages = lambda _p: {}
+            try:
+                report = pipeline.run_pipeline(
+                    config, llm=llm, progress_callback=logs.append)
+            finally:
+                for name, value in originals.items():
+                    setattr(pipeline, name, value)
+        self.assertEqual(report["failed_verses"], 0)
+        self.assertGreater(llm.max_active, 1)
+        self.assertTrue(any("Parallel verse generation" in line
+                            for line in logs))
+        self.assertTrue(any("Verse generation aggregate" in line
+                            for line in logs))
 
 
 class GenerationTests(unittest.TestCase):
@@ -429,6 +530,7 @@ class DocxTests(unittest.TestCase):
             pratipadartha=[WordMeaning("ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో")],
             tatparyam="ఇది తాత్పర్యం.",
             summary="ఇది తాత్పర్యం కంటే పొడవైన సులభమైన వివరణ.",
+            bhavam="ఇది భావం.",
             status="done",
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -437,27 +539,28 @@ class DocxTests(unittest.TestCase):
                        toc_page_numbers={"chap_1": 3})
             with zipfile.ZipFile(out) as zf:
                 xml = zf.read("word/document.xml").decode("utf-8")
-            self.assertIn("4A1F16", xml)            # colourful cover
-            self.assertIn("పదం", xml)               # pratipadartha table
+            self.assertIn("0B3556", xml)            # navy Muse-style cover
+            self.assertIn("ధర్మక్షేత్రే = ధర్మక్షేత్రంలో", xml)  # inline pratipadartha
             self.assertIn("TOC", xml)               # real TOC field
             self.assertIn("bookmarkStart", xml)     # chapter bookmark
             self.assertIn('w:anchor="chap_1"', xml)  # clickable TOC entry
             verse_at = xml.index("ధర్మక్షేత్రే కురుక్షేత్రే")
             order = [verse_at] + [
                 xml.index(x, verse_at)
-                for x in ("ప్రతిపదార్థం", "తాత్పర్యం", "వివరణం")
+                for x in ("ప్రతిపదార్థం", "తాత్పర్యం", "వివరణ", "భావం")
             ]
             self.assertEqual(order, sorted(order))  # required per-verse order
 
 
 class ImageBackendTests(unittest.TestCase):
-    def test_default_is_one_realistic_image_per_chapter(self):
+    def test_default_is_muse_style_scene_images(self):
         config = Config()
-        self.assertEqual(config.image_frequency, "chapter")
-        self.assertIn("photorealistic", config.image_style)
-        self.assertTrue(should_generate(1, True, "chapter", 1))
-        self.assertFalse(should_generate(2, False, "chapter", 1))
-        self.assertTrue(should_generate(10, True, "chapter", 1))
+        self.assertEqual(config.image_frequency, "scene")
+        self.assertEqual(config.image_every, 12)
+        self.assertIn("miniature", config.image_style)
+        self.assertTrue(should_generate(4, False, "scene", 12))
+        self.assertFalse(should_generate(5, False, "scene", 12))
+        self.assertTrue(should_generate(16, False, "scene", 12))
 
     def test_default_sdxl_downloads_fp16_variant_only_in_float16(self):
         gen = LocalImageGenerator("stabilityai/stable-diffusion-xl-base-1.0")

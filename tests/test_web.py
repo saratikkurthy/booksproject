@@ -36,7 +36,7 @@ def fake_pipeline(config, progress_callback=None):
         "page 1/2 (PDF page 107): rendering/OCR",
         "page 1/2: OCR correction (local LLM)",
         "Segmentation: 1 chapter(s), 1 verse(s)/segment(s), 0 unreadable",
-        "verse 1/1: pratipadartha/tatparyam/summary",
+        "verse 1/1: pratipadartha/tatparyam/vivaranam/bhavam",
         "verse 1 done (tatparyam 5 words, summary 9 words)",
         "Word book written: x.docx",
         "PDF book written: x.pdf",
@@ -100,8 +100,14 @@ class WebUnitTests(unittest.TestCase):
         self.assertEqual(files["pdf"][0], "book.pdf")
         self.assertTrue(files["pdf"][1].startswith(b"%PDF-"))
         self.assertEqual(parse_progress("page 1/2 (PDF page 107): rendering/OCR")[0], "ocr")
-        self.assertEqual(parse_progress("verse 1/1: pratipadartha/tatparyam/summary")[0],
+        self.assertEqual(parse_progress("verse 1/1: pratipadartha/tatparyam/vivaranam/bhavam")[0],
                          "generation")
+        self.assertEqual(
+            parse_progress("page 2/4: correction complete"),
+            ("correction", 42.5))
+        self.assertEqual(
+            parse_progress("verse 9 done (2/4 generation complete; x)"),
+            ("generation", 67.0))
 
     def test_retrieval_prefers_matching_verse(self):
         chunks = [
@@ -127,12 +133,13 @@ class WebIntegrationTests(unittest.TestCase):
                 self.assertIn("All progress", html)
                 self.assertIn("Local model (new jobs only)", html)
                 self.assertIn("Model for new/unfinished pages", html)
+                self.assertIn("Parallel workers", html)
 
                 boundary = "----testboundary"
                 body = b""
                 for name, value in [("pages", "107-111"),
                                     ("model", "qwen3:32b-q4_K_M"),
-                                    ("images", "0"), ("ocr_correction", "1")]:
+                                    ("images", "0"), ("ocr_correction", "1"), ("workers", "12")]:
                     body += (f"--{boundary}\r\nContent-Disposition: form-data; "
                              f'name="{name}"\r\n\r\n{value}\r\n').encode()
                 body += (f"--{boundary}\r\nContent-Disposition: form-data; "
@@ -177,6 +184,7 @@ class WebIntegrationTests(unittest.TestCase):
                     data=json.dumps({
                         "pages": "112-113",
                         "model": "qwen3:30b-a3b-instruct-2507-q4_K_M",
+                        "workers": 64,
                     }).encode("utf-8"),
                     method="POST",
                     headers={"Content-Type": "application/json"})
@@ -209,6 +217,7 @@ class WebIntegrationTests(unittest.TestCase):
                 self.assertEqual(
                     config.previous_llm_models, ("qwen3:32b-q4_K_M",))
                 self.assertTrue(config.keep_completed_on_model_change)
+                self.assertEqual(config.workers, 64)
             finally:
                 server.shutdown()
                 server.server_close()

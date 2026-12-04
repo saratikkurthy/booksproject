@@ -1,10 +1,9 @@
 """Separate prompts per task. Kept in one place so they can be tuned and
 versioned (PROMPT_VERSION) without touching pipeline code.
 
-Prompt version 4 is the token-diet revision: OCR correction returns only
-changed lines, pratipadartha uses compact JSON pairs, and prompts do not
-repeat the same verse in both Devanagari and Telugu where one script is
-sufficient. The required stages and output fields are unchanged.
+Prompt version 5 follows the Muse Varuna Purana book pattern: original
+Devanagari and Telugu lipi, pratipadartha, tatparyam, context-aware
+vivaranam, short bhavam, and an honesty note only for doubtful readings.
 """
 
 SYSTEM = (
@@ -26,6 +25,8 @@ Rules:
 - Keep imperfect Devanagari as-is rather than deleting it. Use exactly
   [verse text not readable in source] ONLY for a line with no readable
   Devanagari words at all.
+- Preserve a doubtful printed reading exactly; do not silently emend it.
+- Remove running headers, footers and printed page numbers only.
 - If nothing needs correction, return {{"edits": []}}.
 
 Lines:
@@ -43,6 +44,8 @@ Rules:
 - Keep imperfect Devanagari as-is rather than deleting it. Use exactly
   [verse text not readable in source] ONLY for a line with no readable
   Devanagari words at all.
+- Preserve a doubtful printed reading exactly; do not silently emend it.
+- Remove running headers, footers and printed page numbers only.
 - Output only the corrected Devanagari text, nothing else.
 
 OCR text:
@@ -60,7 +63,10 @@ Rules:
 - Split sandhi where needed; list words in verse order.
 - Each pair is [word in Telugu lipi, meaning in Telugu].
 - Cover every word of the verse; do not skip words.
-- Keep each meaning concise, usually 1-6 Telugu words; no commentary.
+- Give a clear meaning, usually 1-10 Telugu words; include a short
+  identification in parentheses when a name or technical term needs it.
+- If a printed word is doubtful, keep it and mark the meaning with
+  [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
 - Output ONLY valid JSON in exactly this shape:
 {{"w": [["...", "..."]]}}"""
 
@@ -78,7 +84,7 @@ Verse (Devanagari): {verse_devanagari}
 Word meanings: {pratipadartha_text}
 
 Rules:
-- Faithful to the verse; clear, correct Telugu; one short paragraph.
+- Faithful to the verse; natural, clear Telugu sentences; one short paragraph.
 - Do not add commentary, stories or information not in the verse.
 - Output only the Telugu tatparyam, no heading."""
 
@@ -88,6 +94,7 @@ def summary(
     tatparyam_text: str,
     min_words: int,
     previous_attempt: str = "",
+    context: str = "",
 ) -> tuple[str, str]:
     # Aim above the minimum, not at it: on Sarat's Mac the old wording
     # ("at least N words, but do not pad") repeatedly produced summaries
@@ -116,13 +123,18 @@ so a common reader easily understands this verse.
 
 Verse (Telugu lipi): {verse_telugu}
 Tatparyam: {tatparyam_text}
+Story context from this book only:
+{context or "No neighbouring context available."}
 {retry_note}
 Rules:
 - Very simple Telugu, as if explaining to a neighbour.
 - MUST be longer than the tatparyam: write at least {min_words} words.
   Aim for about {aim_low}-{aim_high} words, a few sentences more than
   the tatparyam. Do not write fewer than {min_words} words.
-- Explain who is speaking, the situation, and what the verse teaches.
+- Explain who is speaking, the situation, how it connects with the
+  previous and next verses, and what the verse teaches.
+- Use only this verse and the supplied story context from the same book;
+  do not import material from outside books.
 - Stay faithful; do not contradict the tatparyam.
 - Output only the Telugu explanation, no heading."""
 
@@ -147,3 +159,53 @@ def image_caption(summary_text: str) -> tuple[str, str]:
 Explanation: {summary_text}
 
 Output only the Telugu caption, at most 15 words."""
+
+
+def bhavam_and_note(verse_devanagari: str, tatparyam_text: str,
+                    summary_text: str) -> tuple[str, str]:
+    return SYSTEM, f"""Write the bhavam (short essence) of this verse in Telugu,
+and an honesty note only if the printed reading is doubtful.
+
+Verse (Devanagari): {verse_devanagari}
+Tatparyam: {tatparyam_text}
+Vivaranam: {summary_text}
+
+Rules:
+- Bhavam: one or two simple Telugu sentences, shorter than tatparyam.
+- Note: empty string unless a word/reading in the source is doubtful,
+  damaged or grammatically impossible. Then state the printed reading,
+  that it is kept exactly as printed, and do not silently emend it.
+- Output ONLY valid JSON: {{"bhavam": "...", "note": "..."}}"""
+
+
+def book_introduction(title: str, chapter_summary: str,
+                      opening: str, closing: str,
+                      source_note: str = "") -> tuple[str, str]:
+    return SYSTEM, f"""Write a book introduction (పుస్తక పరిచయం) in clear Telugu.
+
+Book title: {title}
+Chapters and verse counts:
+{chapter_summary}
+Opening meaning: {opening}
+Closing meaning: {closing}
+Source note supplied by user: {source_note or "not supplied"}
+
+Rules:
+- Four or five short paragraphs.
+- Explain the story frame, main subject, chapter/verse totals, and how
+  each verse is presented: Devanagari, Telugu lipi, pratipadartha,
+  tatparyam, vivaranam, bhavam, and pictures at suitable places.
+- Say doubtful printed readings are kept exactly and noted, never
+  silently corrected by guesswork.
+- Do not invent source/manuscript facts beyond the supplied source note.
+- Output only Telugu introduction paragraphs, no heading."""
+
+
+def cover_prompt(title: str, introduction: str) -> tuple[str, str]:
+    return SYSTEM, f"""Describe one vertical book-cover scene for this book.
+
+Title: {title}
+Introduction: {introduction[:1200]}
+
+Output ONLY one English sentence naming the central sacred figure or
+subject, setting, action and mood. No text or letters in the scene."""

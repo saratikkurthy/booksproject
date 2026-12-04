@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -146,13 +147,35 @@ class LocalLLM:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.retries = retries
-        self.last_stats: dict = {}
+        self._local = threading.local()
+        self._stats_lock = threading.Lock()
         self.total_stats: dict = {
             "calls": 0,
             "prompt_tokens": 0,
             "output_tokens": 0,
             "eval_seconds": 0.0,
         }
+
+    @property
+    def last_stats(self) -> dict:
+        """Stats for the calling thread's most recent request.
+
+        Parallel verse workers share one client; a plain attribute would
+        let one worker's capped/truncated reply be attributed to another.
+        """
+        return getattr(self._local, "last_stats", {})
+
+    @last_stats.setter
+    def last_stats(self, value: dict) -> None:
+        self._local.last_stats = value
+
+    def thread_stats_snapshot(self) -> dict:
+        stats = getattr(self._local, "stats", None)
+        if stats is None:
+            stats = {"calls": 0, "prompt_tokens": 0,
+                     "output_tokens": 0, "eval_seconds": 0.0}
+            self._local.stats = stats
+        return dict(stats)
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -292,7 +315,17 @@ class LocalLLM:
             "eval_seconds": float(eval_seconds or 0),
             "done_reason": done_reason,
         }
-        self.total_stats["calls"] += 1
-        self.total_stats["prompt_tokens"] += self.last_stats["prompt_tokens"]
-        self.total_stats["output_tokens"] += self.last_stats["output_tokens"]
-        self.total_stats["eval_seconds"] += self.last_stats["eval_seconds"]
+        thread_stats = getattr(self._local, "stats", None)
+        if thread_stats is None:
+            thread_stats = {"calls": 0, "prompt_tokens": 0,
+                            "output_tokens": 0, "eval_seconds": 0.0}
+            self._local.stats = thread_stats
+        thread_stats["calls"] += 1
+        thread_stats["prompt_tokens"] += self.last_stats["prompt_tokens"]
+        thread_stats["output_tokens"] += self.last_stats["output_tokens"]
+        thread_stats["eval_seconds"] += self.last_stats["eval_seconds"]
+        with self._stats_lock:
+            self.total_stats["calls"] += 1
+            self.total_stats["prompt_tokens"] += self.last_stats["prompt_tokens"]
+            self.total_stats["output_tokens"] += self.last_stats["output_tokens"]
+            self.total_stats["eval_seconds"] += self.last_stats["eval_seconds"]

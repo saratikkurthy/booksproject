@@ -224,7 +224,7 @@ def load_processed_chunks(job_dir: Path) -> list[dict]:
                 for w in v.get("pratipadartha", []) if isinstance(w, dict))
             text = "\n".join(x for x in [
                 v.get("devanagari", ""), v.get("telugu", ""), pratipadartha,
-                v.get("tatparyam", ""), v.get("summary", ""),
+                v.get("tatparyam", ""), v.get("summary", ""), v.get("bhavam", ""), v.get("note", ""),
             ] if x)
             if text.strip():
                 chunks.append({
@@ -499,7 +499,8 @@ class JobManager:
         self.start(job)
 
     def add_pages(self, job: dict, pages: str | None,
-                  model: str | None = None) -> None:
+                  model: str | None = None,
+                  workers: int | None = None) -> None:
         if job["status"] in {"queued", "running", "downloading"}:
             raise ValueError("Job is already running")
         existing = job["options"].get("pages")
@@ -509,6 +510,8 @@ class JobManager:
         if merged == merge_page_specs(existing, existing):
             raise ValueError("Those pages are already included in this job")
         job["options"]["pages"] = merged
+        if workers is not None:
+            job["options"]["workers"] = max(1, min(64, int(workers)))
         # Optional model switch for the new/unfinished work only. Completed
         # correction/verse checkpoints from the previous model are kept
         # (see Config.keep_completed_on_model_change); without that guard a
@@ -532,7 +535,8 @@ class JobManager:
         self.emit(job, "status",
                   f"Added pages {pages}; combined selection is now "
                   f"{merged or 'full book'} (checkpoints will be reused); "
-                  f"{model_note}",
+                  f"{model_note}; parallel workers "
+                  f"{job['options'].get('workers', 64)}",
                   stage="queued", progress=job.get("progress", 0))
         self.start(job)
 
@@ -583,12 +587,15 @@ class JobManager:
                     output_dir=job_dir / "output",
                     output_name="telugu-book",
                     title=job["title"],
+                    subtitle=options.get("subtitle") or None,
+                    source_note=options.get("source_note") or None,
                     pages=options.get("pages") or None,
                     llm_model=options.get("model") or DEFAULT_MODELS[0],
                     keep_completed_on_model_change=bool(
                         options.get("keep_completed_on_model_change")),
                     previous_llm_models=tuple(
                         options.get("checkpoint_models") or []),
+                    workers=max(1, min(64, int(options.get("workers") or 64))),
                     images=bool(options.get("images", True)),
                     ocr_correction=bool(options.get("ocr_correction", True)),
                     resume=True,
@@ -639,18 +646,26 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
     if match:
         done, total = int(match.group(1)), int(match.group(2))
         return "ocr", 10 + 25 * done / max(total, 1)
-    match = re.search(r"page (\d+)/(\d+): (ocr correction|correction checkpoint)", text)
+    match = re.search(r"page (\d+)/(\d+): correction complete", text)
     if match:
         done, total = int(match.group(1)), int(match.group(2))
         return "correction", 35 + 15 * done / max(total, 1)
+    match = re.search(r"page (\d+)/(\d+): (ocr correction|correction checkpoint)", text)
+    if match:
+        # Parallel pages finish out of order; a start/reuse line must not
+        # move the bar backwards or claim later pages are already done.
+        return "correction", None
     if text.startswith("segmentation:"):
         return "segmentation", 52
-    match = re.search(r"verse (\d+)/(\d+)", text)
-    if match and ("pratipadartha" in text or "done" in text
-                  or "previously failed" in text):
+    match = re.search(r"\((\d+)/(\d+) generation complete", text)
+    if match:
         done, total = int(match.group(1)), int(match.group(2))
         end = 82 if images else 94
         return "generation", 52 + (end - 52) * done / max(total, 1)
+    match = re.search(r"verse (\d+)/(\d+)", text)
+    if match and ("pratipadartha" in text or "done" in text
+                  or "previously failed" in text):
+        return "generation", None
     if "generating local image" in text or "image checkpoint" in text \
             or "image skipped" in text or text.startswith("images skipped"):
         return "images", 88
@@ -698,11 +713,21 @@ def parse_multipart(body: bytes, content_type: str) -> tuple[dict, dict]:
     return fields, files
 
 
+def _workers_from(value) -> int:
+    try:
+        return max(1, min(64, int(value)))
+    except (TypeError, ValueError):
+        return 64
+
+
 def _options_from(fields: dict) -> dict:
     return {
         "title": (fields.get("title") or "").strip() or None,
+        "subtitle": (fields.get("subtitle") or "").strip() or None,
+        "source_note": (fields.get("source_note") or "").strip() or None,
         "pages": (fields.get("pages") or "").strip() or None,
         "model": (fields.get("model") or DEFAULT_MODELS[0]).strip(),
+        "workers": _workers_from(fields.get("workers")),
         "images": fields.get("images") in {"1", "true", "on", True},
         "ocr_correction": fields.get("ocr_correction") in {"1", "true", "on", True},
     }
@@ -854,7 +879,8 @@ class WebApp:
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
                             manager.add_pages(job, payload.get("pages"),
-                                              payload.get("model"))
+                                              payload.get("model"),
+                                              payload.get("workers"))
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
                         job = self.job_or_404(match.group(1))
@@ -1020,10 +1046,16 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
   <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
-  <label>Book title (optional)</label><input id="title" placeholder="Bhagavad Gita Ananda Bhashya Tika">
+  <label>Book title (optional)</label><input id="title" placeholder="వారుణోపపురాణం">
+  <label>Subtitle (optional)</label><input id="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
+  <label>Source note (optional)</label><input id="sourceNote" placeholder="మూల ప్రతి / manuscript / collection details">
   <div class="row"><div><label>Pages</label><input id="pages" placeholder="107-111 sample · blank = full book"></div>
   <div><label>Local model (new jobs only)</label><select id="model"></select></div></div>
-  <label class="check"><input id="images" type="checkbox" checked> Generate one realistic local image per chapter</label>
+  <label>Parallel workers</label><select id="workers">
+   <option>1</option><option>2</option><option>4</option><option>6</option>
+   <option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option selected>64</option></select>
+  <p class="muted">For true parallelism, start Ollama with OLLAMA_NUM_PARALLEL set to the same number. Benchmark 8, 16, 24, 32, 48 and 64; more workers are not always faster.</p>
+  <label class="check"><input id="images" type="checkbox" checked> Generate Muse-style cover + scene images about every 12 verses</label>
   <label class="check"><input id="correction" type="checkbox" checked> Local-LLM OCR correction</label>
   <p class="muted">Sample first: process a few verse pages, inspect everything here, then run the full book.</p>
   <button id="process" style="width:100%">Process PDF</button>
@@ -1047,6 +1079,8 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <button class="secondary" id="addPages" disabled>Process more pages</button></div>
   <label>Model for new/unfinished pages</label>
   <select id="moreModel"></select>
+  <label>Parallel workers for new/unfinished pages</label>
+  <select id="moreWorkers"><option>1</option><option>2</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option selected>64</option></select>
   <p class="muted">Already-processed pages and verses are reused from checkpoints, even if you switch the model here; only new or unfinished work uses the model selected above. The model dropdown in “Select PDF” applies to new jobs only. The Word/PDF and chat are rebuilt for the combined page selection.</p>
  </div>
  <div class="card"><h2>Live log</h2><div id="log">Waiting for a job…</div></div>
@@ -1076,7 +1110,7 @@ async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await
 if(!$('model').options.length)$('model').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
 if(!$('moreModel').options.length)$('moreModel').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
 $('jobs').innerHTML=jobs.length?jobs.map(j=>`<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')">
-<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · pages ${esc(j.options.pages||'full book')}</span></div>`).join(''):'No jobs yet.';
+<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · pages ${esc(j.options.pages||'full book')} · workers ${esc(j.options.workers||64)}</span></div>`).join(''):'No jobs yet.';
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected))}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();connectEvents(id);loadJobs()};
@@ -1094,7 +1128,7 @@ $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j
 $('moreModel').disabled=$('addPages').disabled;
 // Default the new-pages model to this job's model once per selected job,
 // without resetting a model the user then chooses in that dropdown.
-if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model}
+if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model;$('moreWorkers').value=String(j.options.workers||64)}
 $('chatStatus').textContent=j.status==='done'?'Chat ready — grounded in this processed file.':'Chat unlocks when processing completes.'}
 function renderLog(list){$('log').textContent=(list||[]).map(e=>`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`).join('\n')||'No events yet.';
 $('log').scrollTop=$('log').scrollHeight}
@@ -1110,7 +1144,7 @@ function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text).toLowerCase().includes(q));
 $('verses').innerHTML=list.length?list.map(v=>`<details><summary>${esc(v.label)}</summary><div class="verse">${esc(v.text)}</div></details>`).join(''):'No processed verses yet.'}
 $('verseSearch').oninput=renderVerses;
-function options(){return{title:$('title').value,pages:$('pages').value,model:$('model').value,
+function options(){return{title:$('title').value,subtitle:$('subtitle').value,source_note:$('sourceNote').value,pages:$('pages').value,model:$('model').value,workers:$('workers').value,
 images:$('images').checked,ocr_correction:$('correction').checked}}
 $('process').onclick=()=>{const o=options();$('process').disabled=true;
 if(mode==='url'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1136,10 +1170,10 @@ $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sou
 $('chatStatus').textContent='Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 $('resume').onclick=async()=>{await fetch(`/api/jobs/${selected}/resume`,{method:'POST'});selectJob(selected)};
-$('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const model=$('moreModel').value;
+$('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const model=$('moreModel').value;const workers=$('moreWorkers').value;
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({pages,model})});const d=await r.json();if(!r.ok){alert(d.error);return}
+body:JSON.stringify({pages,model,workers})});const d=await r.json();if(!r.ok){alert(d.error);return}
 $('morePages').value='';selectJob(selected)};
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
 await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;loadJobs()};

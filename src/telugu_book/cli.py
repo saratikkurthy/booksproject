@@ -22,7 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--web", action="store_true",
                    help="Start the local web interface + chatbot (all progress in browser)")
     p.add_argument("--host", default="127.0.0.1", help="Web UI bind address")
-    p.add_argument("--port", type=int, default=8765, help="Web UI port")
+    p.add_argument("--port", type=int, default=64765, help="Web UI port")
     p.add_argument("--web-data-dir", type=Path, default=Path("web-data"),
                    help="Web UI jobs/outputs folder")
     p.add_argument("--check", action="store_true",
@@ -35,6 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-dir", type=Path, default=Path("output"))
     p.add_argument("--output-name", default="telugu-book")
     p.add_argument("--title", help="Book title (default: input file name)")
+    p.add_argument("--subtitle", help="Cover/title-page subtitle")
+    p.add_argument("--source-note", help="Source/manuscript note for title page and introduction")
     p.add_argument("--dpi", type=int, default=300)
     p.add_argument("--ocr-langs", default="san+hin")
     p.add_argument("--no-ocr", dest="ocr", action="store_false",
@@ -49,19 +51,23 @@ def build_parser() -> argparse.ArgumentParser:
                         "or qwen2.5:14b-instruct-q4_K_M (about twice as fast)")
     p.add_argument("--llm-url", default="http://127.0.0.1:11434",
                    help="Local runtime URL only (127.0.0.1/localhost); cloud URLs are refused")
+    p.add_argument("--workers", type=int, default=64,
+                   help="Parallel local-LLM workers for OCR correction and verse "
+                        "generation (1-64; set OLLAMA_NUM_PARALLEL to match)")
     p.add_argument("--images", dest="images", action="store_true", default=True)
     p.add_argument("--no-images", dest="images", action="store_false")
-    p.add_argument("--image-frequency", choices=["chapter", "verse", "section"], default="chapter")
-    p.add_argument("--image-every", type=int, default=1,
-                   help="With per-verse images, generate every Nth verse")
+    p.add_argument("--image-frequency", choices=["scene", "chapter", "verse", "section"], default="scene")
+    p.add_argument("--image-every", type=int, default=12,
+                   help="Scene images about every N verses")
     p.add_argument("--image-model", default="stabilityai/stable-diffusion-xl-base-1.0")
     p.add_argument("--image-size", type=int, default=1024)
     p.add_argument("--image-style",
-                   default="photorealistic cinematic film still, 85mm lens, sharp focus, natural human proportions, realistic skin texture, detailed faces and hands, authentic ancient Indian clothing and setting, rich natural colour, soft golden daylight, shallow depth of field, no text, no letters, no watermark")
+                   default="traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark")
     p.add_argument("--summary-min-words", type=int, default=None,
                    help="Minimum summary words (always also longer than tatparyam)")
-    p.add_argument("--show-devanagari", action="store_true",
-                   help="Also show the original Devanagari verse (off by default)")
+    p.add_argument("--show-devanagari", action="store_true", default=True,
+                   help="Show original Devanagari verse (default)")
+    p.add_argument("--hide-devanagari", dest="show_devanagari", action="store_false")
     p.add_argument("--resume", dest="resume", action="store_true", default=True)
     p.add_argument("--no-resume", dest="resume", action="store_false",
                    help="Ignore/archive the checkpoint and start fresh")
@@ -85,6 +91,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
         output_dir=args.output_dir,
         output_name=output_name,
         title=args.title,
+        subtitle=args.subtitle,
+        source_note=args.source_note,
         pages=pages,
         dpi=args.dpi,
         ocr=args.ocr,
@@ -95,6 +103,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         llm_backend=args.llm_backend,
         llm_model=args.llm_model,
         llm_url=llm_url,
+        workers=args.workers,
         images=args.images,
         image_frequency=args.image_frequency,
         image_every=args.image_every,

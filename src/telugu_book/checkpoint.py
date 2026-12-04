@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -60,6 +61,7 @@ class CheckpointStore:
         self.root = root
         self.resume = resume
         self.log = log
+        self._lock = threading.RLock()
         self.root.mkdir(parents=True, exist_ok=True)
         if not resume and any(self.root.iterdir()):
             archive = root.with_name(root.name + f".ignored-{int(time.time())}")
@@ -124,29 +126,35 @@ class CheckpointStore:
         return self.read_text("pages", f"{name}.txt"), matched
 
     def write_guarded_text(self, name: str, text: str, fp: str, extra: dict | None = None) -> None:
-        self.write_text(text, "pages", f"{name}.txt")
-        meta = {"fingerprint": fp, **(extra or {})}
-        self.write_json(meta, "pages", f"{name}.meta.json")
+        with self._lock:
+            self.write_text(text, "pages", f"{name}.txt")
+            meta = {"fingerprint": fp, **(extra or {})}
+            self.write_json(meta, "pages", f"{name}.meta.json")
 
     # -- failures ----------------------------------------------------------
     def _failures(self) -> dict:
         return self.read_json("failures.json") or {}
 
     def mark_failed(self, key: str, stage: str, error: str) -> None:
-        failures = self._failures()
-        entry = failures.get(key, {"attempts": 0})
-        entry.update(stage=stage, error=error, attempts=int(entry.get("attempts", 0)) + 1)
-        failures[key] = entry
-        self.write_json(failures, "failures.json")
-
-    def clear_failed(self, key: str) -> None:
-        failures = self._failures()
-        if key in failures:
-            del failures[key]
+        with self._lock:
+            failures = self._failures()
+            entry = failures.get(key, {"attempts": 0})
+            entry.update(stage=stage, error=error,
+                         attempts=int(entry.get("attempts", 0)) + 1)
+            failures[key] = entry
             self.write_json(failures, "failures.json")
 
+    def clear_failed(self, key: str) -> None:
+        with self._lock:
+            failures = self._failures()
+            if key in failures:
+                del failures[key]
+                self.write_json(failures, "failures.json")
+
     def is_failed(self, key: str) -> bool:
-        return key in self._failures()
+        with self._lock:
+            return key in self._failures()
 
     def failures(self) -> dict:
-        return self._failures()
+        with self._lock:
+            return self._failures()

@@ -15,6 +15,9 @@ class Config:
     output_dir: Path = Path("output")
     output_name: str = "telugu-book"
     title: str | None = None
+    subtitle: str | None = None
+    source_note: str | None = None
+    introduction: str | None = None
     pages: str | None = None  # e.g. "1-2" or "1-5,9"
     dpi: int = 300
 
@@ -29,6 +32,10 @@ class Config:
     llm_url: str = "http://127.0.0.1:11434"
     llm_timeout: int = 900
     llm_retries: int = 3
+    # Concurrent local-LLM requests for OCR correction and verse
+    # generation. Ollama must also be started with a matching
+    # OLLAMA_NUM_PARALLEL value; otherwise requests simply queue there.
+    workers: int = 64
     # Explicit model switch inside an existing job (web "Process more
     # pages"): completed correction/verse checkpoints made with one of
     # these previous models are kept as-is, and only new or unfinished
@@ -38,18 +45,20 @@ class Config:
     previous_llm_models: tuple[str, ...] = ()
 
     images: bool = True
-    image_frequency: str = "chapter"  # chapter | verse (section = chapter alias)
-    image_every: int = 1
+    image_frequency: str = "scene"  # scene | chapter | verse (section = chapter alias)
+    image_every: int = 12
     image_model: str = "stabilityai/stable-diffusion-xl-base-1.0"
     image_size: int = 1024
     image_style: str = (
-        "photorealistic cinematic film still, 85mm lens, sharp focus, natural human proportions, realistic skin texture, detailed faces and hands, authentic ancient Indian clothing and setting, rich natural colour, soft golden daylight, shallow depth of field, no text, no letters, no watermark"
+        "traditional Indian miniature devotional painting, rich natural colour, "
+        "fine detailed faces and hands, authentic ancient Indian clothing and setting, "
+        "ornate floral border, serene sacred atmosphere, no text, no letters, no watermark"
     )
 
     summary_min_words: int | None = None
-    show_devanagari: bool = False
-    telugu_font: str = "Noto Sans Telugu"
-    devanagari_font: str = "Noto Sans Devanagari"
+    show_devanagari: bool = True
+    telugu_font: str = "Noto Serif Telugu"
+    devanagari_font: str = "Noto Serif Devanagari"
 
     resume: bool = True
     retry_failed: bool = False
@@ -59,14 +68,16 @@ class Config:
     def validate(self) -> None:
         if self.split_spreads not in {"auto", "always", "never"}:
             raise ValueError("--split-spreads must be auto, always or never")
-        if self.image_frequency not in {"chapter", "verse", "section"}:
-            raise ValueError("--image-frequency must be chapter or verse")
+        if self.image_frequency not in {"scene", "chapter", "verse", "section"}:
+            raise ValueError("--image-frequency must be scene, chapter or verse")
         if self.llm_backend not in {"ollama", "llamacpp"}:
             raise ValueError("--llm-backend must be ollama or llamacpp")
         if self.dpi < 150:
             raise ValueError("DPI below 150 is too low for Devanagari OCR; use 300")
         if self.image_every < 1:
             raise ValueError("--image-every must be >= 1")
+        if not 1 <= self.workers <= 64:
+            raise ValueError("--workers must be between 1 and 64")
         # Hard guarantee for this project: the LLM endpoint must be local.
         host = urlparse(self.llm_url).hostname
         if host not in LOCAL_HOSTS:

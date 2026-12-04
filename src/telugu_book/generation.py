@@ -3,7 +3,7 @@
 Each field is generated independently so the pipeline can checkpoint after
 pratipadartha, again after tatparyam, and again after the summary.
 
-Token-diet notes (prompt version 4): OCR correction asks only for changed
+Muse-style notes (prompt version 5): OCR correction asks only for changed
 lines, pratipadartha uses compact JSON pairs, prompts avoid repeating a
 verse in two scripts, one uniform context size is used for every call,
 and vivaranam targets ~18% longer than tatparyam before the prompt aim.
@@ -141,7 +141,7 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
 
 
 def pratipadartha_text(verse: Verse) -> str:
-    return "; ".join(f"{w.word} — {w.meaning}" for w in verse.pratipadartha)
+    return "; ".join(f"{w.word} = {w.meaning}" for w in verse.pratipadartha)
 
 
 def _pratipadartha_chunks(text: str, max_chars: int = 140) -> list[str]:
@@ -331,6 +331,7 @@ def ensure_summary(
     summary_min_words: int | None = None,
     attempts: int = 4,
     progress: Callable[[str], None] | None = None,
+    context: str = "",
 ) -> None:
     """Summary must be longer (more words) than the tatparyam -- checked."""
     tatparyam_words = word_count(verse.tatparyam)
@@ -342,7 +343,8 @@ def ensure_summary(
     for attempt in range(1, attempts + 1):
         try:
             system, prompt = prompts.summary(
-                verse.telugu, verse.tatparyam, target, previous_attempt=previous
+                verse.telugu, verse.tatparyam, target, previous_attempt=previous,
+                context=context
             )
             text = generate_local(
                 llm, system, prompt,
@@ -369,12 +371,42 @@ def ensure_summary(
     raise GenerationError(f"summary failed after {attempts} tries: {last}")
 
 
+def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
+                  progress: Callable[[str], None] | None = None) -> None:
+    if verse.bhavam:
+        return
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            system, prompt = prompts.bhavam_and_note(
+                verse.devanagari, verse.tatparyam, verse.summary)
+            response = generate_local(
+                llm, system, prompt, json_mode=True, temperature=0.2,
+                max_tokens=500, context_tokens=8192)
+            data = parse_json_response(response)
+            if not isinstance(data, dict):
+                raise ValueError("bhavam JSON is not an object")
+            bhavam = str(data.get("bhavam") or "").strip()
+            note = str(data.get("note") or "").strip()
+            if not contains_telugu(bhavam) or word_count(bhavam) < 3:
+                raise ValueError("bhavam is not usable Telugu")
+            verse.bhavam = bhavam
+            verse.note = note
+            return
+        except Exception as exc:
+            last = exc
+            if progress and attempt < attempts:
+                progress(f"bhavam retry {attempt + 1}/{attempts}: {exc}")
+    raise GenerationError(f"bhavam failed after {attempts} tries: {last}")
+
+
 def generate_verse(
     llm,
     verse: Verse,
     summary_min_words: int | None = None,
     checkpoint: Callable[[Verse], None] | None = None,
     progress: Callable[[str], None] | None = None,
+    context: str = "",
 ) -> None:
     """Fill missing fields, checkpointing after each completed field."""
     if progress:
@@ -390,7 +422,12 @@ def generate_verse(
     if progress:
         progress("vivaranam")
     ensure_summary(llm, verse, summary_min_words=summary_min_words,
-                   progress=progress)
+                   progress=progress, context=context)
+    if checkpoint:
+        checkpoint(verse)
+    if progress:
+        progress("bhavam")
+    ensure_bhavam(llm, verse, progress=progress)
     if checkpoint:
         checkpoint(verse)
     verse.status = "done"

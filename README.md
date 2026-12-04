@@ -3,8 +3,9 @@
 Convert a scanned Sanskrit/Hindi book (Devanagari, image PDF) into a complete
 Telugu book. Every verse is presented in this order:
 
-**Verse in Telugu lipi → Pratipadartha (word-by-word) → Tatparyam (full meaning)
-→ Vivaranam (simple, longer summary) → situation image with Telugu caption**
+**Devanagari original → Verse in Telugu lipi → Pratipadartha → Tatparyam
+→ Vivaranam (context-aware, longer) → Bhavam (short essence) → honesty
+note for doubtful readings; scene images at suitable places**
 
 Outputs: **Word (.docx) + PDF** of the same book, with a **clickable Table of
 Contents**, correct Telugu conjunct shaping, and **checkpoint/resume** — an
@@ -28,13 +29,13 @@ verse segmentation (danda । ॥, verse numbers, adhyaya/sarga headings)
   ▼
 deterministic Devanagari → Telugu lipi            [checkpoint per verse]
   ▼
-local LLM: pratipadartha (JSON) → tatparyam → summary (checked: longer
-           than tatparyam, regenerated if not)    [checkpoint per field]
+local LLM: pratipadartha → tatparyam → context-aware vivaranam
+           (checked longer) → bhavam/note          [checkpoint per field]
   ▼
-one realistic local Stable Diffusion image per chapter    [cached, failure = skip]
+dedicated cover + miniature-style scene image about every 12 verses
   ▼
-colourful cover (first chapter image as cover art) + readable layout:
-verse cards, pratipadartha tables, tatparyam/vivaranam panels
+Muse-style A5 book: navy/gold cover, title page, book introduction,
+chapter TOC with verse counts, clean serif verse layout
   ▼
 DOCX first (Word/LibreOffice shape Telugu correctly; ReportLab does not)
   ▼
@@ -69,8 +70,8 @@ ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M  # faster MoE benchmark candidate
 # ollama pull qwen2.5:14b-instruct-q4_K_M
 ```
 
-Install a Telugu font if you don't have one (Noto Sans Telugu). macOS ships
-Telugu fonts, but Noto Sans Telugu gives consistent shaping in Word/LibreOffice.
+Static Noto Serif Telugu/Devanagari fonts are bundled and installed for
+LibreOffice automatically during PDF conversion.
 
 ```bash
 cd telugu-book-local
@@ -167,6 +168,41 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
   written to `output/run.log`. A `*.report.json` records verse counts,
   unreadable verses, failures and summary-length violations honestly.
 
+## Parallel processing
+
+OCR correction and verse generation run with **64 parallel workers by
+default** (web UI selector or CLI `--workers N`, 1–64). Completed
+checkpoints are reused exactly as before; identical pages/segments share
+one task, and logs report aggregate output tokens/sec across workers.
+
+Ollama must be restarted with the same parallelism, otherwise it queues
+the requests and there is little or no gain. On macOS with the Homebrew
+service:
+
+```bash
+launchctl setenv OLLAMA_NUM_PARALLEL 64
+launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
+brew services restart ollama
+```
+
+If Ollama was installed as the macOS app instead, set the same
+`launchctl` values, quit Ollama from the menu bar, and reopen it. The
+setting does not survive a reboot unless it is put in a launch agent.
+
+Benchmark before a large book, while no job is running:
+
+```bash
+PYTHONPATH=src python3 scripts/benchmark_parallel.py \
+  --model qwen3:30b-a3b-instruct-2507-q4_K_M \
+  --workers 8,16,24,32,48,64
+```
+
+Choose the worker count with the highest **aggregate** tokens/sec, not
+the largest number: every parallel slot needs its own KV cache, and too
+many workers can reduce throughput or exhaust memory. Parallelism does
+not remove any required stage or shorten pratipadartha/tatparyam/
+vivaranam.
+
 ## Options
 
 | Option | Meaning |
@@ -175,13 +211,14 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
 | `--output-dir`, `--output-name`, `--title` | Where and what the book is called |
 | `--model NAME` | Local LLM, swappable without code changes |
 | `--llm-backend ollama\|llamacpp` | Ollama (Metal) or llama.cpp server, localhost only |
+| `--workers N` | Parallel local-LLM workers, 1–64 (default 64; match `OLLAMA_NUM_PARALLEL`) |
 | `--no-ocr` | Digital PDFs only |
 | `--no-ocr-correction` | Skip LLM OCR-correction pass |
 | `--images` / `--no-images` | Local image generation on/off |
-| `--image-frequency chapter\|verse` (default chapter), `--image-every N` | Image density |
+| `--image-frequency scene\|chapter\|verse` (default scene), `--image-every N` (default 12) | Image density |
 | `--image-model`, `--image-size`, `--image-style` | Local SD model/size/style phrase |
 | `--summary-min-words N` | Summary floor (always also longer than tatparyam) |
-| `--show-devanagari` | Also show original Devanagari (off by default) |
+| `--show-devanagari` / `--hide-devanagari` | Original Devanagari shown by default |
 | `--resume` / `--no-resume` | Checkpoint reuse on/off |
 | `--retry-failed` | Reprocess only failed units |
 | `--check` | Setup verification |
@@ -196,7 +233,7 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
   `[verse text not readable in source]` in place — never dropped, never
   filled from another edition.
 - Speed on M2 Max with a dense 32B Q4 model is dominated by LLM output
-  tokens. Prompt version 4 (token diet) keeps every required stage but
+  tokens. Prompt version 5 (Muse-style book) keeps every required stage but
   asks OCR correction for changed lines only on non-dense pages (dense pages use full-page correction), uses compact pratipadartha
   JSON pairs in small (~140-char) chunks — a chunk whose reply hits the token cap is split and redone so no tail words are dropped — avoids repeating verses in two scripts, uses one uniform 8192-token context (alternating context sizes makes Ollama reload the model), targets vivaranam at ~18% longer than tatparyam, and reuses
   identical corrected pages/segments within a run. Logs report output
@@ -205,9 +242,9 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
   must be judged on the sample. `--check` warns if the model may not fit
   available memory.
 - Image generation needs the one-time SDXL download; if it fails for a verse,
-  that image is skipped and the book continues. Chapter images use a
-  photorealistic 85mm-style prompt, DPM++ Karras scheduler, 28 steps and
-  guidance 6.5; changing the image-quality version regenerates chapter
+  that image is skipped and the book continues. Cover/scene images use a
+  traditional Indian miniature-style prompt, DPM++ Karras scheduler, 28 steps and
+  guidance 6.5; changing the image-quality version regenerates cover/scene
   images once on resume while text checkpoints are reused.
 
 ## Tests

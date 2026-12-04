@@ -24,6 +24,12 @@ class Chapter:
     title_devanagari: str
     title_telugu: str
     source_page: int | None = None
+    subtitle_devanagari: str = ""
+    subtitle_telugu: str = ""
+    invocation_devanagari: str = ""
+    invocation_telugu: str = ""
+    colophon_devanagari: str = ""
+    colophon_telugu: str = ""
 
     @property
     def bookmark(self) -> str:
@@ -34,7 +40,8 @@ class Chapter:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Chapter":
-        return cls(**data)
+        allowed = set(cls.__dataclass_fields__)  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in data.items() if k in allowed})
 
 
 @dataclass
@@ -48,6 +55,10 @@ class Verse:
     pratipadartha: list[WordMeaning] = field(default_factory=list)
     tatparyam: str = ""
     summary: str = ""
+    bhavam: str = ""
+    note: str = ""
+    speaker_devanagari: str = ""
+    speaker_telugu: str = ""
     image_path: str | None = None
     image_caption: str = ""
     image_prompt: str = ""

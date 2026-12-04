@@ -25,7 +25,7 @@
 | `llm.py` | Ollama `/api/chat` and llama.cpp `/v1/chat/completions`, stdlib only, retries, uniform 8192-token context to avoid Ollama model reloads, model keep-alive, token/timing stats, JSON extraction/salvage, model-memory estimate + fit warning |
 | `prompts.py` | Separate versioned prompts: OCR correction (changed-line edits with full-page fallback), compact pratipadartha JSON pairs, tatparyam, summary (simple + longer), image scene, caption |
 | `generation.py` | Per-field generation with validation and re-ask: OCR edit validation/guardrails, pratipadartha JSON + Telugu check, tatparyam Telugu check, summary target ~18% longer than tatparyam and word-count checked |
-| `images.py` | diffusers SD/SDXL, MPS on Apple Silicon, photorealistic 85mm style phrase, DPM++ Karras 28 steps/guidance 6.5, anti-cartoon/CGI negative prompt, atomic save, failure-isolated |
+| `images.py` | diffusers SD/SDXL, MPS on Apple Silicon, traditional miniature style phrase, DPM++ Karras 28 steps/guidance 6.5, anti-cartoon/CGI negative prompt, atomic save, failure-isolated |
 | `docx_book.py` | Title/draft notice, real TOC field + bookmark hyperlinks, chapter/verse headings, required per-verse order, Telugu complex-script fonts, footer page numbers, LibreOffice conversion, PDF-outline page extraction |
 | `checkpoint.py` | Atomic writes, streamed SHA-256 for 100+ MB inputs, stage fingerprints, failure registry |
 | `pipeline.py` | Orchestration, progress + `run.log`, two-pass TOC page numbers, run report |
@@ -89,7 +89,7 @@ crash cannot leave a half-written checkpoint that looks complete.
    failures, retry mode, progress + run log. ✔
 5. **Local LLM:** Ollama/llama.cpp only, Qwen2.5-32B Q4 default / 14B option,
    separate prompts, chunking, retries, structured JSON validation, no keys. ✔
-6. **Local images:** diffusers SDXL, one realistic image per chapter, LLM scene prompt,
+6. **Local images:** diffusers SDXL, dedicated cover + scene image about every 12 verses,
    cached, configurable, skip-on-failure. ✔
 7. **Configuration:** all listed CLI options incl. `--check`, `--ocr-only`. ✔
 8. **Quality gates:** `--sample`/`--pages`, verse-count report, summary-length
@@ -133,3 +133,21 @@ No required stage is removed. The pack reduces tokens generated:
 Because prompts changed, the prompt-version fingerprint intentionally
 invalidates old correction/generation checkpoints; raw OCR checkpoints
 are reused. Judge speed and quality on the sample before a full book.
+
+## Parallel local-LLM processing
+
+OCR correction pages and verse-generation tasks are independent units, so
+the pipeline processes them with a configurable thread pool (default 64,
+range 1–64) while preserving page/verse order in the final book.
+Identical correction fingerprints and identical verse fingerprints are
+grouped so duplicates are generated once. Checkpoint failure records,
+run logging, and LLM token statistics are thread-safe; per-thread LLM
+stats prevent one worker's truncated reply or token count being
+attributed to another. Progress is based on completed-unit counts, not
+the index of whichever parallel verse started most recently.
+
+True inference parallelism also requires the local server to accept
+concurrent requests: Ollama needs `OLLAMA_NUM_PARALLEL` set to at least
+the selected worker count before it is restarted. Each slot consumes
+additional KV-cache memory at the uniform 8192-token context, so the
+benchmark script measures aggregate tokens/sec at several worker counts up to 64 and the fastest measured setting should be used.
