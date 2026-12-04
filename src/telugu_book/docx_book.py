@@ -574,7 +574,10 @@ def convert_docx_to_pdf(
 def pdf_outline_pages(pdf_path: Path) -> dict[str, int]:
     """Heading title -> 1-based page, from the PDF outline (bookmarks)."""
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:  # older PyMuPDF
+            import fitz
     except ImportError:
         return {}
     pages: dict[str, int] = {}

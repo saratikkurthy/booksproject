@@ -489,13 +489,36 @@ class JobManager:
             target=self._process, args=(job, uploaded_bytes), daemon=True)
         thread.start()
 
-    def resume(self, job: dict) -> None:
+    def _switch_model(self, job: dict, model: str | None) -> str:
+        """Switch model for unfinished work, keeping completed checkpoints."""
+        model = (model or "").strip()
+        previous_model = job["options"].get("model") or DEFAULT_MODELS[0]
+        if not model or model == previous_model:
+            return f"model {previous_model}"
+        checkpoint_models = list(
+            job["options"].get("checkpoint_models") or [])
+        if previous_model not in checkpoint_models:
+            checkpoint_models.append(previous_model)
+        job["options"]["checkpoint_models"] = checkpoint_models
+        job["options"]["keep_completed_on_model_change"] = True
+        job["options"]["model"] = model
+        return (f"model for unfinished work: {model} "
+                f"(completed checkpoints from {previous_model} kept)")
+
+    def resume(self, job: dict, model: str | None = None,
+               workers: int | None = None) -> None:
         if job["status"] in {"queued", "running", "downloading"}:
             raise ValueError("Job is already running")
+        if workers is not None:
+            job["options"]["workers"] = max(1, min(64, int(workers)))
+        model_note = self._switch_model(job, model)
         job["status"] = "queued"
         job["error"] = ""
-        self.emit(job, "status", "Resume queued (checkpoints will be reused)",
-                  stage="queued", progress=job.get("progress", 0))
+        self.emit(
+            job, "status",
+            f"Resume queued (checkpoints will be reused); {model_note}; "
+            f"parallel workers {job['options'].get('workers', 64)}",
+            stage="queued", progress=job.get("progress", 0))
         self.start(job)
 
     def add_pages(self, job: dict, pages: str | None,
@@ -512,24 +535,9 @@ class JobManager:
         job["options"]["pages"] = merged
         if workers is not None:
             job["options"]["workers"] = max(1, min(64, int(workers)))
-        # Optional model switch for the new/unfinished work only. Completed
-        # correction/verse checkpoints from the previous model are kept
-        # (see Config.keep_completed_on_model_change); without that guard a
-        # model change would fingerprint-invalidate and redo every verse.
-        model = (model or "").strip()
-        previous_model = job["options"].get("model") or DEFAULT_MODELS[0]
-        model_note = f"model {previous_model}"
-        if model and model != previous_model:
-            checkpoint_models = list(
-                job["options"].get("checkpoint_models") or [])
-            if previous_model not in checkpoint_models:
-                checkpoint_models.append(previous_model)
-            job["options"]["checkpoint_models"] = checkpoint_models
-            job["options"]["keep_completed_on_model_change"] = True
-            job["options"]["model"] = model
-            model_note = (
-                f"model for new/unfinished pages: {model} "
-                f"(completed checkpoints from {previous_model} kept)")
+        # Optional model switch for new/unfinished work only; completed
+        # checkpoints from the previous model are kept.
+        model_note = self._switch_model(job, model)
         job["status"] = "queued"
         job["error"] = ""
         self.emit(job, "status",
@@ -885,7 +893,9 @@ class WebApp:
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
                         job = self.job_or_404(match.group(1))
                         if job:
-                            manager.resume(job)
+                            payload = json.loads(self.read_body() or b"{}")
+                            manager.resume(job, payload.get("model"),
+                                           payload.get("workers"))
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/delete", path):
                         job = self.job_or_404(match.group(1))
@@ -1077,9 +1087,9 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <label>Process more pages in this same book/job</label>
   <div class="row"><input id="morePages" placeholder="35-39 · blank = full book">
   <button class="secondary" id="addPages" disabled>Process more pages</button></div>
-  <label>Model for new/unfinished pages</label>
+  <label>Model for resume / new / unfinished pages</label>
   <select id="moreModel"></select>
-  <label>Parallel workers for new/unfinished pages</label>
+  <label>Parallel workers for resume / new / unfinished pages</label>
   <select id="moreWorkers"><option>1</option><option>2</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option selected>64</option></select>
   <p class="muted">Already-processed pages and verses are reused from checkpoints, even if you switch the model here; only new or unfinished work uses the model selected above. The model dropdown in “Select PDF” applies to new jobs only. The Word/PDF and chat are rebuilt for the combined page selection.</p>
  </div>
@@ -1125,7 +1135,7 @@ $('downloads').innerHTML=(j.downloads||[]).map(d=>`<div><a href="/api/jobs/${j.i
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
-$('moreModel').disabled=$('addPages').disabled;
+$('moreModel').disabled=$('resume').disabled;$('moreWorkers').disabled=$('resume').disabled;
 // Default the new-pages model to this job's model once per selected job,
 // without resetting a model the user then chooses in that dropdown.
 if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model;$('moreWorkers').value=String(j.options.workers||64)}
@@ -1169,7 +1179,9 @@ body:JSON.stringify({question:q})});const d=await r.json();if(!r.ok)throw Error(
 $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sources">Sources: ${d.sources.map(s=>esc(s.label)).join(' · ')}</div></div>`;
 $('chatStatus').textContent='Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
-$('resume').onclick=async()=>{await fetch(`/api/jobs/${selected}/resume`,{method:'POST'});selectJob(selected)};
+$('resume').onclick=async()=>{const model=$('moreModel').value;const workers=$('moreWorkers').value;
+const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,workers})});
+const d=await r.json();if(!r.ok){alert(d.error);return}selectJob(selected)};
 $('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const model=$('moreModel').value;const workers=$('moreWorkers').value;
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},

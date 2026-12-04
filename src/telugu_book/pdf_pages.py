@@ -38,7 +38,10 @@ def parse_page_range(spec: str | None, total: int) -> list[int]:
 
 def _fitz():
     try:
-        import fitz  # PyMuPDF
+        try:
+            import pymupdf as fitz
+        except ImportError:  # older PyMuPDF
+            import fitz
     except ImportError as exc:
         raise RuntimeError(
             "PyMuPDF is required: pip install PyMuPDF"

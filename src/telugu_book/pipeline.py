@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import PREPROCESS_VERSION, PROMPT_VERSION
@@ -48,6 +48,22 @@ from .pdf_pages import (
 from .prompts import book_introduction, cover_prompt, image_caption, image_prompt
 from .segmentation import segment_pages
 from .transliteration import devanagari_to_telugu, word_count
+
+
+def _wait_with_heartbeat(log, label: str, futures, started: float) -> None:
+    """Wait for parallel work, logging every minute so the UI never looks stuck."""
+    pending = set(futures)
+    total = len(pending)
+    while pending:
+        done, pending = wait(pending, timeout=60,
+                              return_when=FIRST_COMPLETED)
+        for future in done:
+            future.result()
+        if pending:
+            elapsed = int(time.monotonic() - started)
+            log(f"{label} still running: {total - len(pending)}/{total} "
+                f"task(s) complete, {len(pending)} pending, "
+                f"{elapsed // 60}m {elapsed % 60:02d}s elapsed")
 
 
 class RunLog:
@@ -356,8 +372,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 executor.submit(correct_group, fp, entries)
                 for fp, entries in pending_corrections.items()
             ]
-            for future in as_completed(futures):
-                future.result()
+            _wait_with_heartbeat(log, "OCR correction", futures,
+                                 correction_started)
         _log_aggregate_stats(
             log, "OCR correction", correction_stats_before, llm,
             correction_started, config.workers)
@@ -584,8 +600,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 executor.submit(generate_group, gen_fp, group)
                 for gen_fp, group in pending_generation.items()
             ]
-            for future in as_completed(futures):
-                future.result()
+            _wait_with_heartbeat(log, "Verse generation", futures,
+                                 generation_started)
         _log_aggregate_stats(
             log, "Verse generation", generation_stats_before, llm,
             generation_started, config.workers)

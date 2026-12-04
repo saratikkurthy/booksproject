@@ -132,7 +132,7 @@ class WebIntegrationTests(unittest.TestCase):
                 self.assertIn("Chat with the processed file", html)
                 self.assertIn("All progress", html)
                 self.assertIn("Local model (new jobs only)", html)
-                self.assertIn("Model for new/unfinished pages", html)
+                self.assertIn("Model for resume / new / unfinished pages", html)
                 self.assertIn("Parallel workers", html)
 
                 boundary = "----testboundary"
@@ -218,6 +218,34 @@ class WebIntegrationTests(unittest.TestCase):
                     config.previous_llm_models, ("qwen3:32b-q4_K_M",))
                 self.assertTrue(config.keep_completed_on_model_change)
                 self.assertEqual(config.workers, 64)
+                # Resume can also switch model/workers for unfinished work.
+                request = urllib.request.Request(
+                    f"{base}/api/jobs/{job['id']}/resume",
+                    data=json.dumps({
+                        "model": "qwen2.5:32b-instruct-q4_K_M",
+                        "workers": 32,
+                    }).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request) as resp:
+                    resumed = json.loads(resp.read())["job"]
+                self.assertEqual(
+                    resumed["options"]["model"],
+                    "qwen2.5:32b-instruct-q4_K_M")
+                self.assertEqual(resumed["options"]["workers"], 32)
+                self.assertIn(
+                    "qwen3:30b-a3b-instruct-2507-q4_K_M",
+                    resumed["options"]["checkpoint_models"])
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    with urllib.request.urlopen(
+                            f"{base}/api/jobs/{job['id']}") as resp:
+                        detail = json.loads(resp.read())
+                    if detail["job"]["status"] == "done":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(detail["job"]["status"], "done")
+                self.assertEqual(PIPELINE_CONFIGS[-1].workers, 32)
             finally:
                 server.shutdown()
                 server.server_close()
