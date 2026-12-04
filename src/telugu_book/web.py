@@ -34,13 +34,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .config import Config
-from .llm import LocalLLM
+from .llm import LocalLLM, generate_local
 from .pipeline import run_pipeline
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
 DEFAULT_MODELS = [
     "qwen3:32b-q4_K_M",
+    "qwen3:30b-a3b-instruct-2507-q4_K_M",
     "qwen2.5:32b-instruct-q4_K_M",
     "qwen2.5:14b-instruct-q4_K_M",
 ]
@@ -286,7 +287,8 @@ def answer_question(job: dict, job_dir: Path, question: str, llm) -> dict:
         + (f"Recent chat:\n{history_text}\n\n" if history_text else "")
         + f"Question: {question}"
     )
-    answer = llm.generate(system, prompt, temperature=0.2, max_tokens=1200)
+    answer = generate_local(llm, system, prompt, temperature=0.2,
+                            max_tokens=1200, context_tokens=8192)
     return {"answer": answer,
             "sources": [{"id": s["id"], "label": s["label"]} for s in sources]}
 
@@ -294,6 +296,59 @@ def answer_question(job: dict, job_dir: Path, question: str, llm) -> dict:
 # --------------------------------------------------------------------------
 # Jobs: persistence, live events, progress parsing
 # --------------------------------------------------------------------------
+
+def _page_set(spec: str | None) -> set[int] | None:
+    """Parse a page spec; None means the full book."""
+    if not spec:
+        return None
+    pages: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if "-" in part:
+                start_s, end_s = part.split("-", 1)
+                start, end = int(start_s), int(end_s)
+                if start < 1 or end < start:
+                    raise ValueError
+                pages.update(range(start, end + 1))
+            else:
+                page = int(part)
+                if page < 1:
+                    raise ValueError
+                pages.add(page)
+        except ValueError:
+            raise ValueError(f"Invalid page range {part!r}; use e.g. 35-39")
+    if not pages:
+        raise ValueError("Enter pages to add, e.g. 35-39")
+    return pages
+
+
+def merge_page_specs(existing: str | None, additional: str | None) -> str | None:
+    """Union of page selections; None means full book.
+
+    Adding pages to an existing job keeps one combined book: checkpoints
+    for already-processed pages/verses are reused and only new pages run.
+    """
+    existing_set = _page_set(existing)
+    if existing_set is None:
+        return None
+    additional_set = _page_set(additional)
+    if additional_set is None:
+        return None
+    merged = sorted(existing_set | additional_set)
+    ranges: list[str] = []
+    start = previous = merged[0]
+    for page in merged[1:]:
+        if page == previous + 1:
+            previous = page
+            continue
+        ranges.append(str(start) if start == previous else f"{start}-{previous}")
+        start = previous = page
+    ranges.append(str(start) if start == previous else f"{start}-{previous}")
+    return ",".join(ranges)
+
 
 class JobManager:
     def __init__(self, data_dir: Path, pipeline_runner=None, llm_factory=None):
@@ -443,6 +498,44 @@ class JobManager:
                   stage="queued", progress=job.get("progress", 0))
         self.start(job)
 
+    def add_pages(self, job: dict, pages: str | None,
+                  model: str | None = None) -> None:
+        if job["status"] in {"queued", "running", "downloading"}:
+            raise ValueError("Job is already running")
+        existing = job["options"].get("pages")
+        if not existing:
+            raise ValueError("This job already covers the full book")
+        merged = merge_page_specs(existing, pages)
+        if merged == merge_page_specs(existing, existing):
+            raise ValueError("Those pages are already included in this job")
+        job["options"]["pages"] = merged
+        # Optional model switch for the new/unfinished work only. Completed
+        # correction/verse checkpoints from the previous model are kept
+        # (see Config.keep_completed_on_model_change); without that guard a
+        # model change would fingerprint-invalidate and redo every verse.
+        model = (model or "").strip()
+        previous_model = job["options"].get("model") or DEFAULT_MODELS[0]
+        model_note = f"model {previous_model}"
+        if model and model != previous_model:
+            checkpoint_models = list(
+                job["options"].get("checkpoint_models") or [])
+            if previous_model not in checkpoint_models:
+                checkpoint_models.append(previous_model)
+            job["options"]["checkpoint_models"] = checkpoint_models
+            job["options"]["keep_completed_on_model_change"] = True
+            job["options"]["model"] = model
+            model_note = (
+                f"model for new/unfinished pages: {model} "
+                f"(completed checkpoints from {previous_model} kept)")
+        job["status"] = "queued"
+        job["error"] = ""
+        self.emit(job, "status",
+                  f"Added pages {pages}; combined selection is now "
+                  f"{merged or 'full book'} (checkpoints will be reused); "
+                  f"{model_note}",
+                  stage="queued", progress=job.get("progress", 0))
+        self.start(job)
+
     def _process(self, job: dict, uploaded_bytes: bytes | None) -> None:
         job_dir = self.job_dir(job["id"])
         input_pdf = job_dir / "input.pdf"
@@ -492,6 +585,10 @@ class JobManager:
                     title=job["title"],
                     pages=options.get("pages") or None,
                     llm_model=options.get("model") or DEFAULT_MODELS[0],
+                    keep_completed_on_model_change=bool(
+                        options.get("keep_completed_on_model_change")),
+                    previous_llm_models=tuple(
+                        options.get("checkpoint_models") or []),
                     images=bool(options.get("images", True)),
                     ocr_correction=bool(options.get("ocr_correction", True)),
                     resume=True,
@@ -752,6 +849,13 @@ class WebApp:
                             payload = json.loads(self.read_body() or b"{}")
                             result = manager.chat(job, payload.get("question", ""))
                             self.send_json(result)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/add-pages", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            manager.add_pages(job, payload.get("pages"),
+                                              payload.get("model"))
+                            self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -918,8 +1022,8 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
   <label>Book title (optional)</label><input id="title" placeholder="Bhagavad Gita Ananda Bhashya Tika">
   <div class="row"><div><label>Pages</label><input id="pages" placeholder="107-111 sample · blank = full book"></div>
-  <div><label>Local model</label><select id="model"></select></div></div>
-  <label class="check"><input id="images" type="checkbox" checked> Generate local situation images</label>
+  <div><label>Local model (new jobs only)</label><select id="model"></select></div></div>
+  <label class="check"><input id="images" type="checkbox" checked> Generate one realistic local image per chapter</label>
   <label class="check"><input id="correction" type="checkbox" checked> Local-LLM OCR correction</label>
   <p class="muted">Sample first: process a few verse pages, inspect everything here, then run the full book.</p>
   <button id="process" style="width:100%">Process PDF</button>
@@ -938,6 +1042,12 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <div id="stats" class="muted"></div><div id="downloads" style="margin:12px 0"></div>
   <div class="row"><button class="secondary" id="resume" disabled>Resume</button>
   <button class="secondary" id="delete" disabled>Delete job</button></div>
+  <label>Process more pages in this same book/job</label>
+  <div class="row"><input id="morePages" placeholder="35-39 · blank = full book">
+  <button class="secondary" id="addPages" disabled>Process more pages</button></div>
+  <label>Model for new/unfinished pages</label>
+  <select id="moreModel"></select>
+  <p class="muted">Already-processed pages and verses are reused from checkpoints, even if you switch the model here; only new or unfinished work uses the model selected above. The model dropdown in “Select PDF” applies to new jobs only. The Word/PDF and chat are rebuilt for the combined page selection.</p>
  </div>
  <div class="card"><h2>Live log</h2><div id="log">Waiting for a job…</div></div>
  <div class="card"><h2>Processed verses</h2>
@@ -953,7 +1063,7 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
 </div></section>
 </main>
 <script>
-const $=id=>document.getElementById(id);let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[];
+const $=id=>document.getElementById(id);let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],moreModelJob=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
 $('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');
@@ -964,8 +1074,9 @@ $('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'�
 $('refreshHealth').onclick=health;
 async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
 if(!$('model').options.length)$('model').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
+if(!$('moreModel').options.length)$('moreModel').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
 $('jobs').innerHTML=jobs.length?jobs.map(j=>`<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')">
-<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')}</span></div>`).join(''):'No jobs yet.';
+<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · pages ${esc(j.options.pages||'full book')}</span></div>`).join(''):'No jobs yet.';
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected))}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();connectEvents(id);loadJobs()};
@@ -979,6 +1090,11 @@ const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).joi
 $('downloads').innerHTML=(j.downloads||[]).map(d=>`<div><a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">⬇ ${esc(d.label)}</a> <span class="muted">${fmtSize(d.size)}</span></div>`).join('');
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
+$('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
+$('moreModel').disabled=$('addPages').disabled;
+// Default the new-pages model to this job's model once per selected job,
+// without resetting a model the user then chooses in that dropdown.
+if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model}
 $('chatStatus').textContent=j.status==='done'?'Chat ready — grounded in this processed file.':'Chat unlocks when processing completes.'}
 function renderLog(list){$('log').textContent=(list||[]).map(e=>`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`).join('\n')||'No events yet.';
 $('log').scrollTop=$('log').scrollHeight}
@@ -1020,6 +1136,11 @@ $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sou
 $('chatStatus').textContent='Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 $('resume').onclick=async()=>{await fetch(`/api/jobs/${selected}/resume`,{method:'POST'});selectJob(selected)};
+$('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const model=$('moreModel').value;
+if(!confirm(`Add pages ${pages||'full book'} to this same job using ${model} for new/unfinished pages? Completed checkpoints are kept.`))return;
+const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({pages,model})});const d=await r.json();if(!r.ok){alert(d.error);return}
+$('morePages').value='';selectJob(selected)};
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
 await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;loadJobs()};
 health();loadJobs();

@@ -54,6 +54,23 @@ def main() -> int:
             "మన కర్తవ్యం చేసి, ఫలాన్ని దైవానికి వదిలేయాలి. ఇదే ఈ శ్లోకం సామాన్య మనిషికి చెప్పే సులభమైన పాఠం.",
         ),
     ]
+    # Colourful placeholder art so cover/image layout can be checked
+    # without running SDXL.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cover_art = out_dir / "sample-cover-art.png"
+    try:
+        from PIL import Image, ImageDraw
+        art = Image.new("RGB", (1024, 1024), (74, 31, 22))
+        draw = ImageDraw.Draw(art)
+        draw.ellipse((212, 120, 812, 720), fill=(246, 196, 83))
+        draw.polygon([(0, 1024), (360, 560), (650, 1024)], fill=(22, 122, 107))
+        draw.polygon([(420, 1024), (760, 620), (1024, 1024)], fill=(122, 52, 24))
+        draw.rectangle((0, 900, 1024, 1024), fill=(217, 164, 65))
+        art.save(cover_art)
+        verses[0].image_path = str(cover_art)
+        verses[0].image_caption = "కురుక్షేత్రంలో ఉదయం"
+    except Exception:
+        pass
     docx_path = out_dir / "sample-telugu-book.docx"
     pdf_path = out_dir / "sample-telugu-book.pdf"
     build_docx(chapters, verses, docx_path, "Sample Telugu Book (draft)")

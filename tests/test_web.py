@@ -14,6 +14,7 @@ from telugu_book.web import (
     WebApp,
     archive_leaf_hint,
     choose_archive_pdf,
+    merge_page_specs,
     parse_multipart,
     parse_progress,
     retrieve,
@@ -26,7 +27,11 @@ class FakeLLM:
         return "కర్మ చేయకుండా ఎవరూ ఉండలేరు. [Verse 5 (PDF page 107)]"
 
 
+PIPELINE_CONFIGS = []
+
+
 def fake_pipeline(config, progress_callback=None):
+    PIPELINE_CONFIGS.append(config)
     for message in [
         "page 1/2 (PDF page 107): rendering/OCR",
         "page 1/2: OCR correction (local LLM)",
@@ -74,6 +79,15 @@ class WebUnitTests(unittest.TestCase):
         ])
         self.assertEqual(chosen["name"], "Gita Ananda Bhashya Tika.pdf")
 
+    def test_merge_page_specs_for_same_job(self):
+        self.assertEqual(merge_page_specs("30-34", "35-39"), "30-39")
+        self.assertEqual(merge_page_specs("30-34", "40,38-39"), "30-34,38-40")
+        self.assertEqual(merge_page_specs("30-34", "32-36"), "30-36")
+        self.assertIsNone(merge_page_specs("30-34", ""))
+        self.assertIsNone(merge_page_specs(None, "35-39"))
+        with self.assertRaises(ValueError):
+            merge_page_specs("30-34", "39-35")
+
     def test_multipart_and_progress(self):
         body = (
             b"--BOUND\r\nContent-Disposition: form-data; name=\"pages\"\r\n\r\n"
@@ -111,6 +125,8 @@ class WebIntegrationTests(unittest.TestCase):
                     html = resp.read().decode("utf-8")
                 self.assertIn("Chat with the processed file", html)
                 self.assertIn("All progress", html)
+                self.assertIn("Local model (new jobs only)", html)
+                self.assertIn("Model for new/unfinished pages", html)
 
                 boundary = "----testboundary"
                 body = b""
@@ -155,6 +171,44 @@ class WebIntegrationTests(unittest.TestCase):
                 self.assertIn("కర్మ", chat["answer"])
                 self.assertEqual(chat["sources"][0]["label"],
                                  "Verse 5 (PDF page 107)")
+
+                request = urllib.request.Request(
+                    f"{base}/api/jobs/{job['id']}/add-pages",
+                    data=json.dumps({
+                        "pages": "112-113",
+                        "model": "qwen3:30b-a3b-instruct-2507-q4_K_M",
+                    }).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request) as resp:
+                    updated = json.loads(resp.read())["job"]
+                self.assertEqual(updated["options"]["pages"], "107-113")
+                # Model switch applies to new/unfinished work only, with
+                # completed checkpoints from the old model kept.
+                self.assertEqual(
+                    updated["options"]["model"],
+                    "qwen3:30b-a3b-instruct-2507-q4_K_M")
+                self.assertEqual(
+                    updated["options"]["checkpoint_models"],
+                    ["qwen3:32b-q4_K_M"])
+                self.assertTrue(
+                    updated["options"]["keep_completed_on_model_change"])
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    with urllib.request.urlopen(
+                            f"{base}/api/jobs/{job['id']}") as resp:
+                        detail = json.loads(resp.read())
+                    if detail["job"]["status"] == "done":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(detail["job"]["status"], "done")
+                config = PIPELINE_CONFIGS[-1]
+                self.assertEqual(
+                    config.llm_model,
+                    "qwen3:30b-a3b-instruct-2507-q4_K_M")
+                self.assertEqual(
+                    config.previous_llm_models, ("qwen3:32b-q4_K_M",))
+                self.assertTrue(config.keep_completed_on_model_change)
             finally:
                 server.shutdown()
                 server.server_close()

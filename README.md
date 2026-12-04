@@ -31,7 +31,10 @@ deterministic Devanagari → Telugu lipi            [checkpoint per verse]
 local LLM: pratipadartha (JSON) → tatparyam → summary (checked: longer
            than tatparyam, regenerated if not)    [checkpoint per field]
   ▼
-local Stable Diffusion image per verse/section    [cached, failure = skip]
+one realistic local Stable Diffusion image per chapter    [cached, failure = skip]
+  ▼
+colourful cover (first chapter image as cover art) + readable layout:
+verse cards, pratipadartha tables, tatparyam/vivaranam panels
   ▼
 DOCX first (Word/LibreOffice shape Telugu correctly; ReportLab does not)
   ▼
@@ -61,6 +64,7 @@ brew install tesseract tesseract-lang     # OCR engine + san/hin packs
 brew install --cask libreoffice           # DOCX -> PDF with Telugu shaping
 brew install ollama                       # or install Ollama.app
 ollama pull qwen2.5:32b-instruct-q4_K_M   # quality (~20 GB); fits 64 GB easily
+ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M  # faster MoE benchmark candidate (~19 GB)
 # faster alternative, roughly half the time at some quality cost:
 # ollama pull qwen2.5:14b-instruct-q4_K_M
 ```
@@ -174,7 +178,7 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
 | `--no-ocr` | Digital PDFs only |
 | `--no-ocr-correction` | Skip LLM OCR-correction pass |
 | `--images` / `--no-images` | Local image generation on/off |
-| `--image-frequency verse\|section`, `--image-every N` | Image density |
+| `--image-frequency chapter\|verse` (default chapter), `--image-every N` | Image density |
 | `--image-model`, `--image-size`, `--image-style` | Local SD model/size/style phrase |
 | `--summary-min-words N` | Summary floor (always also longer than tatparyam) |
 | `--show-devanagari` | Also show original Devanagari (off by default) |
@@ -191,12 +195,20 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
 - Verses that cannot be recovered are marked
   `[verse text not readable in source]` in place — never dropped, never
   filled from another edition.
-- Speed on M2 Max with a 32B Q4 model is roughly 30–60 s/verse for
-  pratipadartha+tatparyam+summary; a 1,000-verse book is an overnight run.
-  The 14B model roughly halves that. `--check` warns if the model may not
-  fit available memory.
+- Speed on M2 Max with a dense 32B Q4 model is dominated by LLM output
+  tokens. Prompt version 4 (token diet) keeps every required stage but
+  asks OCR correction for changed lines only on non-dense pages (dense pages use full-page correction), uses compact pratipadartha
+  JSON pairs in small (~140-char) chunks — a chunk whose reply hits the token cap is split and redone so no tail words are dropped — avoids repeating verses in two scripts, uses one uniform 8192-token context (alternating context sizes makes Ollama reload the model), targets vivaranam at ~18% longer than tatparyam, and reuses
+  identical corrected pages/segments within a run. Logs report output
+  tokens and tokens/sec for correction and verse generation when Ollama
+  provides timing. Actual gain depends on how many OCR lines change and
+  must be judged on the sample. `--check` warns if the model may not fit
+  available memory.
 - Image generation needs the one-time SDXL download; if it fails for a verse,
-  that image is skipped and the book continues.
+  that image is skipped and the book continues. Chapter images use a
+  photorealistic 85mm-style prompt, DPM++ Karras scheduler, 28 steps and
+  guidance 6.5; changing the image-quality version regenerates chapter
+  images once on resume while text checkpoints are reused.
 
 ## Tests
 
@@ -207,3 +219,5 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 Covers transliteration, segmentation (chapters/verses/unreadable),
 fingerprint-guarded checkpoint/resume, summary-longer-than-tatparyam
 regeneration, page ranges, and DOCX TOC field/bookmarks/hyperlinks/layout order.
+
+Existing jobs can be extended from the web UI with **Process more pages**: enter another range such as `35-39` (or blank for the full book). The combined selection is processed in the same job, reusing checkpoints for already-processed pages/verses and rebuilding Word/PDF/chat for the combined book. The **Model for new/unfinished pages** dropdown beside it can switch model (for example to the faster MoE) for the new pages only: completed correction/verse checkpoints from the previous model are kept, not redone. The model dropdown in “Select PDF” applies to new jobs only.

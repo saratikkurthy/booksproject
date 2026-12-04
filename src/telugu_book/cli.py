@@ -51,14 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Local runtime URL only (127.0.0.1/localhost); cloud URLs are refused")
     p.add_argument("--images", dest="images", action="store_true", default=True)
     p.add_argument("--no-images", dest="images", action="store_false")
-    p.add_argument("--image-frequency", choices=["verse", "section"], default="verse")
+    p.add_argument("--image-frequency", choices=["chapter", "verse", "section"], default="chapter")
     p.add_argument("--image-every", type=int, default=1,
                    help="With per-verse images, generate every Nth verse")
     p.add_argument("--image-model", default="stabilityai/stable-diffusion-xl-base-1.0")
     p.add_argument("--image-size", type=int, default=1024)
     p.add_argument("--image-style",
-                   default="traditional Indian devotional painting, warm natural colours, "
-                           "detailed, reverent, no text, no letters, no watermark")
+                   default="photorealistic cinematic film still, 85mm lens, sharp focus, natural human proportions, realistic skin texture, detailed faces and hands, authentic ancient Indian clothing and setting, rich natural colour, soft golden daylight, shallow depth of field, no text, no letters, no watermark")
     p.add_argument("--summary-min-words", type=int, default=None,
                    help="Minimum summary words (always also longer than tatparyam)")
     p.add_argument("--show-devanagari", action="store_true",

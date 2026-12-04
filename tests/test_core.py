@@ -9,9 +9,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telugu_book.checkpoint import CheckpointStore, fingerprint
 from telugu_book.docx_book import build_docx
-from telugu_book.generation import correct_ocr_page, ensure_summary, generate_verse
-from telugu_book.images import ImageBackendError, LocalImageGenerator
-from telugu_book.llm import parse_json_response
+from telugu_book.generation import (
+    correct_ocr_page,
+    ensure_pratipadartha,
+    ensure_summary,
+    generate_verse,
+    summary_target_words,
+)
+from telugu_book.config import Config
+from telugu_book.images import ImageBackendError, LocalImageGenerator, should_generate
+from telugu_book.llm import LocalLLM, parse_json_response
 from telugu_book.models import UNREADABLE, Chapter, Verse, WordMeaning
 from telugu_book.pdf_pages import parse_page_range, preprocess
 from telugu_book.segmentation import segment_pages
@@ -25,12 +32,13 @@ class FakeLLM:
         self.calls = []
         self.summary_attempts = 0
 
-    def generate(self, system, prompt, json_mode=False, temperature=0.2, max_tokens=None):
+    def generate(self, system, prompt, json_mode=False, temperature=0.2,
+                 max_tokens=None, context_tokens=None):
         self.calls.append(prompt)
         if json_mode:
-            return json.dumps({"words": [
-                {"word": "ధర్మక్షేత్రే", "meaning": "ధర్మక్షేత్రంలో"},
-                {"word": "కురుక్షేత్రే", "meaning": "కురుక్షేత్రంలో"},
+            return json.dumps({"w": [
+                ["ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో"],
+                ["కురుక్షేత్రే", "కురుక్షేత్రంలో"],
             ]}, ensure_ascii=False)
         if "vivaranam" in prompt or "expanded explanation" in prompt:
             self.summary_attempts += 1
@@ -107,6 +115,93 @@ class CheckpointTests(unittest.TestCase):
             store.clear_failed("v000001")
             self.assertFalse(store.is_failed("v000001"))
 
+    def test_model_switch_keeps_completed_checkpoints(self):
+        # Switching model inside an existing job must not redo completed
+        # correction/verse work: with keep_completed_on_model_change the
+        # previous model's checkpoints are reused (LLM must not be called
+        # at all here); without it, the same checkpoints are ignored.
+        from telugu_book import PROMPT_VERSION, pipeline
+
+        text = (
+            "अथ प्रथमोऽध्यायः\n"
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ १ ॥\n"
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ २ ॥\n"
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ ३ ॥\n"
+        )
+        _chapters, verses = segment_pages([(30, text)])
+        readable = [v for v in verses if not v.is_unreadable]
+        self.assertTrue(readable)
+        old_model = "qwen3:32b-q4_K_M"
+        new_model = "qwen3:30b-a3b-instruct-2507-q4_K_M"
+
+        class ExplodingLLM:
+            total_stats = {"output_tokens": 0, "eval_seconds": 0.0}
+
+            def generate(self, *args, **kwargs):
+                raise AssertionError("LLM called for completed checkpoint")
+
+        def run(tmp, keep):
+            root = Path(tmp)
+            input_pdf = root / "input.pdf"
+            input_pdf.write_bytes(b"%PDF-fake")
+            output = root / "output"
+            store = CheckpointStore(
+                output / ".checkpoint-telugu-book", log=lambda m: None)
+            store.write_guarded_text(
+                "page-0030.corrected", text,
+                fingerprint({
+                    "raw_sha256": fingerprint(text), "correction": True,
+                    "model": old_model, "prompt_version": PROMPT_VERSION,
+                }), {"page": 30})
+            for verse in readable:
+                verse.pratipadartha = [WordMeaning("ధర్మం", "ధర్మం")]
+                verse.tatparyam = "ధృతరాష్ట్రుడు అడుగుతున్నాడు."
+                verse.summary = ("ధృతరాష్ట్రుడు కురుక్షేత్రంలో ఏమి "
+                                 "జరిగిందో తెలుసుకోవాలని అడుగుతున్నాడు.")
+                verse.status = "done"
+                verse.generation_fingerprint = fingerprint({
+                    "verse": verse.devanagari, "model": old_model,
+                    "backend": "ollama", "prompt_version": PROMPT_VERSION,
+                    "summary_min_words": None,
+                })
+                store.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
+            config = Config(
+                input_pdf=input_pdf, output_dir=output, pages="30-30",
+                llm_model=new_model, images=False,
+                keep_completed_on_model_change=keep,
+                previous_llm_models=(old_model,) if keep else (),
+            )
+            logs = []
+            originals = {name: getattr(pipeline, name) for name in (
+                "pdf_page_count", "digital_text", "build_docx",
+                "convert_docx_to_pdf", "pdf_outline_pages")}
+            pipeline.pdf_page_count = lambda _p: 109
+            pipeline.digital_text = lambda _p, _n: text
+            pipeline.build_docx = lambda *a, **k: None
+            pipeline.convert_docx_to_pdf = lambda *a, **k: None
+            pipeline.pdf_outline_pages = lambda _p: {}
+            try:
+                report = pipeline.run_pipeline(
+                    config, llm=ExplodingLLM(),
+                    progress_callback=logs.append)
+            finally:
+                for name, value in originals.items():
+                    setattr(pipeline, name, value)
+            return report, logs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report, logs = run(tmp, keep=True)
+            self.assertEqual(report["failed_verses"], 0)
+            self.assertTrue(any(
+                "completed with previous model; kept" in line
+                for line in logs))
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _logs = run(tmp, keep=False)
+            self.assertGreater(report["failed_verses"], 0)
+
 
 class GenerationTests(unittest.TestCase):
     def test_correction_cannot_replace_page_with_unreadable_markers(self):
@@ -117,6 +212,56 @@ class GenerationTests(unittest.TestCase):
 
         raw = "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n" * 10
         self.assertEqual(correct_ocr_page(MarkerLLM(), raw), raw)
+    def test_correction_edits_only_changed_lines(self):
+        class EditLLM:
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.context_tokens = context_tokens
+                return json.dumps(
+                    {"edits": [[2, "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ १ ॥"]]},
+                    ensure_ascii=False)
+
+        raw = ("धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
+               "मामकाः पाण्डवाश्चैव किमकुर्वत सञजय ॥ १ ॥")
+        llm = EditLLM()
+        corrected = correct_ocr_page(llm, raw)
+        self.assertIn("सञ्जय", corrected)
+        self.assertTrue(corrected.startswith("धर्मक्षेत्रे"))
+        self.assertEqual(llm.context_tokens, 8192)
+
+    def test_dense_page_uses_full_correction_not_line_edits(self):
+        class DenseLLM:
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.json_mode = json_mode
+                return "धर्मक्षेत्रे कुरुक्षेत्रे ।\n" * 200
+
+        raw = "धर्मक्षेत्रे कुरुक्षेत्रे ।\n" * 200
+        llm = DenseLLM()
+        self.assertEqual(correct_ocr_page(llm, raw), raw)
+        self.assertFalse(llm.json_mode)
+
+    def test_invalid_correction_edits_fall_back_to_full_page(self):
+        class FallbackLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if json_mode:
+                    return '{"edits": [[99, "धर्मः"]]}'
+                return "धर्मक्षेत्रे कुरुक्षेत्रे ।"
+
+        llm = FallbackLLM()
+        self.assertEqual(
+            correct_ocr_page(llm, "धर्मक्षेत्रे कुरुक्षेत्रे ।"),
+            "धर्मक्षेत्रे कुरुक्षेत्रे ।",
+        )
+        self.assertEqual(llm.calls, 2)
     def test_summary_must_be_longer_than_tatparyam(self):
         verse = Verse("v000001", 1, 1, "1", "धर्मक्षेत्रे कुरुक्षेत्रे",
                       telugu="ధర్మక్షేత్రే కురుక్షేత్రే")
@@ -134,6 +279,104 @@ class GenerationTests(unittest.TestCase):
                 '{"word": "కర్మ", "meaning": "పని"}, {"word": "ఫల')
         data = parse_json_response(text)
         self.assertEqual(len(data["words"]), 2)
+    def test_parse_truncated_compact_pratipadartha_json(self):
+        text = '{"w": [["ధర్మః", "ధర్మం"], ["కర్మ", "పని"], ["ఫల'
+        data = parse_json_response(text)
+        self.assertEqual(data["w"], [["ధర్మః", "ధర్మం"], ["కర్మ", "పని"]])
+
+    def test_truncated_pratipadartha_chunk_is_split_not_salvaged(self):
+        # A reply cut off at the token cap must not be accepted as a
+        # partial word list: the chunk is split and both halves redone,
+        # so every source word still gets a meaning.
+        class TruncatingLLM:
+            def __init__(self):
+                self.last_stats = {}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                chunk = prompt.split("Verse (Devanagari): ", 1)[1]
+                chunk = chunk.split("\n", 1)[0]
+                words = chunk.split()
+                if len(chunk) > 60:
+                    self.last_stats = {"output_tokens": max_tokens,
+                                       "done_reason": "length"}
+                    return '{"w": [["ధర్మః", "ధర్మం"], ["కర్మ", "ప'
+                self.last_stats = {"output_tokens": 10,
+                                   "done_reason": "stop"}
+                return json.dumps(
+                    {"w": [["ధర్మః", "ధర్మం"]] * len(words)},
+                    ensure_ascii=False)
+
+        verse = Verse("v000001", 1, 1, "1", " ".join(["धर्मः"] * 30))
+        ensure_pratipadartha(TruncatingLLM(), verse)
+        self.assertEqual(len(verse.pratipadartha), 30)
+
+    def test_summary_target_is_only_modestly_longer(self):
+        verse = Verse("v000001", 1, 1, "1", "धर्मः",
+                      tatparyam=" ".join(["పదం"] * 100))
+        self.assertEqual(summary_target_words(verse, None), 118)
+
+    def test_summary_prompt_aims_above_minimum_without_pad_conflict(self):
+        # Regression: "at least N words, but do not pad" repeatedly gave
+        # summaries a few words short of tatparyam on Sarat's Mac, and
+        # each retry regenerated the whole vivaranam. The prompt must
+        # aim a little above the floor and, on retry, say exactly how
+        # many more words are needed.
+        from telugu_book import prompts
+
+        _system, prompt = prompts.summary("ధర్మః", "తాత్పర్యం.", 78)
+        self.assertIn("at least 78 words", prompt)
+        self.assertIn("88-98 words", prompt)
+        self.assertNotIn("do not pad", prompt)
+
+        previous = " ".join(["పదం"] * 58)
+        _system, retry = prompts.summary(
+            "ధర్మః", "తాత్పర్యం.", 78, previous_attempt=previous)
+        self.assertIn("58 words", retry)
+        self.assertIn("add at least 30 more words", retry)
+
+    def test_ollama_payload_uses_uniform_context_and_records_stats(self):
+        llm = LocalLLM()
+        captured = {}
+
+        def fake_request(method, path, payload=None):
+            captured.update(payload or {})
+            return {
+                "message": {"content": "ధర్మం"},
+                "prompt_eval_count": 10,
+                "eval_count": 20,
+                "eval_duration": 2_000_000_000,
+                "done_reason": "stop",
+            }
+
+        llm._request = fake_request
+        self.assertEqual(
+            llm.generate("system", "prompt", context_tokens=8192), "ధర్మం")
+        self.assertEqual(captured["options"]["num_ctx"], 8192)
+        self.assertEqual(captured["options"]["num_batch"], 1024)
+        self.assertEqual(captured["keep_alive"], "30m")
+        self.assertEqual(llm.total_stats["output_tokens"], 20)
+        self.assertEqual(llm.last_stats["eval_seconds"], 2.0)
+        self.assertEqual(llm.last_stats["done_reason"], "stop")
+
+    def test_health_requires_exact_model_tag(self):
+        # qwen3:32b installed must not count as the MoE model being
+        # available; otherwise an unpulled MoE passes the setup check
+        # and the run fails verse by verse instead of up front.
+        llm = LocalLLM(model="qwen3:30b-a3b-instruct-2507-q4_K_M")
+        llm.list_models = lambda: ["qwen3:32b-q4_K_M"]
+        ok, detail = llm.health()
+        self.assertFalse(ok)
+        self.assertIn(
+            "ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M", detail)
+        llm.list_models = lambda: [
+            "qwen3:32b-q4_K_M", "qwen3:30b-a3b-instruct-2507-q4_K_M"]
+        self.assertTrue(llm.health()[0])
+        # An untagged pull is reported by Ollama as "<name>:latest".
+        llm = LocalLLM(model="qwen3")
+        llm.list_models = lambda: ["qwen3:latest"]
+        self.assertTrue(llm.health()[0])
 
 
 class PreprocessTests(unittest.TestCase):
@@ -194,6 +437,8 @@ class DocxTests(unittest.TestCase):
                        toc_page_numbers={"chap_1": 3})
             with zipfile.ZipFile(out) as zf:
                 xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn("4A1F16", xml)            # colourful cover
+            self.assertIn("పదం", xml)               # pratipadartha table
             self.assertIn("TOC", xml)               # real TOC field
             self.assertIn("bookmarkStart", xml)     # chapter bookmark
             self.assertIn('w:anchor="chap_1"', xml)  # clickable TOC entry
@@ -206,6 +451,14 @@ class DocxTests(unittest.TestCase):
 
 
 class ImageBackendTests(unittest.TestCase):
+    def test_default_is_one_realistic_image_per_chapter(self):
+        config = Config()
+        self.assertEqual(config.image_frequency, "chapter")
+        self.assertIn("photorealistic", config.image_style)
+        self.assertTrue(should_generate(1, True, "chapter", 1))
+        self.assertFalse(should_generate(2, False, "chapter", 1))
+        self.assertTrue(should_generate(10, True, "chapter", 1))
+
     def test_default_sdxl_downloads_fp16_variant_only_in_float16(self):
         gen = LocalImageGenerator("stabilityai/stable-diffusion-xl-base-1.0")
         self.assertEqual(gen._load_kwargs(True),

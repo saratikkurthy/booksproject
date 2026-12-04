@@ -29,15 +29,21 @@ class Config:
     llm_url: str = "http://127.0.0.1:11434"
     llm_timeout: int = 900
     llm_retries: int = 3
+    # Explicit model switch inside an existing job (web "Process more
+    # pages"): completed correction/verse checkpoints made with one of
+    # these previous models are kept as-is, and only new or unfinished
+    # work uses llm_model. Without this, changing the model would
+    # fingerprint-invalidate every completed verse and redo hours of work.
+    keep_completed_on_model_change: bool = False
+    previous_llm_models: tuple[str, ...] = ()
 
     images: bool = True
-    image_frequency: str = "verse"  # verse | section
+    image_frequency: str = "chapter"  # chapter | verse (section = chapter alias)
     image_every: int = 1
     image_model: str = "stabilityai/stable-diffusion-xl-base-1.0"
     image_size: int = 1024
     image_style: str = (
-        "traditional Indian devotional painting, warm natural colours, "
-        "detailed, reverent, no text, no letters, no watermark"
+        "photorealistic cinematic film still, 85mm lens, sharp focus, natural human proportions, realistic skin texture, detailed faces and hands, authentic ancient Indian clothing and setting, rich natural colour, soft golden daylight, shallow depth of field, no text, no letters, no watermark"
     )
 
     summary_min_words: int | None = None
@@ -53,8 +59,8 @@ class Config:
     def validate(self) -> None:
         if self.split_spreads not in {"auto", "always", "never"}:
             raise ValueError("--split-spreads must be auto, always or never")
-        if self.image_frequency not in {"verse", "section"}:
-            raise ValueError("--image-frequency must be verse or section")
+        if self.image_frequency not in {"chapter", "verse", "section"}:
+            raise ValueError("--image-frequency must be chapter or verse")
         if self.llm_backend not in {"ollama", "llamacpp"}:
             raise ValueError("--llm-backend must be ollama or llamacpp")
         if self.dpi < 150:

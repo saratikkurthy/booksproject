@@ -99,16 +99,29 @@ class CheckpointStore:
 
     # -- fingerprint-guarded text units (pages) ----------------------------
     def read_guarded_text(self, name: str, expected_fp: str) -> str | None:
+        text, _matched = self.read_guarded_text_any(name, [expected_fp])
+        return text
+
+    def read_guarded_text_any(
+            self, name: str,
+            expected_fps: list[str]) -> tuple[str | None, str | None]:
+        """Read a guarded unit if its fingerprint matches any candidate.
+
+        Returns (text, matched_fingerprint). Used when a job explicitly
+        switches model but keeps completed checkpoints: the current
+        model's fingerprint is tried first, then previous models'.
+        """
         meta = self.read_json("pages", f"{name}.meta.json")
         if not meta:
-            return None
-        if meta.get("fingerprint") != expected_fp:
+            return None, None
+        matched = meta.get("fingerprint")
+        if matched not in expected_fps:
             self.log(
                 f"Checkpoint for {name} ignored: source/settings fingerprint "
                 "changed; it will be reprocessed instead of mixed with new results."
             )
-            return None
-        return self.read_text("pages", f"{name}.txt")
+            return None, None
+        return self.read_text("pages", f"{name}.txt"), matched
 
     def write_guarded_text(self, name: str, text: str, fp: str, extra: dict | None = None) -> None:
         self.write_text(text, "pages", f"{name}.txt")

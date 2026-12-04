@@ -8,6 +8,12 @@ Stage fingerprints:
 
 Changing one stage redoes only that stage. Ctrl+C is safe at any point:
 every completed page/verse/image is already on disk (atomic writes).
+
+Exception, only when explicitly requested (keep_completed_on_model_change):
+switching the LLM model inside an existing job keeps completed
+correction/verse checkpoints from the previous model(s) -- same raw/verse
+text and prompt version required -- and only new or unfinished work uses
+the new model. A prompt-version change still invalidates as usual.
 """
 from __future__ import annotations
 
@@ -20,13 +26,14 @@ from .config import Config
 from .docx_book import build_docx, chapter_verse_range, convert_docx_to_pdf, pdf_outline_pages
 from .generation import correct_ocr_page, generate_verse
 from .images import (
+    IMAGE_QUALITY_VERSION,
     ImageBackendError,
     LocalImageGenerator,
     image_backend_available,
     should_generate,
 )
-from .llm import LocalLLM
-from .models import UNREADABLE, Verse
+from .llm import LocalLLM, generate_local
+from .models import UNREADABLE, Verse, WordMeaning
 from .pdf_pages import (
     devanagari_count,
     digital_text,
@@ -61,6 +68,22 @@ class RunLog:
 
     def close(self) -> None:
         self._fh.close()
+
+
+def _llm_stats_snapshot(llm) -> dict | None:
+    stats = getattr(llm, "total_stats", None)
+    return dict(stats) if isinstance(stats, dict) else None
+
+
+def _log_llm_stats(log, label: str, before: dict | None, llm) -> None:
+    after = _llm_stats_snapshot(llm)
+    if not before or not after:
+        return
+    output_tokens = after.get("output_tokens", 0) - before.get("output_tokens", 0)
+    seconds = after.get("eval_seconds", 0.0) - before.get("eval_seconds", 0.0)
+    if output_tokens > 0 and seconds > 0:
+        log(f"  {label}: {output_tokens} output tokens, "
+            f"{output_tokens / seconds:.1f} tokens/sec")
 
 
 def run_pipeline(config: Config, llm=None, image_generator=None,
@@ -199,7 +222,14 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "raw_ocr": str(config.output_dir / f"{config.output_name}.raw-ocr.txt")}
 
     # ---- Stage 3: local-LLM OCR correction, checkpoint per page ----------
+    previous_models = (
+        [m for m in config.previous_llm_models if m and m != config.llm_model]
+        if config.keep_completed_on_model_change else [])
+    if previous_models:
+        log(f"Model for new/unfinished work: {config.llm_model}; completed "
+            f"checkpoints from {', '.join(previous_models)} will be kept")
     corrected_pages: list[tuple[int, str]] = []
+    correction_cache: dict[str, str] = {}
     for i, (page_no, raw) in enumerate(raw_pages, 1):
         name = f"page-{page_no:04d}.corrected"
         fp = fingerprint({
@@ -207,10 +237,28 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "model": config.llm_model if config.ocr_correction else None,
             "prompt_version": PROMPT_VERSION,
         })
-        cached = checkpoint.read_guarded_text(name, fp) if config.resume else None
+        candidate_fps = [fp] + [fingerprint({
+            "raw_sha256": fingerprint(raw),
+            "correction": config.ocr_correction,
+            "model": model if config.ocr_correction else None,
+            "prompt_version": PROMPT_VERSION,
+        }) for model in previous_models]
+        cached, matched_fp = (
+            checkpoint.read_guarded_text_any(name, candidate_fps)
+            if config.resume else (None, None))
         if cached is not None and not (config.retry_failed and checkpoint.is_failed(name)):
-            log(f"page {i}/{len(raw_pages)}: correction checkpoint reused")
+            kept = " (completed with previous model; kept)" \
+                if matched_fp != fp else ""
+            log(f"page {i}/{len(raw_pages)}: correction checkpoint reused{kept}")
+            correction_cache[fp] = cached
             corrected_pages.append((page_no, cached))
+            continue
+        if fp in correction_cache and not (
+                config.retry_failed and checkpoint.is_failed(name)):
+            corrected = correction_cache[fp]
+            log(f"page {i}/{len(raw_pages)}: identical page correction reused")
+            checkpoint.write_guarded_text(name, corrected, fp, {"page": page_no})
+            corrected_pages.append((page_no, corrected))
             continue
         if devanagari_count(raw) < 100:
             log(f"  page {page_no}: only {devanagari_count(raw)} Devanagari "
@@ -220,8 +268,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             corrected = raw
         else:
             log(f"page {i}/{len(raw_pages)}: OCR correction (local LLM)")
+            stats_before = _llm_stats_snapshot(llm)
             try:
-                corrected = correct_ocr_page(llm, raw)
+                corrected = correct_ocr_page(llm, raw, log=log)
+                _log_llm_stats(log, "OCR correction", stats_before, llm)
                 checkpoint.clear_failed(name)
             except Exception as exc:
                 log(f"  FAILED correction page {page_no}: {exc} (using raw OCR, marked)")
@@ -230,6 +280,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         log(f"  corrected page {page_no}: {len(raw)} raw chars -> "
             f"{len(corrected)} corrected chars, "
             f"{corrected.count(UNREADABLE)} unreadable marker(s)")
+        correction_cache[fp] = corrected
         checkpoint.write_guarded_text(name, corrected, fp, {"page": page_no})
         corrected_pages.append((page_no, corrected))
 
@@ -253,6 +304,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     def save_verse(verse: Verse) -> None:
         checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
 
+    generation_cache: dict[str, tuple[list[WordMeaning], str, str]] = {}
     for verse in verses:
         if verse.is_unreadable:
             save_verse(verse)
@@ -264,10 +316,23 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "summary_min_words": config.summary_min_words,
         })
         verse.generation_fingerprint = gen_fp
+        candidate_gen_fps = [gen_fp] + [fingerprint({
+            "verse": verse.devanagari, "model": model,
+            "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
+            "summary_min_words": config.summary_min_words,
+        }) for model in previous_models]
         saved = checkpoint.read_json("verses", f"{verse.id}.json") if config.resume else None
-        if saved and saved.get("generation_fingerprint") == gen_fp:
+        kept_from_previous_model = False
+        if (saved
+                and saved.get("generation_fingerprint") in candidate_gen_fps
+                and saved.get("devanagari") == verse.devanagari):
             restored = Verse.from_dict(saved)
+            kept_from_previous_model = (
+                saved.get("generation_fingerprint") != gen_fp)
             # Keep fresh segmentation identity; restore generated fields.
+            # Keep the original fingerprint too, so the checkpoint still
+            # records which model actually produced these fields.
+            verse.generation_fingerprint = saved["generation_fingerprint"]
             verse.pratipadartha = restored.pratipadartha
             verse.tatparyam = restored.tatparyam
             verse.summary = restored.summary
@@ -283,14 +348,38 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         save_verse(verse)  # transliteration checkpointed immediately
 
         complete = bool(verse.pratipadartha and verse.tatparyam and verse.summary)
+        if complete:
+            generation_cache[gen_fp] = (
+                [WordMeaning(w.word, w.meaning) for w in verse.pratipadartha],
+                verse.tatparyam,
+                verse.summary,
+            )
+        elif gen_fp in generation_cache and not (
+                config.retry_failed and checkpoint.is_failed(verse.id)):
+            words, tatparyam, summary = generation_cache[gen_fp]
+            verse.pratipadartha = [WordMeaning(w.word, w.meaning) for w in words]
+            verse.tatparyam = tatparyam
+            verse.summary = summary
+            verse.status = "done"
+            verse.error = ""
+            verse.generation_fingerprint = gen_fp
+            save_verse(verse)
+            checkpoint.clear_failed(verse.id)
+            log(f"verse {verse.global_index}/{len(verses)} done "
+                "(identical segment reused)")
+            continue
         if complete and not (config.retry_failed and checkpoint.is_failed(verse.id)):
-            log(f"verse {verse.global_index}/{len(verses)} done (checkpoint reused)")
+            kept = " (completed with previous model; kept)" \
+                if kept_from_previous_model else ""
+            log(f"verse {verse.global_index}/{len(verses)} done "
+                f"(checkpoint reused{kept})")
             continue
         if checkpoint.is_failed(verse.id) and not config.retry_failed and verse.status == "failed":
             log(f"verse {verse.global_index}/{len(verses)} previously failed; "
                 "use --retry-failed to reprocess only failed units")
             continue
         log(f"verse {verse.global_index}/{len(verses)}: pratipadartha/tatparyam/summary")
+        stats_before = _llm_stats_snapshot(llm)
         try:
             generate_verse(
                 llm, verse, config.summary_min_words, checkpoint=save_verse,
@@ -298,7 +387,19 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     f"verse {v.global_index}/{len(verses)}: {field} "
                     f"({len(v.devanagari)} source chars)"),
             )
+            # New/unfinished fields were just generated with the current
+            # model, so the checkpoint fingerprint becomes the current one
+            # (a fully kept previous-model verse never reaches here).
+            verse.generation_fingerprint = gen_fp
+            save_verse(verse)
             checkpoint.clear_failed(verse.id)
+            generation_cache[gen_fp] = (
+                [WordMeaning(w.word, w.meaning) for w in verse.pratipadartha],
+                verse.tatparyam,
+                verse.summary,
+            )
+            _log_llm_stats(log, f"verse {verse.global_index} generation",
+                           stats_before, llm)
             log(f"verse {verse.global_index} done "
                 f"(tatparyam {word_count(verse.tatparyam)} words, "
                 f"summary {word_count(verse.summary)} words)")
@@ -324,19 +425,24 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             seen_chapters: set[int] = set()
             backend_failed = False
             for verse in verses:
-                first_in_chapter = verse.chapter_index not in seen_chapters
-                seen_chapters.add(verse.chapter_index)
                 if verse.is_unreadable or not verse.tatparyam:
+                    verse.image_path = ""
                     continue
+                first_in_chapter = verse.chapter_index not in seen_chapters
                 if not should_generate(verse.global_index, first_in_chapter,
                                        config.image_frequency, config.image_every):
+                    # Do not let an older per-verse image checkpoint leak
+                    # into a book now configured for one image per chapter.
+                    verse.image_path = ""
                     continue
+                seen_chapters.add(verse.chapter_index)
                 image_path = checkpoint.path("images", f"{verse.id}.png")
                 meta_name = f"{verse.id}.image"
                 image_fp = fingerprint({
                     "tatparyam": verse.tatparyam, "summary": verse.summary,
                     "model": config.image_model, "size": config.image_size,
                     "style": config.image_style,
+                    "quality": IMAGE_QUALITY_VERSION,
                 })
                 if (config.resume and image_path.exists()
                         and verse.image_fingerprint == image_fp):
@@ -358,14 +464,18 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 try:
                     if not verse.image_prompt:
                         system, prompt = image_prompt(verse.tatparyam, verse.summary)
-                        verse.image_prompt = llm.generate(system, prompt, temperature=0.4, max_tokens=200)
+                        verse.image_prompt = generate_local(
+                            llm, system, prompt, temperature=0.4,
+                            max_tokens=120, context_tokens=8192)
                         save_verse(verse)
                     log(f"verse {verse.global_index}: generating local image")
                     image_generator.generate(verse.image_prompt, image_path)
                     if not verse.image_caption:
                         try:
                             system, prompt = image_caption(verse.summary)
-                            verse.image_caption = llm.generate(system, prompt, temperature=0.4, max_tokens=200)
+                            verse.image_caption = generate_local(
+                                llm, system, prompt, temperature=0.4,
+                                max_tokens=120, context_tokens=8192)
                         except Exception:
                             verse.image_caption = verse.summary.split("।")[0][:120]
                     verse.image_path = str(image_path)

@@ -43,9 +43,12 @@ def should_generate(
     frequency: str,
     every: int,
 ) -> bool:
-    if frequency == "section":
+    if frequency in {"chapter", "section"}:
         return is_first_in_chapter
     return (verse_index_in_book - 1) % every == 0
+
+
+IMAGE_QUALITY_VERSION = "dpmpp-karras-28-guidance-6.5-v2"
 
 
 class LocalImageGenerator:
@@ -95,6 +98,19 @@ class LocalImageGenerator:
                 "Download it once while online, then it works offline."
             )
             raise self._load_error from exc
+        # DPM++ with Karras sigmas generally gives cleaner SDXL detail
+        # in fewer steps than the default scheduler. Keep the default
+        # if a custom pipeline/scheduler cannot be converted.
+        try:
+            from diffusers import DPMSolverMultistepScheduler
+
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                pipe.scheduler.config,
+                algorithm_type="dpmsolver++",
+                use_karras_sigmas=True,
+            )
+        except Exception:
+            pass
         self._pipe = pipe.to(device)
         return self._pipe
 
@@ -104,10 +120,18 @@ class LocalImageGenerator:
         try:
             result = pipe(
                 prompt=prompt,
-                negative_prompt="text, letters, watermark, deformed hands, blurry",
+                negative_prompt=(
+                    "cartoon, illustration, painting, CGI, 3d render, "
+                    "plastic or waxy skin, artificial, fabricated, deformed "
+                    "hands, deformed faces, extra fingers, extra limbs, "
+                    "duplicate people, crowd, modern clothing, smartphone, "
+                    "text, letters, watermark, logo, low resolution, blurry, "
+                    "oversaturated, noisy"
+                ),
                 width=self.size,
                 height=self.size,
-                num_inference_steps=30,
+                num_inference_steps=28,
+                guidance_scale=6.5,
             )
             image = result.images[0]
         except Exception as exc:
