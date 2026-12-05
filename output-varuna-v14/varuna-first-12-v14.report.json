@@ -1,0 +1,19 @@
+{
+  "title": "వారుణోపపురాణం",
+  "pages_processed": [
+    1,
+    2
+  ],
+  "chapters": 1,
+  "verses_found": 12,
+  "unreadable_verses": 0,
+  "failed_verses": 0,
+  "summary_length_violations": [],
+  "images_generated_or_reused": 2,
+  "images_skipped": 0,
+  "docx": "output-varuna-v14/varuna-first-12-v14.docx",
+  "pdf": "output-varuna-v14/varuna-first-12-v14.pdf",
+  "checkpoint": "output-varuna-v14/.checkpoint-varuna-first-12-v14",
+  "failures": {},
+  "note": "Machine-generated meanings are a draft; verify before publication."
+}
