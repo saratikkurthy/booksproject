@@ -26,7 +26,7 @@ from . import PREPROCESS_VERSION, PROMPT_VERSION
 from .checkpoint import CheckpointStore, fingerprint, sha256_file
 from .config import Config
 from .docx_book import LBL_INTRO, build_docx, chapter_label, convert_docx_to_pdf, pdf_outline_pages
-from .generation import correct_ocr_page, generate_verse
+from .generation import correct_ocr_page, correct_verse_text, generate_verse
 from .images import (
     IMAGE_QUALITY_VERSION,
     ImageBackendError,
@@ -441,6 +441,76 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
          "verses": [v.to_dict() for v in verses]},
         "segmentation.json",
     )
+
+    # Verse-level OCR correction: page correction often leaves single
+    # character errors that then corrupt every meaning. Correct each
+    # short verse separately, checkpointed by fingerprint.
+    if config.ocr_correction and not config.ocr_only:
+        pending_verse_correction: dict[str, list[Verse]] = {}
+        readable_for_context = [v for v in verses if not v.is_unreadable]
+        correction_context: dict[str, str] = {}
+        for pos, item in enumerate(readable_for_context):
+            parts = []
+            if pos > 0:
+                parts.append(
+                    f"Previous: {readable_for_context[pos - 1].devanagari}")
+            if pos + 1 < len(readable_for_context):
+                parts.append(
+                    f"Next: {readable_for_context[pos + 1].devanagari}")
+            correction_context[item.id] = "\n".join(parts)
+        for verse in verses:
+            if verse.is_unreadable or len(verse.devanagari) > 1000:
+                continue
+            fp = fingerprint({
+                "verse": verse.devanagari, "model": config.llm_model,
+                "prompt_version": PROMPT_VERSION, "stage": "verse-correction",
+            })
+            verse.correction_fingerprint = fp
+            saved = (checkpoint.read_json("verses", f"{verse.id}.json")
+                     if config.resume else None)
+            if saved and saved.get("correction_fingerprint") == fp \
+                    and saved.get("devanagari"):
+                verse.devanagari = saved["devanagari"]
+                verse.telugu = devanagari_to_telugu(verse.devanagari)
+            else:
+                pending_verse_correction.setdefault(fp, []).append(verse)
+        if pending_verse_correction:
+            log(f"Verse-level OCR correction: "
+                f"{sum(len(g) for g in pending_verse_correction.values())} "
+                f"verse(s) with {config.effective_workers} worker(s)")
+
+            def correct_verse_group(group: list[Verse]) -> None:
+                leader = group[0]
+                try:
+                    corrected = correct_verse_text(
+                        llm, leader.devanagari,
+                        correction_context.get(leader.id, ""))
+                except LLMUnavailableError:
+                    raise
+                except Exception as exc:
+                    log(f"  verse {leader.global_index}: verse correction "
+                        f"failed ({exc}); keeping page-corrected text")
+                    corrected = leader.devanagari
+                for item in group:
+                    item.devanagari = corrected
+                    item.telugu = devanagari_to_telugu(corrected)
+                    saved = checkpoint.read_json(
+                        "verses", f"{item.id}.json") or item.to_dict()
+                    saved.update({
+                        "devanagari": item.devanagari,
+                        "telugu": item.telugu,
+                        "correction_fingerprint": item.correction_fingerprint,
+                    })
+                    checkpoint.write_json(saved, "verses", f"{item.id}.json")
+                log(f"verse {leader.global_index}/{len(verses)}: "
+                    "verse OCR correction complete")
+
+            with ThreadPoolExecutor(
+                    max_workers=config.effective_workers) as executor:
+                futures = [executor.submit(correct_verse_group, group)
+                           for group in pending_verse_correction.values()]
+                _wait_with_heartbeat(log, "Verse OCR correction", futures,
+                                     time.monotonic())
 
     # Story context for vivaranam: neighbouring verses from the same
     # book only, as in the Muse Varuna Purana output.

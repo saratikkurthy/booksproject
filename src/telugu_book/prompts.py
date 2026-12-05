@@ -52,6 +52,32 @@ OCR text:
 {raw_page_text}"""
 
 
+def verse_correction(verse_devanagari: str, context: str = "") -> tuple[str, str]:
+    return SYSTEM, f"""Correct OCR errors in this single Devanagari verse.
+
+Rules:
+- Fix OCR character errors so every word is real, grammatically valid
+  Sanskrit/Hindi in context. If a word is not a valid word, or breaks the
+  grammar/metre, infer the intended word from context: dropped initial अ,
+  wrong conjunct, split word, or one wrong letter are common OCR errors.
+  For example, in a list of divine epithets व्ययाय must be अव्ययाय, and
+  परमं गृह्यं must be परमं गुह्यं. Check similar-looking letters carefully:
+  ध/घ/ग्य, भ/म, व/ब, श/स, ण/न, and dropped anusvara/visarga.
+- Use the neighbouring-verse context only to judge grammar and intended
+  words; do not copy text from it into this verse.
+- Preserve the same number of lines, line breaks, speaker lines, danda marks
+  and verse numbers. Do not add, remove, merge or reorder lines.
+- Do not translate, explain, modernise or silently emend a doubtful printed
+  reading; if a word is genuinely doubtful, keep it exactly.
+- Output only the corrected Devanagari verse, nothing else.
+
+Context:
+{context}
+
+Verse:
+{verse_devanagari}"""
+
+
 def pratipadartha(verse_devanagari: str, verse_telugu: str = "",
                   retry_feedback: str = "") -> tuple[str, str]:
     # verse_telugu is accepted for call-site compatibility but intentionally

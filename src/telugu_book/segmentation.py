@@ -314,11 +314,23 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
                         and len(" ".join(buffer)) > 80))
                 if plausible and contains_devanagari(match.group("body")):
                     buffer.append(match.group("body").strip())
-                    label = (expected_number
-                             if expected_number and number > expected_number + 1
-                             else number)
-                    add_verse("\n".join(buffer), str(label),
-                              buffer_page or page_no, speaker=pending_speaker)
+                    if (expected_number and number > expected_number
+                            and len(buffer) >= 4):
+                        # Several two-line verses merged because their
+                        # printed numbers were lost in OCR/correction.
+                        start = expected_number
+                        lines = [item for item in buffer
+                                 if not _is_speaker(item)]
+                        for offset in range(0, len(lines), 2):
+                            add_verse("\n".join(lines[offset:offset + 2]),
+                                      str(start + offset // 2),
+                                      buffer_page or page_no,
+                                      speaker=pending_speaker)
+                            pending_speaker = ""
+                    else:
+                        add_verse("\n".join(buffer), str(number),
+                                  buffer_page or page_no,
+                                  speaker=pending_speaker)
                     buffer = []
                     pending_speaker = ""
                     expected_number = number + 1

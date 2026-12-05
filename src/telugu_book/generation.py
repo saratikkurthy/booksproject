@@ -153,6 +153,30 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
                      for c in chunks)
 
 
+def correct_verse_text(llm, text: str, context: str = "") -> str:
+    """Verse-level OCR correction, proofread twice, strict guardrails."""
+    current = text
+    for _ in range(2):
+        system, prompt = prompts.verse_correction(current, context)
+        corrected = generate_local(
+            llm, system, prompt, temperature=0.0,
+            max_tokens=min(900, max(200, len(text) * 2)),
+            context_tokens=8192,
+        ).strip()
+        raw_lines = [line for line in text.splitlines() if line.strip()]
+        corrected_lines = [line for line in corrected.splitlines()
+                           if line.strip()]
+        if (len(corrected_lines) != len(raw_lines)
+                or _devanagari_count(corrected)
+                < _devanagari_count(text) * 0.8
+                or len(corrected) > len(text) * 1.4 + 40):
+            break
+        if corrected == current:
+            break
+        current = corrected
+    return current
+
+
 def pratipadartha_text(verse: Verse) -> str:
     return "; ".join(f"{w.word} = {w.meaning}" for w in verse.pratipadartha)
 

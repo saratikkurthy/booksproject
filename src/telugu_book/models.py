@@ -70,6 +70,7 @@ class Verse:
     status: str = "pending"  # pending | done | failed | unreadable
     error: str = ""
     generation_fingerprint: str = ""
+    correction_fingerprint: str = ""
     image_fingerprint: str = ""
 
     @property
