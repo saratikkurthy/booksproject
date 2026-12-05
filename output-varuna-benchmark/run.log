@@ -846,3 +846,317 @@
 [10:46:07]   raw OCR page 1: 956 chars
 [10:46:07] page 2/2 (PDF page 2): rendering/OCR
 [10:46:07]   rendered page 2: 2550x3300px, ink coverage 5.96%
+[10:46:08]   raw OCR page 2: 1096 chars
+[10:46:08] Parallel OCR correction: 2 page(s) with 8 worker(s). Ollama must be started with OLLAMA_NUM_PARALLEL=8 for true parallelism.
+[10:46:08] page 1/2: OCR correction (local LLM)
+[10:46:08] page 2/2: OCR correction (local LLM)
+[10:47:08] OCR correction still running: 0/2 task(s) complete, 2 pending, 1m 00s elapsed
+[10:47:16]   OCR correction: 285 output tokens, 7.0 tokens/sec
+[10:47:16]   corrected page 1: 956 raw chars -> 945 corrected chars, 0 unreadable marker(s)
+[10:47:16] page 1/2: correction complete
+[10:47:16] OCR correction still running: 1/2 task(s) complete, 1 pending, 1m 07s elapsed
+[10:47:24]   OCR correction: 383 output tokens, 6.5 tokens/sec
+[10:47:24]   corrected page 2: 1096 raw chars -> 1098 corrected chars, 0 unreadable marker(s)
+[10:47:24] page 2/2: correction complete
+[10:47:24] OCR correction aggregate: 668 output tokens in 75.5 sec = 8.8 tokens/sec across 8 worker(s)
+[10:47:24] Segmentation: 1 chapter(s), 12 verse(s)/segment(s), 0 unreadable
+[10:47:24] Verse-level OCR correction: 12 verse(s) with 8 worker(s)
+[10:48:24] Verse OCR correction still running: 0/12 task(s) complete, 12 pending, 1m 00s elapsed
+[10:48:33] verse 5/12: verse OCR correction complete
+[10:48:33] Verse OCR correction still running: 1/12 task(s) complete, 11 pending, 1m 09s elapsed
+[10:48:40] verse 2/12: verse OCR correction complete
+[10:48:40] verse 4/12: verse OCR correction complete
+[10:48:40] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 1m 16s elapsed
+[10:48:40] Verse OCR correction still running: 3/12 task(s) complete, 9 pending, 1m 16s elapsed
+[10:48:45] verse 1/12: verse OCR correction complete
+[10:48:45] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 1m 21s elapsed
+[10:48:47] verse 6/12: verse OCR correction complete
+[10:48:47] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 1m 23s elapsed
+[10:48:51] verse 8/12: verse OCR correction complete
+[10:48:51] Verse OCR correction still running: 6/12 task(s) complete, 6 pending, 1m 27s elapsed
+[10:48:52] verse 3/12: verse OCR correction complete
+[10:48:52] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 1m 28s elapsed
+[10:48:53] verse 11/12: verse OCR correction complete
+[10:48:53] Verse OCR correction still running: 8/12 task(s) complete, 4 pending, 1m 29s elapsed
+[10:49:04] verse 12/12: verse OCR correction complete
+[10:49:04] Verse OCR correction still running: 9/12 task(s) complete, 3 pending, 1m 40s elapsed
+[10:49:08] verse 7/12: verse OCR correction complete
+[10:49:08] Verse OCR correction still running: 10/12 task(s) complete, 2 pending, 1m 43s elapsed
+[10:49:17] verse 9/12: verse OCR correction complete
+[10:49:17] Verse OCR correction still running: 11/12 task(s) complete, 1 pending, 1m 53s elapsed
+[10:49:19] verse 10/12: verse OCR correction complete
+[10:49:19] Parallel verse generation: 12 verse(s)/segment(s) in 12 unique task(s) with 8 worker(s). Ollama must be started with OLLAMA_NUM_PARALLEL=8 for true parallelism.
+[10:49:19] verse 1/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 2/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 1/12: pratipadartha (78 source chars)
+[10:49:19] verse 3/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 4/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 5/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 2/12: pratipadartha (72 source chars)
+[10:49:19] verse 6/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 6/12: pratipadartha (80 source chars)
+[10:49:19] verse 3/12: pratipadartha (93 source chars)
+[10:49:19] verse 8/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 4/12: pratipadartha (74 source chars)
+[10:49:19] verse 5/12: pratipadartha (68 source chars)
+[10:49:19] verse 7/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:49:19] verse 7/12: pratipadartha (122 source chars)
+[10:49:19] verse 8/12: pratipadartha (86 source chars)
+[10:50:19] Verse generation still running: 0/12 task(s) complete, 12 pending, 1m 00s elapsed
+[10:50:45] verse 2/12: tatparyam (72 source chars)
+[10:50:59] verse 6/12: tatparyam (80 source chars)
+[10:51:11] verse 5/12: tatparyam (68 source chars)
+[10:51:19] Verse generation still running: 0/12 task(s) complete, 12 pending, 2m 00s elapsed
+[10:51:20] verse 4/12: tatparyam (74 source chars)
+[10:51:38] verse 2/12: vivaranam (72 source chars)
+[10:51:56] verse 3/12: tatparyam (93 source chars)
+[10:52:13] verse 1/12: tatparyam (78 source chars)
+[10:52:19] Verse generation still running: 0/12 task(s) complete, 12 pending, 3m 00s elapsed
+[10:52:22] verse 6/12: vivaranam (80 source chars)
+[10:52:33] verse 7/12: tatparyam (122 source chars)
+[10:52:43] verse 4/12: vivaranam (74 source chars)
+[10:53:16] verse 3/12: vivaranam (93 source chars)
+[10:53:19] Verse generation still running: 0/12 task(s) complete, 12 pending, 4m 00s elapsed
+[10:53:32] verse 5/12: vivaranam (68 source chars)
+[10:53:48] verse 1/12: vivaranam (78 source chars)
+[10:53:58] verse 8/12: tatparyam (86 source chars)
+[10:54:17] verse 6/12: bhavam (80 source chars)
+[10:54:19] Verse generation still running: 0/12 task(s) complete, 12 pending, 5m 00s elapsed
+[10:54:33] verse 4/12: bhavam (74 source chars)
+[10:54:44] verse 7/12: vivaranam (122 source chars)
+[10:55:01] verse 2/12: bhavam (72 source chars)
+[10:55:18]   verse 6 generation: 1076 output tokens, 3.4 tokens/sec
+[10:55:18] verse 6 done (1/12 generation complete; tatparyam 19 words, summary 30 words)
+[10:55:18] verse 9/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:55:18] Verse generation still running: 1/12 task(s) complete, 11 pending, 5m 59s elapsed
+[10:55:18] verse 9/12: pratipadartha (91 source chars)
+[10:55:24] verse 8/12: vivaranam (86 source chars)
+[10:55:37] verse 3/12: bhavam (93 source chars)
+[10:55:49]   verse 4 generation: 1136 output tokens, 3.2 tokens/sec
+[10:55:49] verse 4 done (2/12 generation complete; tatparyam 16 words, summary 31 words)
+[10:55:49] verse 10/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:55:49] verse 10/12: pratipadartha (86 source chars)
+[10:55:49] Verse generation still running: 2/12 task(s) complete, 10 pending, 6m 30s elapsed
+[10:56:03]   verse 2 generation: 1194 output tokens, 3.2 tokens/sec
+[10:56:03] verse 2 done (3/12 generation complete; tatparyam 14 words, summary 46 words)
+[10:56:03] verse 11/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:56:03] Verse generation still running: 3/12 task(s) complete, 9 pending, 6m 44s elapsed
+[10:56:03] verse 11/12: pratipadartha (40 source chars)
+[10:56:12] verse 1/12: bhavam (78 source chars)
+[10:56:31]   verse 3 generation: 1285 output tokens, 3.3 tokens/sec
+[10:56:31] verse 3 done (4/12 generation complete; tatparyam 15 words, summary 28 words)
+[10:56:31] verse 12/12: pratipadartha/tatparyam/vivaranam/bhavam
+[10:56:31] Verse generation still running: 4/12 task(s) complete, 8 pending, 7m 12s elapsed
+[10:56:31] verse 12/12: pratipadartha (36 source chars)
+[10:56:32] verse 5/12: bhavam (68 source chars)
+[10:56:59]   verse 1 generation: 1363 output tokens, 3.2 tokens/sec
+[10:56:59] verse 1 done (5/12 generation complete; tatparyam 21 words, summary 31 words)
+[10:56:59] Verse generation still running: 5/12 task(s) complete, 7 pending, 7m 40s elapsed
+[10:57:09] verse 8/12: bhavam (86 source chars)
+[10:57:18] verse 7/12: bhavam (122 source chars)
+[10:57:34] verse 11/12: tatparyam (40 source chars)
+[10:57:58] verse 12/12: tatparyam (36 source chars)
+[10:57:59] Verse generation still running: 5/12 task(s) complete, 7 pending, 8m 40s elapsed
+[10:58:07]   verse 5 generation: 1551 output tokens, 3.3 tokens/sec
+[10:58:07] verse 5 done (6/12 generation complete; tatparyam 36 words, summary 40 words)
+[10:58:07] Verse generation still running: 6/12 task(s) complete, 6 pending, 8m 48s elapsed
+[10:58:12] verse 11/12: vivaranam (40 source chars)
+[10:58:21]   verse 8 generation: 1572 output tokens, 3.2 tokens/sec
+[10:58:21] verse 8 done (7/12 generation complete; tatparyam 16 words, summary 23 words)
+[10:58:21] Verse generation still running: 7/12 task(s) complete, 5 pending, 9m 01s elapsed
+[10:58:23] verse 10/12: tatparyam (86 source chars)
+[10:58:37]   verse 7 generation: 1599 output tokens, 3.2 tokens/sec
+[10:58:37] verse 7 done (8/12 generation complete; tatparyam 24 words, summary 33 words)
+[10:58:37] Verse generation still running: 8/12 task(s) complete, 4 pending, 9m 17s elapsed
+[10:58:39] verse 9/12: tatparyam (91 source chars)
+[10:58:58] verse 12/12: vivaranam (36 source chars)
+[10:59:37] Verse generation still running: 8/12 task(s) complete, 4 pending, 10m 17s elapsed
+[11:00:04] verse 11/12: bhavam (40 source chars)
+[11:00:12] verse 9/12: vivaranam (91 source chars)
+[11:00:37] Verse generation still running: 8/12 task(s) complete, 4 pending, 11m 17s elapsed
+[11:00:46] verse 10/12: vivaranam (86 source chars)
+[11:00:52] verse 12/12: bhavam (36 source chars)
+[11:01:15]   verse 11 generation: 760 output tokens, 2.6 tokens/sec
+[11:01:15] verse 11 done (9/12 generation complete; tatparyam 12 words, summary 22 words)
+[11:01:15] Verse generation still running: 9/12 task(s) complete, 3 pending, 11m 56s elapsed
+[11:01:39]   verse 12 generation: 746 output tokens, 2.6 tokens/sec
+[11:01:39] verse 12 done (10/12 generation complete; tatparyam 9 words, summary 25 words)
+[11:01:39] Verse generation still running: 10/12 task(s) complete, 2 pending, 12m 20s elapsed
+[11:02:30] verse 9/12: bhavam (91 source chars)
+[11:02:39] Verse generation still running: 10/12 task(s) complete, 2 pending, 13m 20s elapsed
+[11:02:42] verse 10/12: bhavam (86 source chars)
+[11:03:26]   verse 9 generation: 1379 output tokens, 3.0 tokens/sec
+[11:03:26] verse 9 done (11/12 generation complete; tatparyam 16 words, summary 36 words)
+[11:03:26] Verse generation still running: 11/12 task(s) complete, 1 pending, 14m 07s elapsed
+[11:03:32]   verse 10 generation: 1378 output tokens, 3.2 tokens/sec
+[11:03:32] verse 10 done (12/12 generation complete; tatparyam 23 words, summary 28 words)
+[11:03:32] Verse generation aggregate: 15039 output tokens in 853.2 sec = 17.6 tokens/sec across 8 worker(s)
+[11:06:04] Book introduction generated
+[11:06:24] Generating local cover image
+[11:07:30] verse 4: generating local image
+[11:08:28] Word book written: output-varuna-benchmark/varuna-first-12.docx
+[11:08:29] PDF book written: output-varuna-benchmark/varuna-first-12.pdf
+[11:08:30] TOC page numbers updated from PDF outline: {'introduction': 3, 'chap_1': 5}
+[11:08:30] Done: 12 verses, 0 unreadable, 0 failed, 2 images. Sample-first gate: approve this sample before a full-book run.
+[11:09:43] Resume off: previous checkpoint moved to output-varuna-benchmark/.checkpoint-varuna-first-12.ignored-1796490583
+[11:09:43] Input: varuna_purana.pdf (28 pages); processing pages 1-2
+[11:09:43] Ollama reachable; model qwen3:32b-q4_K_M available
+[11:09:43] page 1/2 (PDF page 1): rendering/OCR
+[11:09:43]   rendered page 1: 2550x3300px, ink coverage 5.30%
+[11:09:44]   raw OCR page 1: 956 chars
+[11:09:44] page 2/2 (PDF page 2): rendering/OCR
+[11:09:44]   rendered page 2: 2550x3300px, ink coverage 5.96%
+[11:09:45]   raw OCR page 2: 1096 chars
+[11:09:45] Parallel OCR correction: 2 page(s) with 8 worker(s). Ollama must be started with OLLAMA_NUM_PARALLEL=8 for true parallelism.
+[11:09:45] page 1/2: OCR correction (local LLM)
+[11:09:45] page 2/2: OCR correction (local LLM)
+[11:10:45] OCR correction still running: 0/2 task(s) complete, 2 pending, 1m 00s elapsed
+[11:10:52]   OCR correction: 285 output tokens, 5.6 tokens/sec
+[11:10:52]   corrected page 1: 956 raw chars -> 945 corrected chars, 0 unreadable marker(s)
+[11:10:52] page 1/2: correction complete
+[11:10:52] OCR correction still running: 1/2 task(s) complete, 1 pending, 1m 06s elapsed
+[11:11:00]   OCR correction: 383 output tokens, 8.0 tokens/sec
+[11:11:00]   corrected page 2: 1096 raw chars -> 1098 corrected chars, 0 unreadable marker(s)
+[11:11:00] page 2/2: correction complete
+[11:11:00] OCR correction aggregate: 668 output tokens in 74.9 sec = 8.9 tokens/sec across 8 worker(s)
+[11:11:00] Segmentation: 1 chapter(s), 12 verse(s)/segment(s), 0 unreadable
+[11:11:00] Verse-level OCR correction: 12 verse(s) with 8 worker(s)
+[11:12:00] Verse OCR correction still running: 0/12 task(s) complete, 12 pending, 1m 00s elapsed
+[11:13:00] Verse OCR correction still running: 0/12 task(s) complete, 12 pending, 2m 00s elapsed
+[11:13:21] verse 5/12: verse OCR correction complete
+[11:13:21] Verse OCR correction still running: 1/12 task(s) complete, 11 pending, 2m 20s elapsed
+[11:13:36] verse 2/12: verse OCR correction complete
+[11:13:36] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 2m 35s elapsed
+[11:13:49] verse 1/12: verse OCR correction complete
+[11:13:49] Verse OCR correction still running: 3/12 task(s) complete, 9 pending, 2m 48s elapsed
+[11:13:59] verse 6/12: verse OCR correction complete
+[11:13:59] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 2m 58s elapsed
+[11:14:00] verse 4/12: verse OCR correction complete
+[11:14:00] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 2m 59s elapsed
+[11:14:19] verse 3/12: verse OCR correction complete
+[11:14:19] Verse OCR correction still running: 6/12 task(s) complete, 6 pending, 3m 18s elapsed
+[11:14:20] verse 8/12: verse OCR correction complete
+[11:14:20] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 3m 19s elapsed
+[11:14:21] verse 11/12: verse OCR correction complete
+[11:14:21] Verse OCR correction still running: 8/12 task(s) complete, 4 pending, 3m 20s elapsed
+[11:14:35] verse 12/12: verse OCR correction complete
+[11:14:35] Verse OCR correction still running: 9/12 task(s) complete, 3 pending, 3m 34s elapsed
+[11:14:40] verse 7/12: verse OCR correction complete
+[11:14:40] Verse OCR correction still running: 10/12 task(s) complete, 2 pending, 3m 39s elapsed
+[11:14:50] verse 9/12: verse OCR correction complete
+[11:14:50] Verse OCR correction still running: 11/12 task(s) complete, 1 pending, 3m 50s elapsed
+[11:14:51] verse 10/12: verse OCR correction complete
+[11:14:51] Parallel verse generation: 12 verse(s)/segment(s) in 12 unique task(s) with 8 worker(s). Ollama must be started with OLLAMA_NUM_PARALLEL=8 for true parallelism.
+[11:14:51] verse 1/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 2/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 1/12: pratipadartha (78 source chars)
+[11:14:51] verse 3/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 4/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 2/12: pratipadartha (72 source chars)
+[11:14:51] verse 5/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 5/12: pratipadartha (73 source chars)
+[11:14:51] verse 7/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 7/12: pratipadartha (122 source chars)
+[11:14:51] verse 8/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 4/12: pratipadartha (77 source chars)
+[11:14:51] verse 6/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:14:51] verse 3/12: pratipadartha (93 source chars)
+[11:14:51] verse 8/12: pratipadartha (86 source chars)
+[11:14:51] verse 6/12: pratipadartha (80 source chars)
+[11:15:51] Verse generation still running: 0/12 task(s) complete, 12 pending, 1m 00s elapsed
+[11:16:23] verse 2/12: tatparyam (72 source chars)
+[11:16:37] verse 6/12: tatparyam (80 source chars)
+[11:16:51] Verse generation still running: 0/12 task(s) complete, 12 pending, 2m 00s elapsed
+[11:16:58] verse 5/12: tatparyam (73 source chars)
+[11:17:07] verse 4/12: tatparyam (77 source chars)
+[11:17:15] verse 1/12: tatparyam (78 source chars)
+[11:17:26] verse 2/12: vivaranam (72 source chars)
+[11:17:48] verse 6/12: vivaranam (80 source chars)
+[11:17:51] Verse generation still running: 0/12 task(s) complete, 12 pending, 3m 00s elapsed
+[11:18:04] verse 3/12: tatparyam (93 source chars)
+[11:18:26] verse 1/12: vivaranam (78 source chars)
+[11:18:38] verse 8/12: tatparyam (86 source chars)
+[11:18:51] Verse generation still running: 0/12 task(s) complete, 12 pending, 4m 00s elapsed
+[11:18:55] verse 5/12: vivaranam (73 source chars)
+[11:19:05] verse 4/12: vivaranam (77 source chars)
+[11:19:15] verse 7/12: tatparyam (122 source chars)
+[11:19:37] verse 3/12: vivaranam (93 source chars)
+[11:19:51] Verse generation still running: 0/12 task(s) complete, 12 pending, 5m 00s elapsed
+[11:19:52] verse 6/12: bhavam (80 source chars)
+[11:20:09] verse 2/12: bhavam (72 source chars)
+[11:20:37]   verse 6 generation: 1037 output tokens, 3.4 tokens/sec
+[11:20:37] verse 6 done (1/12 generation complete; tatparyam 22 words, summary 29 words)
+[11:20:37] verse 9/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:20:37] Verse generation still running: 1/12 task(s) complete, 11 pending, 5m 45s elapsed
+[11:20:37] verse 9/12: pratipadartha (94 source chars)
+[11:20:46] verse 8/12: vivaranam (86 source chars)
+[11:20:57] verse 1/12: bhavam (78 source chars)
+[11:21:07]   verse 2 generation: 1081 output tokens, 3.4 tokens/sec
+[11:21:07] verse 2 done (2/12 generation complete; tatparyam 14 words, summary 37 words)
+[11:21:07] verse 10/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:21:07] Verse generation still running: 2/12 task(s) complete, 10 pending, 6m 15s elapsed
+[11:21:07] verse 10/12: pratipadartha (86 source chars)
+[11:21:07] verse 7/12: vivaranam (122 source chars)
+[11:21:24] verse 3/12: bhavam (93 source chars)
+[11:21:37] verse 5/12: bhavam (73 source chars)
+[11:21:56]   verse 1 generation: 1202 output tokens, 3.2 tokens/sec
+[11:21:56] verse 1 done (3/12 generation complete; tatparyam 18 words, summary 32 words)
+[11:21:56] verse 11/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:21:56] Verse generation still running: 3/12 task(s) complete, 9 pending, 7m 05s elapsed
+[11:21:56] verse 11/12: pratipadartha (40 source chars)
+[11:22:02] verse 4/12: bhavam (77 source chars)
+[11:22:26]   verse 3 generation: 1303 output tokens, 3.1 tokens/sec
+[11:22:26] verse 3 done (4/12 generation complete; tatparyam 17 words, summary 23 words)
+[11:22:26] verse 12/12: pratipadartha/tatparyam/vivaranam/bhavam
+[11:22:26] Verse generation still running: 4/12 task(s) complete, 8 pending, 7m 34s elapsed
+[11:22:26] verse 12/12: pratipadartha (36 source chars)
+[11:22:33]   verse 5 generation: 1325 output tokens, 3.2 tokens/sec
+[11:22:33] verse 5 done (5/12 generation complete; tatparyam 29 words, summary 34 words)
+[11:22:33] Verse generation still running: 5/12 task(s) complete, 7 pending, 7m 42s elapsed
+[11:22:51]   verse 4 generation: 1380 output tokens, 3.3 tokens/sec
+[11:22:51] verse 4 done (6/12 generation complete; tatparyam 27 words, summary 41 words)
+[11:22:51] Verse generation still running: 6/12 task(s) complete, 6 pending, 7m 59s elapsed
+[11:23:04] verse 11/12: tatparyam (40 source chars)
+[11:23:27] verse 12/12: tatparyam (36 source chars)
+[11:23:40] verse 9/12: tatparyam (94 source chars)
+[11:23:51] Verse generation still running: 6/12 task(s) complete, 6 pending, 8m 59s elapsed
+[11:23:53] verse 8/12: bhavam (86 source chars)
+[11:24:08] verse 7/12: bhavam (122 source chars)
+[11:24:25] verse 10/12: tatparyam (86 source chars)
+[11:24:32] verse 11/12: vivaranam (40 source chars)
+[11:24:41] verse 12/12: vivaranam (36 source chars)
+[11:24:51] Verse generation still running: 6/12 task(s) complete, 6 pending, 10m 00s elapsed
+[11:25:15]   verse 7 generation: 1734 output tokens, 3.0 tokens/sec
+[11:25:15] verse 7 done (7/12 generation complete; tatparyam 22 words, summary 36 words)
+[11:25:15] Verse generation still running: 7/12 task(s) complete, 5 pending, 10m 24s elapsed
+[11:25:23]   verse 8 generation: 1759 output tokens, 3.0 tokens/sec
+[11:25:23] verse 8 done (8/12 generation complete; tatparyam 32 words, summary 37 words)
+[11:25:23] Verse generation still running: 8/12 task(s) complete, 4 pending, 10m 32s elapsed
+[11:25:50] verse 12/12: bhavam (36 source chars)
+[11:26:01] verse 9/12: vivaranam (94 source chars)
+[11:26:07] verse 10/12: vivaranam (86 source chars)
+[11:26:10] verse 11/12: bhavam (40 source chars)
+[11:26:23] Verse generation still running: 8/12 task(s) complete, 4 pending, 11m 32s elapsed
+[11:26:32]   verse 12 generation: 606 output tokens, 2.7 tokens/sec
+[11:26:32] verse 12 done (9/12 generation complete; tatparyam 9 words, summary 21 words)
+[11:26:32] Verse generation still running: 9/12 task(s) complete, 3 pending, 11m 41s elapsed
+[11:27:32] Verse generation still running: 9/12 task(s) complete, 3 pending, 12m 41s elapsed
+[11:27:44]   verse 11 generation: 973 output tokens, 3.0 tokens/sec
+[11:27:44] verse 11 done (10/12 generation complete; tatparyam 13 words, summary 22 words)
+[11:27:44] Verse generation still running: 10/12 task(s) complete, 2 pending, 12m 53s elapsed
+[11:28:09] verse 10/12: bhavam (86 source chars)
+[11:28:20] verse 9/12: bhavam (94 source chars)
+[11:28:44] Verse generation still running: 10/12 task(s) complete, 2 pending, 13m 53s elapsed
+[11:28:57]   verse 10 generation: 1384 output tokens, 3.3 tokens/sec
+[11:28:57] verse 10 done (11/12 generation complete; tatparyam 24 words, summary 35 words)
+[11:28:57] Verse generation still running: 11/12 task(s) complete, 1 pending, 14m 06s elapsed
+[11:29:03]   verse 9 generation: 1490 output tokens, 3.1 tokens/sec
+[11:29:03] verse 9 done (12/12 generation complete; tatparyam 32 words, summary 41 words)
+[11:29:03] Verse generation aggregate: 15274 output tokens in 852.0 sec = 17.9 tokens/sec across 8 worker(s)
+[11:31:20] Book introduction generated
+[11:31:40] Generating local cover image
+[11:32:48] verse 4: generating local image
+[11:33:43] Word book written: output-varuna-benchmark/varuna-first-12.docx
+[11:33:45] PDF book written: output-varuna-benchmark/varuna-first-12.pdf
+[11:33:46] TOC page numbers updated from PDF outline: {'introduction': 3, 'chap_1': 5}
+[11:33:46] Done: 12 verses, 0 unreadable, 0 failed, 2 images. Sample-first gate: approve this sample before a full-book run.

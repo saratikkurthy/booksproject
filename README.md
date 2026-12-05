@@ -237,6 +237,20 @@ required stage or shorten pratipadartha/tatparyam/vivaranam.
 | `--ocr-only` | OCR + save text, no LLM calls |
 | `--dpi`, `--ocr-langs`, `--split-spreads`, `--no-preprocess` | Scan handling |
 
+## Quality gates (prompt version 14)
+
+- Verse-level OCR correction returns validated token edits only, so clean
+  words cannot regress during a full-verse rewrite.
+- Speaker headings are hard segmentation boundaries, even after an
+  unnumbered verse.
+- Pratipadartha entries carry numbered source-token indexes; missing,
+  extra, reordered, tautological or grammar-label meanings are re-asked.
+- Tatparyam receives same-book speaker/context and must preserve syntax;
+  word-list replies are re-asked. Vivaranam that mostly copies tatparyam
+  and bhavam that is not shorter than tatparyam are also re-asked.
+- Introductions for a page/verse sample state that scope instead of
+  presenting sample counts as whole-book totals.
+
 ## Honest limitations
 
 - Machine-generated pratipadartha/tatparyam/summaries are a **draft** and are

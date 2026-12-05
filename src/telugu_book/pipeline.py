@@ -457,6 +457,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             if pos + 1 < len(readable_for_context):
                 parts.append(
                     f"Next: {readable_for_context[pos + 1].devanagari}")
+            if item.source_page:
+                reference = digital_text(config.input_pdf, item.source_page)
+                if reference:
+                    parts.append(
+                        "Digital-text reference for this page "
+                        f"(matras may be damaged):\n{reference[:3000]}")
             correction_context[item.id] = "\n".join(parts)
         for verse in verses:
             if verse.is_unreadable or len(verse.devanagari) > 1000:
@@ -548,6 +554,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "verse": verse.devanagari, "model": config.llm_model,
             "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
             "summary_min_words": config.summary_min_words,
+            "quality_review": config.quality_review,
             "context": context_by_id.get(verse.id, ""),
         })
         verse.generation_fingerprint = gen_fp
@@ -555,6 +562,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "verse": verse.devanagari, "model": model,
             "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
             "summary_min_words": config.summary_min_words,
+            "quality_review": config.quality_review,
             "context": context_by_id.get(verse.id, ""),
         }) for model in previous_models]
         saved = checkpoint.read_json("verses", f"{verse.id}.json") if config.resume else None
@@ -667,6 +675,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         f"verse {v.global_index}/{len(verses)}: {field} "
                         f"({len(v.devanagari)} source chars)"),
                     context=context_by_id.get(verse.id, ""),
+                    quality_review=config.quality_review,
                 )
                 # New/unfinished fields were just generated with the current
                 # model, so the checkpoint fingerprint becomes the current
@@ -744,11 +753,16 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             f"{sum(1 for v in verses if v.chapter_index == c.index)} verses"
             for c in chapters)
         done = [v for v in verses if v.tatparyam]
+        partial_scope = bool(config.max_verses or len(pages) < total_pages)
+        intro_scope = (
+            f"selected portion/sample only: {len(pages)} PDF page(s)"
+            + (f", first {config.max_verses} verses" if config.max_verses else "")
+            if partial_scope else "full book")
         intro_fp = fingerprint({
             "title": config.book_title, "chapters": chapter_summary,
             "opening": done[0].tatparyam if done else "",
             "closing": done[-1].tatparyam if done else "",
-            "source_note": config.source_note or "",
+            "source_note": config.source_note or "", "scope": intro_scope,
             "model": config.llm_model, "prompt_version": PROMPT_VERSION})
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
         if saved_intro and saved_intro.get("fingerprint") == intro_fp:
@@ -760,7 +774,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     config.book_title, chapter_summary,
                     done[0].tatparyam if done else "",
                     done[-1].tatparyam if done else "",
-                    config.source_note or "")
+                    config.source_note or "", scope=intro_scope)
                 introduction = generate_local(
                     llm, system, prompt, temperature=0.3,
                     max_tokens=1400, context_tokens=8192).strip()

@@ -72,14 +72,9 @@ def _split_long(body: str, max_chars: int = 1400) -> list[str]:
     return chunks or [body]
 
 
-_SPEAKERS = {
-    "ऋषयः", "मुनयः", "देवाः", "वरुणः", "शिवः", "ब्रह्मा", "विष्णुः",
-    "सञ्जयः", "धृतराष्ट्रः", "अर्जुनः", "कृष्णः", "श्रीभगवान्",
-}
-_HEADER_HINTS = (
-    "maharishi university", "vedic literature collection", "upapurāṇa",
-    "upapurana", "government oriental manuscripts library",
-)
+# No book-specific speaker/header lists: speakers and running headers are
+# recognised by generic shape/repetition so the same code works for any
+# Sanskrit/Hindi book.
 _VERSE_NUMBER_RE = re.compile(
     r"^(?P<body>.*\S)\s+(?:॥\s*)?(?P<num>[०-९0-9]{1,4})(?:\s*॥)?\s*$")
 _COMBINING_RE = re.compile(r"\s+([\u0900-\u0903\u093a-\u094f\u0951-\u0957\u0962\u0963])")
@@ -96,12 +91,12 @@ def _normalize_line(line: str) -> str:
 
 
 def _is_running_header(line: str) -> bool:
-    # Devanagari running titles such as "वारुणोपपुराणम्" / "उपपुराण"
-    # appear at page tops and must never become part of a verse.
-    if re.fullmatch(r"[\u0900-\u097f ]*(?:उपपुराणम्|उपपुराण|पुराणम्)", line.strip()):
-        return True
-    lower = line.lower()
-    if any(hint in lower for hint in _HEADER_HINTS):
+    # Short Devanagari running titles (book/section name at a page top)
+    # must never become part of a verse, whatever the book is.
+    if re.fullmatch(
+            r"[\u0900-\u097f ]{0,40}?"
+            r"(?:पुराणम्|उपनिषद्|संहिता|ग्रन्थः|ग्रंथः|काण्डम्|माहात्म्यम्)",
+            line.strip()):
         return True
     if re.fullmatch(r"[\ue000-\uf8ff\s]+", line):
         return True
@@ -140,9 +135,7 @@ def _is_speaker(line: str) -> bool:
     words = text.split()
     if not words or len(words) > 4:
         return False
-    if text in _SPEAKERS:
-        return True
-    if words[-1] in {"उवाच", "ऊचुः", "उवाचः"}:
+    if words[-1] in {"उवाच", "ऊचुः", "उवाचः", "आह", "प्राह"}:
         return True
     return len(words) == 1 and text.endswith("ः") and len(text) <= 24
 
@@ -155,12 +148,11 @@ def _colophon_subtitle(line: str) -> str:
     words = text.split()
     # Drop the book-name word (…पुराणे / …ग्रन्थे); what remains, if
     # anything, is the chapter subtitle, e.g. आख्यानकथनं.
-    words = [w for w in words if not w.endswith(("पुराणे", "ग्रन्थे", "ग्रंथे", "वारुणे"))]
+    words = [w for w in words if not w.endswith(
+        ("पुराणे", "ग्रन्थे", "ग्रंथे", "निषदि", "संहितायाम्", "काण्डे"))]
     subtitle = " ".join(words).strip()
     subtitle = re.sub(r"\s+नाम$", "", subtitle)
     subtitle = re.sub(r"र्नाम$", "ः", subtitle)
-    subtitle = re.sub(r"चरिते$", "चरितं", subtitle)
-    subtitle = re.sub(r"प्रवेशो$", "प्रवेशं", subtitle)
     return subtitle
 
 
@@ -238,8 +230,24 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
                           speaker=pending_speaker)
                 pending_speaker = ""
 
+    # Generic running-header detection for any book: a short line repeated
+    # on many pages is a header/footer, not verse text.
+    repeated_headers: set[str] = set()
+    if len(pages) >= 3:
+        page_counts: dict[str, int] = {}
+        for _page_no, text in pages:
+            for line in set(_clean_lines(text)):
+                if (len(line) <= 80 and not _VERSE_NUMBER_RE.match(line)
+                        and not _is_speaker(line) and not _is_heading(line)):
+                    page_counts[line] = page_counts.get(line, 0) + 1
+        repeated_headers = {
+            line for line, count in page_counts.items()
+            if count >= 3 and count >= len(pages) * 0.4}
+
     for page_no, text in pages:
         for line in _clean_lines(text):
+            if line in repeated_headers:
+                continue
             stripped = line.strip(" ।॥|")
             # Invocation at the start of a chapter.
             if stripped in {"श्री गणेशाय नमः", "श्रीगणेशाय नमः",
@@ -282,22 +290,38 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
             if not verses and not buffer and re.fullmatch(
                     r"[\u0900-\u097f ]+(?:पुराणम्|पुराणं|ग्रन्थः|ग्रंथः)", stripped):
                 continue  # book title line on the first page
-            if not buffer and _is_speaker(line):
+            if _is_speaker(line):
+                # A speaker heading is a hard boundary even when the
+                # previous verse's printed number was lost. Previously it
+                # was merged into that verse (Varuna 1.7 + वरुण उवाच +
+                # 1.8), shifting every following meaning.
+                if buffer:
+                    if expected_number is not None and len(buffer) <= 2:
+                        add_verse("\n".join(buffer), str(expected_number),
+                                  buffer_page or page_no,
+                                  speaker=pending_speaker)
+                        buffer = []
+                        expected_number += 1
+                    else:
+                        flush_buffer()
                 pending_speaker = stripped
                 continue
             if line == UNREADABLE:
                 flush_buffer()
                 add_verse(UNREADABLE, None, page_no, kind="unreadable")
                 continue
-            if buffer and re.fullmatch(r"[०-९0-9]{1,4}", line):
+            if re.fullmatch(r"[०-९0-9]{1,4}", line):
                 number = int(line.translate(_DIGITS))
-                if expected_number is None or abs(number - expected_number) <= 1:
+                if buffer and (expected_number is None
+                               or abs(number - expected_number) <= 1):
                     add_verse("\n".join(buffer), str(number),
                               buffer_page or page_no, speaker=pending_speaker)
                     buffer = []
                     pending_speaker = ""
                     expected_number = number + 1
-                    continue
+                # Otherwise it is a printed page number / OCR fragment;
+                # never let it become part of a verse.
+                continue
             # Numbered verse ending (typeset books often have no danda:
             # "... भजे १"). Accept only plausible sequential numbers so
             # commentary lines ending in a number are not split wrongly.
@@ -361,4 +385,28 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
     flush_buffer()
     if not chapters:
         ensure_chapter(pages[0][0] if pages else None)
+    # OCR/correction can lose or duplicate a printed verse number. If a
+    # chapter's numbers are not strictly increasing, renumber that chapter
+    # sequentially from its first printed number instead of showing
+    # duplicate headings such as 1.7, 1.7, 1.8.
+    for chapter in chapters:
+        chapter_verses = [v for v in verses
+                          if v.chapter_index == chapter.index
+                          and not v.is_unreadable]
+        numbers = []
+        for verse in chapter_verses:
+            try:
+                numbers.append(int(verse.number))
+            except (TypeError, ValueError):
+                numbers.append(None)
+        # A restart at 1 after many verses is a genuine subsection in some
+        # books; only isolated duplicates/out-of-order numbers are repaired.
+        isolated = any(
+            b <= a and not (b == 1 and a > 5)
+            for a, b in zip(numbers, numbers[1:]))
+        if (len(numbers) > 1 and all(number is not None for number in numbers)
+                and isolated):
+            start = numbers[0]
+            for offset, verse in enumerate(chapter_verses):
+                verse.number = str(start + offset)
     return chapters, verses

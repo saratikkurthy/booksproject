@@ -69,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
                    default="traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark")
     p.add_argument("--summary-min-words", type=int, default=None,
                    help="Minimum summary words (always also longer than tatparyam)")
+    p.add_argument("--quality-review", dest="quality_review",
+                   action="store_true", default=True,
+                   help="Draft-review-revise each verse (default)")
+    p.add_argument("--no-quality-review", dest="quality_review",
+                   action="store_false")
     p.add_argument("--show-devanagari", action="store_true", default=True,
                    help="Show original Devanagari verse (default)")
     p.add_argument("--hide-devanagari", dest="show_devanagari", action="store_false")
@@ -116,6 +121,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         image_size=args.image_size,
         image_style=args.image_style,
         summary_min_words=args.summary_min_words,
+        quality_review=args.quality_review,
         show_devanagari=args.show_devanagari,
         resume=args.resume,
         retry_failed=args.retry_failed,

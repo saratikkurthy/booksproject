@@ -61,6 +61,7 @@ class Config:
     )
 
     summary_min_words: int | None = None
+    quality_review: bool = True
     show_devanagari: bool = True
     telugu_font: str = "Noto Serif Telugu"
     devanagari_font: str = "Noto Serif Devanagari"

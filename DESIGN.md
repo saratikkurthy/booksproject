@@ -23,8 +23,8 @@
 | `segmentation.py` | Chapters from adhyaya/sarga/parichheda/khanda/kanda headings; verses on `॥ n ॥` / `\|\| n \|\|`; Hindi prose kept as segments; unreadable marked |
 | `transliteration.py` | Deterministic Devanagari→Telugu table (vowels, consonants, matras, virama, anusvara/visarga/candrabindu, nukta, digits, ॐ); danda and line structure preserved |
 | `llm.py` | Ollama `/api/chat` and llama.cpp `/v1/chat/completions`, stdlib only, retries, uniform 8192-token context to avoid Ollama model reloads, model keep-alive, token/timing stats, JSON extraction/salvage, model-memory estimate + fit warning |
-| `prompts.py` | Separate versioned prompts: OCR correction (changed-line edits with full-page fallback), compact pratipadartha JSON pairs, tatparyam, summary (simple + longer), image scene, caption |
-| `generation.py` | Per-field generation with validation and re-ask: OCR edit validation/guardrails, pratipadartha JSON + Telugu check, tatparyam Telugu check, summary target ~18% longer than tatparyam and word-count checked |
+| `prompts.py` | Separate versioned prompts: OCR correction (changed-line edits with full-page fallback), edit-only verse correction, indexed pratipadartha JSON, syntax/context-aware tatparyam, summary (simple + longer), image scene, caption |
+| `generation.py` | Per-field generation with validation and re-ask: validated token edits, complete pratipadartha token coverage, anti-tautology/grammar-label checks, tatparyam word-list rejection, vivaranam length + anti-copy checks, bhavam shorter than tatparyam |
 | `images.py` | diffusers SD/SDXL, MPS on Apple Silicon, traditional miniature style phrase, DPM++ Karras 28 steps/guidance 6.5, anti-cartoon/CGI negative prompt, atomic save, failure-isolated |
 | `docx_book.py` | Title/draft notice, real TOC field + bookmark hyperlinks, chapter/verse headings, required per-verse order, Telugu complex-script fonts, footer page numbers, LibreOffice conversion, PDF-outline page extraction |
 | `checkpoint.py` | Atomic writes, streamed SHA-256 for 100+ MB inputs, stage fingerprints, failure registry |

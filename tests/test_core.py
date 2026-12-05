@@ -16,11 +16,13 @@ from telugu_book.checkpoint import CheckpointStore, fingerprint
 from telugu_book.docx_book import build_docx
 from telugu_book.generation import (
     correct_ocr_page,
+    correct_verse_text,
     ensure_bhavam,
     ensure_pratipadartha,
     ensure_summary,
     ensure_tatparyam,
     generate_verse,
+    review_verse_fields,
     summary_target_words,
 )
 from telugu_book.config import Config
@@ -47,8 +49,8 @@ class FakeLLM:
             return json.dumps({"bhavam": "ధర్మక్షేత్రంలో ఏమి జరిగిందో ప్రశ్న.", "note": ""}, ensure_ascii=False)
         if json_mode:
             return json.dumps({"w": [
-                ["ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో"],
-                ["కురుక్షేత్రే", "కురుక్షేత్రంలో"],
+                [1, "ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో"],
+                [2, "కురుక్షేత్రే", "కురుక్షేత్రంలో"],
             ]}, ensure_ascii=False)
         if "vivaranam" in prompt or "expanded explanation" in prompt:
             self.summary_attempts += 1
@@ -105,6 +107,43 @@ class SegmentationTests(unittest.TestCase):
         self.assertEqual(verses[1].speaker_devanagari, "ऋषयः")
         self.assertEqual(chapters[0].subtitle_devanagari, "आख्यानकथनं")
         self.assertEqual(chapters[0].invocation_devanagari, "श्री गणेशाय नमः")
+
+    def test_speaker_heading_is_boundary_after_unnumbered_verse(self):
+        text = (
+            "प्रचेतसमहाभाग नदीनदपतेः पते ५\n"
+            "वद निस्संशयं ज्ञानं येन पश्याम तत्पदम् ६\n"
+            "नमस्कृत्वा प्रमेयाय बभाषे ऋषिसंसदि\n"
+            "वरुण उवाच\n"
+            "नमोऽव्ययाय नित्याय व्यापिने सर्वमुक्तये ८\n")
+        _chapters, verses = segment_pages([(1, text)])
+        self.assertEqual([v.number for v in verses], ["5", "6", "7", "8"])
+        self.assertNotIn("वरुण उवाच", verses[2].devanagari)
+        self.assertEqual(verses[3].speaker_devanagari, "वरुण उवाच")
+
+    def test_duplicate_verse_numbers_renumber_and_page_number_dropped(self):
+        text = (
+            "धर्मः कर्म च फलम् ७\n"
+            "भक्तिः ज्ञानं च शान्तिः ७\n"
+            "सत्यं दया च क्षमा ८\n"
+            "योगः मोक्षः च आत्मा\n"
+            "1\n")
+        _chapters, verses = segment_pages([(1, text)])
+        self.assertEqual([v.number for v in verses], ["7", "8", "9", "10"])
+        self.assertNotIn("\n1", verses[-1].devanagari)
+
+    def test_generic_book_repeated_header_speaker_and_colophon(self):
+        pages = [
+            (1, "कठोपनिषत् भाष्यम्\nप्रथमोऽध्यायः\nधर्मः कर्म च फलम् १\n"),
+            (2, "कठोपनिषत् भाष्यम्\nभक्तिः ज्ञानं च शान्तिः २\n"),
+            (3, "कठोपनिषत् भाष्यम्\nनारद उवाच\nसत्यं दया च क्षमा ३\n"
+                "इति कठोपनिषदि शान्तिकथनं प्रथमोऽध्यायः\n"),
+            (4, "कठोपनिषत् भाष्यम्\nद्वितीयोऽध्यायः\nयोगः मोक्षः च आत्मा १\n"),
+        ]
+        chapters, verses = segment_pages(pages)
+        self.assertEqual([v.number for v in verses], ["1", "2", "3", "1"])
+        self.assertTrue(all("भाष्यम्" not in v.devanagari for v in verses))
+        self.assertEqual(verses[2].speaker_devanagari, "नारद उवाच")
+        self.assertEqual(chapters[0].subtitle_devanagari, "शान्तिकथनं")
 
     def test_one_unreadable_line_does_not_swallow_readable_commentary(self):
         text = (
@@ -198,6 +237,7 @@ class CheckpointTests(unittest.TestCase):
                     "verse": verse.devanagari, "model": old_model,
                     "backend": "ollama", "prompt_version": PROMPT_VERSION,
                     "summary_min_words": None,
+                    "quality_review": True,
                     "context": "\n".join(context_parts),
                 })
                 store.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
@@ -278,13 +318,15 @@ class ParallelPipelineTests(unittest.TestCase):
                             ensure_ascii=False)
                     if json_mode:
                         return json.dumps(
-                            {"w": [["ధర్మం", "ధర్మం"]]}, ensure_ascii=False)
+                            {"w": [[index, "ధర్మం", "కర్తవ్యం"]
+                                   for index in range(1, 6)]},
+                            ensure_ascii=False)
                     if "vivaranam" in prompt or "expanded explanation" in prompt:
                         return ("ఇది సామాన్య పాఠకుడికి సులభంగా అర్థమయ్యే "
                                 "వివరణ. ధర్మం గురించి ఇక్కడ వివరంగా "
                                 "చెప్పబడింది. మనిషి తన కర్తవ్యాన్ని "
                                 "శ్రద్ధగా చేయాలి.")
-                    return "ధర్మం గురించి చెప్పబడింది."
+                    return "ఇక్కడ ధర్మం గురించి స్పష్టంగా చెప్పబడింది."
                 finally:
                     with self.lock:
                         self.active -= 1
@@ -539,9 +581,10 @@ class GenerationTests(unittest.TestCase):
         data = parse_json_response(text)
         self.assertEqual(len(data["words"]), 2)
     def test_parse_truncated_compact_pratipadartha_json(self):
-        text = '{"w": [["ధర్మః", "ధర్మం"], ["కర్మ", "పని"], ["ఫల'
+        text = '{"w": [[1, "ధర్మః", "ధర్మం"], [2, "కర్మ", "పని"], [3, "ఫల'
         data = parse_json_response(text)
-        self.assertEqual(data["w"], [["ధర్మః", "ధర్మం"], ["కర్మ", "పని"]])
+        self.assertEqual(
+            data["w"], [[1, "ధర్మః", "ధర్మం"], [2, "కర్మ", "పని"]])
 
     def test_pratipadartha_alternate_json_shapes_and_retry_feedback(self):
         class AlternateShapeLLM:
@@ -555,9 +598,10 @@ class GenerationTests(unittest.TestCase):
                 self.calls += 1
                 if self.calls == 1:
                     return "{}"
-                assert "previous reply was invalid" in prompt
+                assert "previous reply failed validation" in prompt
                 return json.dumps(
-                    {"pratipadartha": [{"pada": "ధర్మః", "artha": "ధర్మం"}]},
+                    {"pratipadartha": [
+                        {"token": 1, "pada": "ధర్మః", "artha": "ధర్మం"}]},
                     ensure_ascii=False)
 
         verse = Verse("v000001", 1, 1, "1", "धर्मः")
@@ -585,7 +629,8 @@ class GenerationTests(unittest.TestCase):
                 self.last_stats = {"output_tokens": 10,
                                    "done_reason": "stop"}
                 return json.dumps(
-                    {"w": [["ధర్మః", "ధర్మం"]] * len(words)},
+                    {"w": [[index, "ధర్మః", "ధర్మం"]
+                           for index in range(1, len(words) + 1)]},
                     ensure_ascii=False)
 
         verse = Verse("v000001", 1, 1, "1", " ".join(["धर्मः"] * 30))
@@ -615,6 +660,242 @@ class GenerationTests(unittest.TestCase):
             "ధర్మః", "తాత్పర్యం.", 78, previous_attempt=previous)
         self.assertIn("58 words", retry)
         self.assertIn("add at least 30 more words", retry)
+
+    def test_verse_correction_applies_only_validated_token_edits(self):
+        class EditLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps({"edits": [
+                        ["व्ययाय", "अव्ययाय"],
+                        ["शौनकाद्या", "शौनकाद्यै"],  # not in verse: ignored
+                        ["नित्याय", "पूरीतरहबदलाहुआशब्द"],  # implausible
+                    ]}, ensure_ascii=False)
+                return json.dumps({"edits": []})
+
+        corrected = correct_verse_text(
+            EditLLM(), "नमो व्ययाय नित्याय व्यापिने सर्वमुक्तये")
+        self.assertEqual(
+            corrected, "नमो अव्ययाय नित्याय व्यापिने सर्वमुक्तये")
+
+    def test_pratipadartha_coverage_and_tautology_are_reasked(self):
+        class CoverageLLM:
+            def __init__(self):
+                self.calls = 0
+                self.last_stats = {"output_tokens": 10, "done_reason": "stop"}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    # Token 2 missing and token 1 meaning is tautological.
+                    return json.dumps(
+                        {"w": [[1, "నామ", "నామ"]]},
+                        ensure_ascii=False)
+                assert "failed validation" in prompt
+                return json.dumps({"w": [
+                    [1, "నామ", "పేరు"],
+                    [2, "రూపం", "ఆకారం"],
+                ]}, ensure_ascii=False)
+
+        verse = Verse("v000001", 1, 1, "1", "नाम रूपं")
+        llm = CoverageLLM()
+        ensure_pratipadartha(llm, verse)
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(
+            [word.meaning for word in verse.pratipadartha], ["పేరు", "ఆకారం"])
+
+    def test_pratipadartha_long_compound_must_be_split(self):
+        class CompoundLLM:
+            def __init__(self):
+                self.calls = 0
+                self.last_stats = {"output_tokens": 10, "done_reason": "stop"}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps({"w": [[
+                        1, "పంచాక్షరజపాసక్తాః", "జపం చేసేవారు"]]},
+                        ensure_ascii=False)
+                return json.dumps({"w": [
+                    [1, "పంచాక్షర", "ఐదు అక్షరాల మంత్రం"],
+                    [1, "జపాసక్తాః", "జపంలో నిమగ్నులైనవారు"],
+                ]}, ensure_ascii=False)
+
+        verse = Verse("v000001", 1, 1, "1", "पञ्चाक्षरजपासक्ताः")
+        llm = CompoundLLM()
+        ensure_pratipadartha(llm, verse)
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(len(verse.pratipadartha), 2)
+
+    def test_pratipadartha_best_effort_fallback_after_retries(self):
+        class UnsplitLLM:
+            def __init__(self):
+                self.calls = 0
+                self.last_stats = {"output_tokens": 10, "done_reason": "stop"}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                return json.dumps({"w": [[
+                    1, "పంచాక్షరజపాసక్తాః", "జపం చేసేవారు"]]},
+                    ensure_ascii=False)
+
+        verse = Verse("v000001", 1, 1, "1", "पञ्चाक्षरजपासक्ताः")
+        llm = UnsplitLLM()
+        ensure_pratipadartha(llm, verse)
+        self.assertEqual(llm.calls, 3)
+        self.assertEqual(len(verse.pratipadartha), 1)
+
+    def test_pratipadartha_per_token_fallback(self):
+        class TokenLLM:
+            def __init__(self):
+                self.last_stats = {"output_tokens": 10, "done_reason": "stop"}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                if "2. कर्म" in prompt:
+                    return "{}"
+                return json.dumps(
+                    {"w": [[1, "ధర్మం", "కర్తవ్యం"]]}, ensure_ascii=False)
+
+        verse = Verse("v000001", 1, 1, "1", "धर्मः कर्म")
+        ensure_pratipadartha(TokenLLM(), verse)
+        self.assertEqual(len(verse.pratipadartha), 2)
+
+    def test_tatparyam_word_list_is_reasked(self):
+        class TatparyamLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return "నామం అంటే పేరు, రూపం అంటే ఆకారం."
+                assert "failed validation" in prompt
+                return "పేరు మరియు ఆకారం కల్పితమైనవి."
+
+        verse = Verse("v000001", 1, 1, "1", "नाम रूपं")
+        llm = TatparyamLLM()
+        ensure_tatparyam(llm, verse)
+        self.assertEqual(llm.calls, 2)
+        self.assertIn("కల్పితమైనవి", verse.tatparyam)
+
+    def test_tatparyam_transliterated_verse_copy_is_reasked(self):
+        class CopyLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return ("నమో అవ్యయాయ నిత్యాయ వ్యాపినే సర్వముక్తయే "
+                            "అనాధారాయ సర్వేషామాధారాయ శివాయ చ.")
+                return "మార్పులేని శివునికి నమస్కారం."
+
+        verse = Verse(
+            "v000001", 1, 1, "1", "नमोऽव्ययाय",
+            telugu=("నమో అవ్యయాయ నిత్యాయ వ్యాపినే సర్వముక్తయే "
+                    "అనాధారాయ సర్వేషామాధారాయ శివాయ చ"))
+        llm = CopyLLM()
+        ensure_tatparyam(llm, verse)
+        self.assertEqual(llm.calls, 2)
+
+    def test_vivaranam_copy_and_long_bhavam_are_reasked(self):
+        class SummaryLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return ("ఋషులు సరస్వతీ తీరంలో యజ్ఞం పూర్తి చేసి "
+                            "వరుణుని ప్రసన్నం చేసుకున్నారు.")
+                return ("యజ్ఞం ముగిసిన తరువాత ఋషులు నది ఒడ్డున కూర్చుని "
+                        "వరుణదేవుని అనుగ్రహం కోసం ప్రార్థించారు. "
+                        "ఇది వారి భక్తిని చూపుతుంది.")
+
+        verse = Verse(
+            "v000001", 1, 1, "1", "धर्मः", telugu="ధర్మః",
+            tatparyam=("ఋషులు సరస్వతీ తీరంలో యజ్ఞం పూర్తి చేసి "
+                       "వరుణుని ప్రసన్నం చేసుకున్నారు."))
+        llm = SummaryLLM()
+        ensure_summary(llm, verse)
+        self.assertEqual(llm.calls, 2)
+
+        class BhavamLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                bhavam = ("ఋషులు సరస్వతీ తీరంలో యజ్ఞం పూర్తి చేసి "
+                          "వరుణుని ప్రసన్నం చేసుకున్నారు."
+                          if self.calls == 1 else "ఋషుల భక్తి ప్రార్థన.")
+                return json.dumps(
+                    {"bhavam": bhavam, "note": ""}, ensure_ascii=False)
+
+        bhavam_llm = BhavamLLM()
+        ensure_bhavam(bhavam_llm, verse)
+        self.assertEqual(bhavam_llm.calls, 2)
+        self.assertEqual(verse.bhavam, "ఋషుల భక్తి ప్రార్థన.")
+
+    def test_quality_review_revises_and_invalid_review_keeps_draft(self):
+        class ReviewLLM:
+            def __init__(self, valid=True):
+                self.valid = valid
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                if not self.valid:
+                    return "{}"
+                return json.dumps({
+                    "pratipadartha": "ధర్మం = కర్తవ్యం; కర్మ = పని",
+                    "tatparyam": "కర్తవ్యాన్ని శ్రద్ధగా చేయాలి.",
+                    "vivaranam": ("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి "
+                                  "తన బాధ్యతను నెరవేర్చినవాడు అవుతాడు."),
+                    "bhavam": "కర్తవ్యం చేయాలి.",
+                }, ensure_ascii=False)
+
+        verse = Verse(
+            "v000001", 1, 1, "1", "धर्मः कर्म",
+            pratipadartha=[WordMeaning("ధర్మం", "ధర్మం"),
+                           WordMeaning("కర్మ", "పని")],
+            tatparyam="ధర్మం గురించి చెప్పబడింది.",
+            summary="ధర్మం గురించి ఇక్కడ వివరంగా చెప్పబడింది.",
+            bhavam="ధర్మం ముఖ్యం.")
+        review_verse_fields(ReviewLLM(), verse)
+        self.assertEqual(verse.pratipadartha[0].meaning, "కర్తవ్యం")
+        review_verse_fields(ReviewLLM(valid=False), verse)
+        self.assertEqual(verse.pratipadartha[0].meaning, "కర్తవ్యం")
+
+    def test_introduction_prompt_states_partial_scope(self):
+        from telugu_book import prompts
+
+        _system, prompt = prompts.book_introduction(
+            "వారుణోపపురాణం", "1. ప్రథమోఽధ్యాయః: 12 verses",
+            "opening", "closing", scope="selected portion/sample only")
+        self.assertIn("selected portion/sample only", prompt)
+        self.assertIn("never present", prompt)
 
     def test_ollama_payload_uses_uniform_context_and_records_stats(self):
         llm = LocalLLM()
