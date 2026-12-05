@@ -41,10 +41,27 @@ MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
 DEFAULT_MODELS = [
     "qwen3:32b-q4_K_M",
+    "qwen3:32b-q8_0",
     "qwen3:30b-a3b-instruct-2507-q4_K_M",
     "qwen2.5:32b-instruct-q4_K_M",
     "qwen2.5:14b-instruct-q4_K_M",
 ]
+
+
+def available_models() -> list[str]:
+    """Recommended models plus every model installed in local Ollama."""
+    models = list(DEFAULT_MODELS)
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:11434/api/tags", timeout=1) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        for item in payload.get("models", []):
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if name and name not in models:
+                models.append(name)
+    except Exception:
+        pass
+    return models
 STAGES = [
     ("queued", "Queued"),
     ("download", "Download / upload"),
@@ -819,7 +836,7 @@ class WebApp:
                         jobs = sorted(manager.jobs.values(),
                                       key=lambda j: j["created_at"], reverse=True)
                         self.send_json({"jobs": [manager.public(j) for j in jobs],
-                                        "models": DEFAULT_MODELS,
+                                        "models": available_models(),
                                         "stages": STAGES})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})", path):
                         job = self.job_or_404(match.group(1))

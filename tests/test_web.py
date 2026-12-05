@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telugu_book.web import (
+    DEFAULT_MODELS,
     WebApp,
     _workers_from,
     archive_leaf_hint,
@@ -70,6 +71,9 @@ class WebUnitTests(unittest.TestCase):
     def test_default_workers_is_eight(self):
         self.assertEqual(_workers_from(None), 8)
         self.assertEqual(_workers_from("bad"), 8)
+
+    def test_q8_model_is_in_web_choices(self):
+        self.assertIn("qwen3:32b-q8_0", DEFAULT_MODELS)
 
     def test_archive_helpers(self):
         self.assertEqual(

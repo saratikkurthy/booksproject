@@ -7,5 +7,5 @@ output/
 web-data/
 output-sample/
 .DS_Store
-output*/
-output-*/
+varuna*
+run.log
