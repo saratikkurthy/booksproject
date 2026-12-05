@@ -55,11 +55,49 @@ def pdf_page_count(path: Path) -> int:
         return doc.page_count
 
 
+def normalize_digital_text(text: str) -> str:
+    """Repair common typeset-PDF extraction damage deterministically.
+
+    PyMuPDF's plain text order splits Devanagari matras/conjuncts in
+    books such as the Varuna Upapurana: सरस्वतीीतीीरे, शौनकाद्ा,
+    भक्त्ा, प्रथमोऽधयायः. Collapse duplicated vowel signs and restore
+    the common halant+aa -> ya conjunct; never invent other letters.
+    """
+    text = re.sub(r"([\u0900-\u097f][ािीुूृेैोौ])\1+", r"\1", text)
+    text = re.sub(r"([ािीुूृेैोौ])\1+", r"\1", text)
+    text = re.sub(r"्ा", "्या", text)
+    text = text.replace("अधयाय", "अध्याय").replace("धयाय", "ध्याय")
+    text = re.sub(r"[ \t]+", " ", text)
+    return text
+
+
+def _rawdict_text(page) -> str:
+    """Reconstruct lines from positioned glyphs, left-to-right.
+
+    Plain get_text() order mangles Devanagari matras in some typeset
+    PDFs; glyph origins preserve the printed reading order better.
+    """
+    lines: list[str] = []
+    data = page.get_text("rawdict") or {}
+    for block in data.get("blocks", []):
+        for line in block.get("lines", []):
+            chars = []
+            for span in line.get("spans", []):
+                chars.extend(span.get("chars", []))
+            chars.sort(key=lambda c: (round(c["origin"][1]), c["origin"][0]))
+            text = "".join(c.get("c", "") for c in chars).strip()
+            if text:
+                lines.append(text)
+    return "\n".join(lines)
+
+
 def digital_text(path: Path, page_no: int) -> str:
     """Embedded text for a page, or '' if it is a scanned image page."""
     fitz = _fitz()
     with fitz.open(path) as doc:
-        text = doc[page_no - 1].get_text("text") or ""
+        page = doc[page_no - 1]
+        text = _rawdict_text(page) or page.get_text("text", sort=True) or ""
+    text = normalize_digital_text(text)
     # A scanned page sometimes carries a junk OCR layer of a few characters.
     devanagari = len(re.findall(r"[\u0900-\u097f]", text))
     return text if devanagari >= 40 else ""

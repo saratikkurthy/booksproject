@@ -186,7 +186,7 @@ def build_docx(
     introduction: str = "",
     cover_image: str = "",
 ) -> Path:
-    """Muse-style A5 book: cover, title page, introduction, TOC, then
+    """Muse-style A4 book: cover, title page, introduction, TOC, then
     Devanagari + Telugu lipi + pratipadartha + tatparyam + vivaranam +
     bhavam (+ honesty note) for every verse, pictures at suitable scenes."""
     from docx import Document
@@ -198,9 +198,9 @@ def build_docx(
 
     doc = Document()
     section = doc.sections[0]
-    section.page_width, section.page_height = Cm(14.8), Cm(21.0)  # A5
-    section.top_margin = section.bottom_margin = Cm(1.6)
-    section.left_margin = section.right_margin = Cm(1.5)
+    section.page_width, section.page_height = Cm(21.0), Cm(29.7)  # A4
+    section.top_margin = section.bottom_margin = Cm(1.9)
+    section.left_margin = section.right_margin = Cm(1.8)
     section.different_first_page_header_footer = True
 
     settings = doc.settings.element
@@ -258,10 +258,10 @@ def build_docx(
          if v.image_path and Path(v.image_path).exists()), "")
     cover = doc.add_table(rows=1, cols=1)
     cover.autofit = False
-    cover.columns[0].width = Cm(11.8)
-    cover.rows[0].height = Cm(17.6)
+    cover.columns[0].width = Cm(17.4)
+    cover.rows[0].height = Cm(25.8)
     cell = cover.cell(0, 0)
-    cell.width = Cm(11.8)
+    cell.width = Cm(17.4)
     _set_cell_shading(cell, "0B3556")
     _set_cell_borders(cell, color="D9A441", size="12")
     _set_cell_margins(cell, top=180, bottom=180, left=260, right=260)
@@ -280,14 +280,14 @@ def build_docx(
 
     cover_para("॥ శ్రీగణేశాయ నమః ॥", size=12, bold=True,
                color="F6C453", space_after=10)
-    cover_para(title, size=27, bold=True, color="F6C453", space_after=8)
+    cover_para(title, size=34, bold=True, color="F6C453", space_after=8)
     cover_para("ప్రతిపదార్థ — తాత్పర్య — వివరణ — భావ సహితం",
                size=12.5, bold=True, space_after=14)
     if cover_path and Path(cover_path).exists():
         image_p = cell.add_paragraph()
         image_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         image_p.paragraph_format.space_after = Pt(14)
-        image_p.add_run().add_picture(cover_path, height=Inches(3.9))
+        image_p.add_run().add_picture(cover_path, height=Inches(6.2))
     if subtitle:
         cover_para(subtitle, size=12.5, bold=True, color="F6C453", space_after=6)
 
@@ -328,7 +328,7 @@ def build_docx(
         entry = doc.add_paragraph()
         entry.paragraph_format.space_after = Pt(10)
         entry.paragraph_format.tab_stops.add_tab_stop(
-            Cm(11.6), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+            Cm(17.2), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
         _add_internal_hyperlink(entry, "introduction", LBL_INTRO, telugu_font)
         page_no = (toc_page_numbers or {}).get("introduction")
         _set_run(entry.add_run(f"\t{page_no if page_no else ''}"), telugu_font, 12)
@@ -337,7 +337,7 @@ def build_docx(
         entry.paragraph_format.space_after = Pt(10)
         entry.paragraph_format.line_spacing = 1.35
         entry.paragraph_format.tab_stops.add_tab_stop(
-            Cm(11.6), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+            Cm(17.2), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
         _add_internal_hyperlink(
             entry, chapter.bookmark, chapter_label(chapter, verses), telugu_font)
         page_no = (toc_page_numbers or {}).get(chapter.bookmark)
@@ -415,10 +415,10 @@ def build_docx(
                     pass
                 if portrait:
                     img_p.add_run().add_picture(
-                        verse.image_path, height=Inches(4.8))
+                        verse.image_path, height=Inches(6.8))
                 else:
                     img_p.add_run().add_picture(
-                        verse.image_path, width=Inches(4.55))
+                        verse.image_path, width=Inches(6.4))
                 if verse.image_caption:
                     para(verse.image_caption, size=10.5, italic=True,
                          align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)

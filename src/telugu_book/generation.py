@@ -346,16 +346,17 @@ def ensure_tatparyam(llm, verse: Verse, attempts: int = 3,
 
 
 def summary_target_words(verse: Verse, summary_min_words: int | None) -> int:
-    """Longer than tatparyam, without the old ~50% padding target.
+    """Muse-style vivaranam: substantially longer than tatparyam.
 
-    ~18% plus the prompt's 12-25% aim gives a clearly longer vivaranam
-    without the old ~30% floor compounding into excess output tokens.
+    The Varuna benchmark showed an ~18% floor produced thin, repetitive
+    explanations. A 60% floor gives room for context and teaching while
+    still bounding output tokens.
     """
     tatparyam_words = word_count(verse.tatparyam)
     return max(
         summary_min_words or 0,
         tatparyam_words + 1,
-        math.ceil(tatparyam_words * 1.18),
+        math.ceil(tatparyam_words * 1.6),
     )
 
 

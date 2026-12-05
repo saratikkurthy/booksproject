@@ -299,15 +299,24 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     pending_corrections: dict[str, list[dict]] = {}
     for i, (page_no, raw) in enumerate(raw_pages, 1):
         name = f"page-{page_no:04d}.corrected"
+        # A typeset digital text layer is already the printed reading.
+        # The Varuna benchmark showed LLM "correction" corrupting it
+        # (शौनकाद्या -> शौनकाद्, स्नात्वा -> स्तात्वा, अव्ययाय -> वयस्याय),
+        # so digital pages bypass correction and are preserved exactly;
+        # segmentation only rejoins split conjuncts and drops headers.
+        is_digital = bool(digital_text(config.input_pdf, page_no))
+        correction_on = config.ocr_correction and not is_digital
         fp = fingerprint({
-            "raw_sha256": fingerprint(raw), "correction": config.ocr_correction,
-            "model": config.llm_model if config.ocr_correction else None,
+            "raw_sha256": fingerprint(raw), "correction": correction_on,
+            "digital": is_digital,
+            "model": config.llm_model if correction_on else None,
             "prompt_version": PROMPT_VERSION,
         })
         candidate_fps = [fp] + [fingerprint({
             "raw_sha256": fingerprint(raw),
-            "correction": config.ocr_correction,
-            "model": model if config.ocr_correction else None,
+            "correction": correction_on,
+            "digital": is_digital,
+            "model": model if correction_on else None,
             "prompt_version": PROMPT_VERSION,
         }) for model in previous_models]
         cached, matched_fp = (
@@ -331,7 +340,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             log(f"  page {page_no}: only {devanagari_count(raw)} Devanagari "
                 "chars in raw OCR; marking page unreadable")
             corrected = UNREADABLE
-        elif not config.ocr_correction or raw.strip() == UNREADABLE:
+        elif not correction_on or raw.strip() == UNREADABLE:
+            if is_digital:
+                log(f"  page {page_no}: digital text preserved exactly; "
+                    "LLM correction skipped")
             corrected = raw
         else:
             # Group identical pages so parallel workers never generate the

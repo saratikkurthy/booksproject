@@ -34,7 +34,7 @@ local LLM: pratipadartha → tatparyam → context-aware vivaranam
   ▼
 dedicated cover + miniature-style scene image about every 12 verses
   ▼
-Muse-style A5 book: navy/gold cover, title page, book introduction,
+Muse-style A4 book: navy/gold cover, title page, book introduction,
 chapter TOC with verse counts, clean serif verse layout
   ▼
 DOCX first (Word/LibreOffice shape Telugu correctly; ReportLab does not)

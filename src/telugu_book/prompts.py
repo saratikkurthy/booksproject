@@ -66,6 +66,9 @@ Rules:
 - Cover every word of the verse; do not skip words.
 - Give a clear meaning, usually 1-10 Telugu words; include a short
   identification in parentheses when a name or technical term needs it.
+- Never repeat the word itself as its meaning, and never give grammar
+  labels such as "karmadharaya", "verb" or "pronoun" instead of meaning.
+  For example, अव्ययाय must mean "మార్పులేనివానికి", not "అవ్యయుడికి".
 - If a printed word is doubtful, keep it and mark the meaning with
   [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
 - Output ONLY valid JSON in exactly this shape:
@@ -87,6 +90,8 @@ Word meanings: {pratipadartha_text}
 
 Rules:
 - Faithful to the verse; natural, clear Telugu sentences; one short paragraph.
+- Write connected prose only. Never repeat the word-by-word list, and
+  never write patterns such as "X అంటే Y, Z అంటే W".
 - Do not add commentary, stories or information not in the verse.
 - Output only the Telugu tatparyam, no heading."""
 

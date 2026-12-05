@@ -96,6 +96,10 @@ def _normalize_line(line: str) -> str:
 
 
 def _is_running_header(line: str) -> bool:
+    # Devanagari running titles such as "वारुणोपपुराणम्" / "उपपुराण"
+    # appear at page tops and must never become part of a verse.
+    if re.fullmatch(r"[\u0900-\u097f ]*(?:उपपुराणम्|उपपुराण|पुराणम्)", line.strip()):
+        return True
     lower = line.lower()
     if any(hint in lower for hint in _HEADER_HINTS):
         return True

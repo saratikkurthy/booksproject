@@ -27,7 +27,8 @@ from telugu_book.config import Config
 from telugu_book.images import ImageBackendError, LocalImageGenerator, should_generate
 from telugu_book.llm import LLMUnavailableError, LocalLLM, parse_json_response
 from telugu_book.models import UNREADABLE, Chapter, Verse, WordMeaning
-from telugu_book.pdf_pages import parse_page_range, preprocess
+from telugu_book.pdf_pages import (
+    normalize_digital_text, parse_page_range, preprocess)
 from telugu_book.segmentation import segment_pages
 from telugu_book.transliteration import devanagari_to_telugu, word_count
 
@@ -362,8 +363,11 @@ class ParallelPipelineTests(unittest.TestCase):
             checkpoint = root / "output" / ".checkpoint-telugu-book"
             self.assertLessEqual(llm.calls, 2)
             self.assertFalse((checkpoint / "failures.json").exists())
+            # Digital text bypasses LLM correction, so corrected
+            # checkpoints are the preserved digital text; the outage
+            # then surfaces in generation without marking failures.
             self.assertEqual(
-                list((checkpoint / "pages").glob("*.corrected.txt")), [])
+                len(list((checkpoint / "pages").glob("*.corrected.txt"))), 4)
 
     def test_generation_llm_unavailable_stops_without_marking_verses_failed(self):
         from telugu_book import pipeline
@@ -588,10 +592,10 @@ class GenerationTests(unittest.TestCase):
         ensure_pratipadartha(TruncatingLLM(), verse)
         self.assertEqual(len(verse.pratipadartha), 30)
 
-    def test_summary_target_is_only_modestly_longer(self):
+    def test_summary_target_is_substantially_longer(self):
         verse = Verse("v000001", 1, 1, "1", "धर्मः",
                       tatparyam=" ".join(["పదం"] * 100))
-        self.assertEqual(summary_target_words(verse, None), 118)
+        self.assertEqual(summary_target_words(verse, None), 160)
 
     def test_summary_prompt_aims_above_minimum_without_pad_conflict(self):
         # Regression: "at least N words, but do not pad" repeatedly gave
@@ -695,6 +699,11 @@ class PageRangeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_page_range("1-99", 10)
 
+    def test_normalize_digital_text_repairs_matra_damage(self):
+        self.assertEqual(
+            normalize_digital_text("सरस्वतीीतीीरे शौनकाद्ा प्रथमोऽधयायः"),
+            "सरस्वतीतीरे शौनकाद्या प्रथमोऽध्यायः")
+
 
 class DocxTests(unittest.TestCase):
     def test_docx_has_toc_field_bookmark_hyperlink_and_order(self):
@@ -714,6 +723,8 @@ class DocxTests(unittest.TestCase):
                        toc_page_numbers={"chap_1": 3})
             with zipfile.ZipFile(out) as zf:
                 xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn('w:w="11906"', xml)       # A4 width
+            self.assertIn('w:h="16838"', xml)       # A4 height
             self.assertIn("0B3556", xml)            # navy Muse-style cover
             self.assertIn("ధర్మక్షేత్రే = ధర్మక్షేత్రంలో", xml)  # inline pratipadartha
             self.assertIn("TOC", xml)               # real TOC field
