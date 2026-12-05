@@ -56,3 +56,7 @@
 [15:50:48] Verse generation still running: 0/12 task(s) complete, 12 pending, 2m 00s elapsed
 [15:51:22] verse 1/12: pratipadartha chunk 1/1 retry 2/3: pratipadartha gives a grammar label, not a meaning: యస్మిన్ = అది యొక్క (సంజ్ఞ); response='{"w": [[1, "యస్మిన్", "అది యొక్క (సంజ్ఞ)"], [2, "నామ", "పేరు"], [3, "చ", "మరియు"], [4, "రూపం", "రూపం"], [5, "చ", "మరియు"], [6, "కల్పితం", "కల్పించబడినది"], [7, "పరమార్థతః", "పరమార్థంగా"], [8, "అవికృతం' (75 source chars)
 [15:51:34] verse 4/12: pratipadartha chunk 1/1 retry 2/3: pratipadartha did not split long compound token(s): ['पञ्चाक्षरजपासकाः', 'कृतलिङ्गार्चनास्सदा', 'प्रचेतसमथाब्रुवन्']; response='{\n  "w": [\n    [1, "పంచాక్షరజపాసకాః", "పంచాక్షర జపం చేసేవారు"],\n    [2, "కృతలింగార్చనాస్సదా", "లింగాన్ని సదా అర్చించినవారు"],\n    [3, "భక్తయా", "భక్తితో (భక్తి ద్వారా)"],\n    [4, "పరమయా", "పరమ భక్తితో' (72 source chars)
+[15:51:48] Verse generation still running: 0/12 task(s) complete, 12 pending, 3m 00s elapsed
+[15:51:49] verse 2/12: tatparyam (68 source chars)
+[15:52:09] verse 3/12: pratipadartha chunk 1/1 retry 2/3: pratipadartha did not split long compound token(s): ['भस्मत्रिपुंड्रनिटिला']; response='{"w": [[1, "ప్రీణయిత్వా", "సంతోషపరచి (పూజించి)"], [2, "చ", "మరియు"], [3, "వరుణం", "వరుణుడు (నది దేవత)"], [4, "స్నాత్వా", "స్నానం చేసి"], [5, "నద్యాం", "నదిలో"], [6, "కృతోదకాః", "స్నానం చేసిన (పవిత్రీక' (89 source chars)
+[15:52:48] Verse generation still running: 0/12 task(s) complete, 12 pending, 4m 00s elapsed
