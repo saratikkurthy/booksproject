@@ -40,6 +40,15 @@ def _correction_guardrail(raw_text: str, corrected: str) -> str:
         return raw_text
     if corrected.count(UNREADABLE) > max(2, raw_text.count(UNREADABLE) + 2):
         return raw_text
+    raw_lines = [line for line in raw_text.splitlines() if line.strip()]
+    corrected_lines = [line for line in corrected.splitlines() if line.strip()]
+    if len(raw_lines) >= 8 and len(corrected_lines) < len(raw_lines) * 0.6:
+        return raw_text  # correction collapsed the page into long lines
+    raw_numbers = len(re.findall(r"(?<!\S)[०-९0-9]{1,3}(?!\S)", raw_text))
+    corrected_numbers = len(re.findall(
+        r"(?<!\S)[०-९0-9]{1,3}(?!\S)", corrected))
+    if raw_numbers >= 6 and corrected_numbers < raw_numbers * 0.5:
+        return raw_text  # verse numbers were lost; segmentation would merge
     return corrected
 
 

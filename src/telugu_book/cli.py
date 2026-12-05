@@ -41,6 +41,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ocr-langs", default="san+hin")
     p.add_argument("--no-ocr", dest="ocr", action="store_false",
                    help="Digital PDFs only: never OCR")
+    p.add_argument("--force-ocr", action="store_true",
+                   help="Ignore the digital text layer and OCR the rendered "
+                        "page (use when extraction damages Devanagari matras)")
     p.add_argument("--no-ocr-correction", dest="ocr_correction", action="store_false",
                    help="Skip the local-LLM OCR correction pass")
     p.add_argument("--no-preprocess", dest="preprocess", action="store_false")
@@ -97,6 +100,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         pages=pages,
         dpi=args.dpi,
         ocr=args.ocr,
+        force_ocr=args.force_ocr,
         ocr_langs=args.ocr_langs,
         ocr_correction=args.ocr_correction,
         preprocess=args.preprocess,

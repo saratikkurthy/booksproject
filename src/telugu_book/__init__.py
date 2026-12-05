@@ -2,4 +2,7 @@
 
 __version__ = "0.1.0"
 PROMPT_VERSION = "6"
-PREPROCESS_VERSION = "8"
+# Bumped when raw page extraction/OCR changes, so Resume re-extracts
+# instead of reusing damaged raw checkpoints. 9: glyph-order digital
+# extraction + matra normalization (no invented consonants).
+PREPROCESS_VERSION = "9"

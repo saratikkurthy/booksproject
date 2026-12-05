@@ -22,6 +22,11 @@ class Config:
     dpi: int = 300
 
     ocr: bool = True
+    # Ignore a digital text layer and OCR the rendered page instead.
+    # For typeset PDFs whose text layer extracts with damaged matras /
+    # dropped conjunct consonants (Varuna Upapurana), where OCR of the
+    # printed page can be cleaner than the embedded text.
+    force_ocr: bool = False
     ocr_langs: str = "san+hin"
     ocr_correction: bool = True
     preprocess: bool = True

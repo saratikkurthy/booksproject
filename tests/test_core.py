@@ -28,7 +28,7 @@ from telugu_book.images import ImageBackendError, LocalImageGenerator, should_ge
 from telugu_book.llm import LLMUnavailableError, LocalLLM, parse_json_response
 from telugu_book.models import UNREADABLE, Chapter, Verse, WordMeaning
 from telugu_book.pdf_pages import (
-    normalize_digital_text, parse_page_range, preprocess)
+    extraction_damage, normalize_digital_text, parse_page_range, preprocess)
 from telugu_book.segmentation import segment_pages
 from telugu_book.transliteration import devanagari_to_telugu, word_count
 
@@ -701,8 +701,68 @@ class PageRangeTests(unittest.TestCase):
 
     def test_normalize_digital_text_repairs_matra_damage(self):
         self.assertEqual(
-            normalize_digital_text("सरस्वतीीतीीरे शौनकाद्ा प्रथमोऽधयायः"),
-            "सरस्वतीतीरे शौनकाद्या प्रथमोऽध्यायः")
+            normalize_digital_text(
+                "सरस्वतीीतीीरे नद्यांां प्रीणयित्वाा प्रथमोऽधयायः"),
+            "सरस्वतीतीरे नद्यां प्रीणयित्वा प्रथमोऽध्यायः")
+
+    def test_normalize_never_invents_missing_consonant(self):
+        # Halant+aa lost its consonant in extraction. Guessing ya is
+        # right for शौनकाद्या but corrupts स्नात्वा -> स्यात्वा and
+        # रुद्राक्षा -> रुद्याक्या, so leave it and flag it instead.
+        for damaged in ("शौनकाद्ा", "स्ात्वा", "रुद्ाक्ा"):
+            self.assertEqual(normalize_digital_text(damaged), damaged)
+            self.assertTrue(extraction_damage(damaged))
+
+    def test_extraction_damage_flags_impossible_sequences(self):
+        self.assertEqual(
+            extraction_damage("पुरा सरस्वतीतीरे शौनकाद्या महर्षयः"), {})
+        self.assertEqual(
+            extraction_damage("स्नात्वा नद्यां रुद्राक्षा गुह्यं"), {})
+        damage = extraction_damage("शौनकाद्ा गुह्ं नद्यांां लक्ष्मीीश्च")
+        self.assertEqual(damage["halant_before_matra"], 1)
+        self.assertEqual(damage["halant_before_anusvara"], 1)
+        self.assertEqual(damage["duplicated_matra_anusvara"], 1)
+        self.assertEqual(damage["duplicated_matra"], 1)
+
+    def test_force_ocr_cli_flag(self):
+        from telugu_book.cli import build_parser, config_from_args
+        args = build_parser().parse_args(["book.pdf", "--force-ocr"])
+        self.assertTrue(config_from_args(args).force_ocr)
+        args = build_parser().parse_args(["book.pdf"])
+        self.assertFalse(config_from_args(args).force_ocr)
+
+    def test_force_ocr_ignores_digital_text_layer(self):
+        from telugu_book import pipeline
+        ocr_text = "पुरा सरस्वतीतीरे शौनकाद्या महर्षयः ।\n" * 4
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_pdf = root / "input.pdf"
+            input_pdf.write_bytes(b"%PDF-fake")
+            config = Config(
+                input_pdf=input_pdf, output_dir=root / "output",
+                pages="1-1", images=False, ocr_only=True, force_ocr=True)
+            originals = {name: getattr(pipeline, name) for name in (
+                "pdf_page_count", "digital_text", "render_page",
+                "preprocess", "ocr_image")}
+
+            def exploding_digital(_p, _n):
+                raise AssertionError("digital text must not be read")
+
+            from PIL import Image
+            pipeline.pdf_page_count = lambda _p: 1
+            pipeline.digital_text = exploding_digital
+            pipeline.render_page = lambda _p, _n, _dpi: Image.new(
+                "RGB", (100, 100), "white")
+            pipeline.preprocess = lambda image, *_a: [image]
+            pipeline.ocr_image = lambda _part, _langs: ocr_text
+            try:
+                report = pipeline.run_pipeline(config)
+            finally:
+                for name, value in originals.items():
+                    setattr(pipeline, name, value)
+            self.assertTrue(report["ocr_only"])
+            raw = Path(report["raw_ocr"]).read_text(encoding="utf-8")
+            self.assertIn("सरस्वतीतीरे", raw)
 
 
 class DocxTests(unittest.TestCase):

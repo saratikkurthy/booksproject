@@ -86,7 +86,7 @@ _COMBINING_RE = re.compile(r"\s+([\u0900-\u0903\u093a-\u094f\u0951-\u0957\u0962\
 
 
 def _normalize_line(line: str) -> str:
-    line = line.replace("\u00a0", " ").strip()
+    line = line.replace("\u00a0", " ").replace("\u200c", "").replace("\u200d", "").strip()
     # Digital typeset PDFs often split conjuncts with spaces:
     # "वारुणोपपुराणम ्", "भस्मत्रिपुड्र ं", "कृ तोदकाः".
     line = _COMBINING_RE.sub(r"\1", line)
@@ -107,7 +107,12 @@ def _is_running_header(line: str) -> bool:
         return True
     latin = len(re.findall(r"[A-Za-zĀ-ž]", line))
     devanagari = len(re.findall(r"[\u0900-\u097f]", line))
-    return latin >= 8 and latin > devanagari * 2
+    if latin >= 8 and latin > devanagari * 2:
+        return True
+    # OCR-mangled running headers: brackets/carets plus digit clusters.
+    symbols = len(re.findall(r"[\[\]{}()<>^@#%*+=~]", line))
+    digits = len(re.findall(r"[0-9०-९]", line))
+    return symbols >= 3 and digits >= 3
 
 
 def _clean_lines(text: str) -> list[str]:
@@ -116,6 +121,16 @@ def _clean_lines(text: str) -> list[str]:
         line = _normalize_line(raw)
         if not line or (line != UNREADABLE and _is_running_header(line)):
             continue
+        # If correction collapsed several numbered verses into one long
+        # line, split after each inline verse number so segmentation can
+        # still separate them.
+        if len(line) > 180:
+            parts = re.split(r"(\s[०-९0-9]{1,3})\s+(?=[\u0900-\u097f])", line)
+            parts = ["".join(parts[i:i + 2]).strip()
+                     for i in range(0, len(parts), 2)]
+            if len(parts) >= 2:
+                out.extend(part.strip() for part in parts if part.strip())
+                continue
         out.append(line)
     return out
 
@@ -227,7 +242,8 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
         for line in _clean_lines(text):
             stripped = line.strip(" ।॥|")
             # Invocation at the start of a chapter.
-            if stripped in {"श्री गणेशाय नमः", "श्रीगणेशाय नमः"} and not buffer:
+            if stripped in {"श्री गणेशाय नमः", "श्रीगणेशाय नमः",
+                            "श्री गखेशाय नमः"} and not buffer:
                 chapter = ensure_chapter(page_no)
                 if not any(v.chapter_index == chapter.index for v in verses):
                     chapter.invocation_devanagari = stripped
@@ -292,10 +308,16 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
                     expected_number is None
                     or number == expected_number
                     or (expected_number == 1 and number <= 3)
-                    or abs(number - expected_number) <= 1)
+                    or abs(number - expected_number) <= 1
+                    or (buffer and expected_number < number
+                        <= expected_number + 3
+                        and len(" ".join(buffer)) > 80))
                 if plausible and contains_devanagari(match.group("body")):
                     buffer.append(match.group("body").strip())
-                    add_verse("\n".join(buffer), str(number),
+                    label = (expected_number
+                             if expected_number and number > expected_number + 1
+                             else number)
+                    add_verse("\n".join(buffer), str(label),
                               buffer_page or page_no, speaker=pending_speaker)
                     buffer = []
                     pending_speaker = ""

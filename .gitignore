@@ -7,5 +7,7 @@ output/
 web-data/
 output-sample/
 .DS_Store
-varuna-first-12*
-output*
+output-varuna-benchmark/
+varuna-benchmark/
+varuna*
+

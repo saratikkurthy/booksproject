@@ -193,7 +193,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     input_hash = sha256_file(config.input_pdf)
     source_fp = fingerprint({
         "input_sha256": input_hash, "pages": pages, "dpi": config.dpi,
-        "ocr": config.ocr, "ocr_langs": config.ocr_langs,
+        "ocr": config.ocr, "force_ocr": config.force_ocr,
+        "ocr_langs": config.ocr_langs,
         "preprocess": config.preprocess, "split": config.split_spreads,
         "preprocess_version": PREPROCESS_VERSION,
     })
@@ -207,7 +208,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             continue
         log(f"page {i}/{len(pages)} (PDF page {page_no}): rendering/OCR")
         try:
-            text = digital_text(config.input_pdf, page_no)
+            text = "" if config.force_ocr else digital_text(
+                config.input_pdf, page_no)
             if text:
                 log(f"  digital text layer found ({len(text)} chars); OCR skipped")
             elif not config.ocr:
@@ -304,7 +306,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         # (शौनकाद्या -> शौनकाद्, स्नात्वा -> स्तात्वा, अव्ययाय -> वयस्याय),
         # so digital pages bypass correction and are preserved exactly;
         # segmentation only rejoins split conjuncts and drops headers.
-        is_digital = bool(digital_text(config.input_pdf, page_no))
+        is_digital = (not config.force_ocr
+                      and bool(digital_text(config.input_pdf, page_no)))
         correction_on = config.ocr_correction and not is_digital
         fp = fingerprint({
             "raw_sha256": fingerprint(raw), "correction": correction_on,
