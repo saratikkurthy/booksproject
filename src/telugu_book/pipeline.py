@@ -34,7 +34,7 @@ from .images import (
     image_backend_available,
     should_generate,
 )
-from .llm import LocalLLM, generate_local
+from .llm import LLMUnavailableError, LocalLLM, generate_local
 from .models import UNREADABLE, Verse, WordMeaning
 from .pdf_pages import (
     devanagari_count,
@@ -58,7 +58,16 @@ def _wait_with_heartbeat(log, label: str, futures, started: float) -> None:
         done, pending = wait(pending, timeout=60,
                               return_when=FIRST_COMPLETED)
         for future in done:
-            future.result()
+            try:
+                future.result()
+            except BaseException:
+                # Circuit breaker: do not let queued groups start after a
+                # stage-stopping failure (especially Ollama HTTP 5xx).
+                # Running groups also check their stage stop event before
+                # beginning new work; completed checkpoints stay on disk.
+                for queued in pending:
+                    queued.cancel()
+                raise
         if pending:
             elapsed = int(time.monotonic() - started)
             log(f"{label} still running: {total - len(pending)}/{total} "
@@ -151,6 +160,11 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         log("Interrupted. Completed pages/verses/images are checkpointed; "
             "re-run the same command to resume from where it stopped.")
         raise
+    except LLMUnavailableError as exc:
+        log(f"Stopped because the local LLM is unavailable: {exc} "
+            "Completed pages/verses/images are checkpointed and unfinished "
+            "work was not marked failed; restart Ollama, then Resume.")
+        raise
     finally:
         log.close()
 
@@ -169,6 +183,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if not ok:
             raise RuntimeError(detail + "  (Run with --check to verify the whole setup.)")
         log(detail)
+    if config.effective_workers != config.workers:
+        log(f"Worker safeguard: using {config.effective_workers} effective "
+            f"workers instead of requested {config.workers}; real-book "
+            "prompts made Ollama return HTTP 500 at 16/64 workers. Set "
+            "OLLAMA_NUM_PARALLEL=8.")
 
     # ---- Stage 1+2: render / digital text / OCR, checkpoint per page ----
     input_hash = sha256_file(config.input_pdf)
@@ -331,12 +350,15 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
 
     if pending_corrections:
         log(f"Parallel OCR correction: {len(pending_corrections)} page(s) "
-            f"with {config.workers} worker(s). Ollama must be started with "
-            f"OLLAMA_NUM_PARALLEL={config.workers} for true parallelism.")
+            f"with {config.effective_workers} worker(s). Ollama must be started with "
+            f"OLLAMA_NUM_PARALLEL={config.effective_workers} for true parallelism.")
         correction_started = time.monotonic()
         correction_stats_before = _llm_total_snapshot(llm)
+        correction_stop = threading.Event()
 
         def correct_group(fp: str, entries: list[dict]) -> None:
+            if correction_stop.is_set():
+                return
             leader = entries[0]
             raw = leader["raw"]
             log(f"page {leader['index']}/{len(raw_pages)}: "
@@ -346,6 +368,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             try:
                 corrected = correct_ocr_page(llm, raw, log=log)
                 _log_llm_stats(log, "OCR correction", stats_before, llm)
+            except LLMUnavailableError as exc:
+                correction_stop.set()
+                log(f"  STOPPING OCR correction: {exc} Page "
+                    f"{leader['page_no']} was not marked failed and no raw-OCR "
+                    "fallback checkpoint was written; restart Ollama, then Resume.")
+                raise
             except Exception as exc:
                 error = exc
                 corrected = raw
@@ -367,7 +395,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 log(f"page {entry['index']}/{len(raw_pages)}: "
                     "correction complete")
 
-        with ThreadPoolExecutor(max_workers=config.workers) as executor:
+        with ThreadPoolExecutor(max_workers=config.effective_workers) as executor:
             futures = [
                 executor.submit(correct_group, fp, entries)
                 for fp, entries in pending_corrections.items()
@@ -376,7 +404,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                                  correction_started)
         _log_aggregate_stats(
             log, "OCR correction", correction_stats_before, llm,
-            correction_started, config.workers)
+            correction_started, config.effective_workers)
 
     corrected_pages = [
         (page_no, corrected_by_index[i])
@@ -521,10 +549,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         pending_count = sum(len(group) for group in pending_generation.values())
         log(f"Parallel verse generation: {pending_count} verse(s)/segment(s) "
             f"in {len(pending_generation)} unique task(s) with "
-            f"{config.workers} worker(s). Ollama must be started with "
-            f"OLLAMA_NUM_PARALLEL={config.workers} for true parallelism.")
+            f"{config.effective_workers} worker(s). Ollama must be started with "
+            f"OLLAMA_NUM_PARALLEL={config.effective_workers} for true parallelism.")
         generation_started = time.monotonic()
         generation_stats_before = _llm_total_snapshot(llm)
+        generation_stop = threading.Event()
         resolved_lock = threading.Lock()
 
         def mark_resolved(count: int = 1) -> int:
@@ -534,6 +563,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 return generation_resolved
 
         def generate_group(gen_fp: str, group: list[Verse]) -> None:
+            if generation_stop.is_set():
+                return
             # Generate from the copy with the most checkpointed fields so
             # partial pratipadartha/tatparyam work is reused.
             group.sort(
@@ -584,6 +615,20 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     log(f"verse {follower.global_index}/{len(verses)} done "
                         f"({resolved}/{len(verses)} generation complete; "
                         "identical segment reused)")
+            except LLMUnavailableError as exc:
+                generation_stop.set()
+                for unfinished in group:
+                    # Preserve any fields checkpointed before Ollama failed.
+                    # Infrastructure failure must not turn unfinished verses
+                    # into content failures or block Resume.
+                    unfinished.status = "pending"
+                    unfinished.error = ""
+                    save_verse(unfinished)
+                    checkpoint.clear_failed(unfinished.id)
+                log(f"  STOPPING verse generation at verse "
+                    f"{verse.global_index}: {exc} Unfinished verses were not "
+                    "marked failed; restart Ollama, then Resume.")
+                raise
             except Exception as exc:
                 for failed in group:
                     failed.status = "failed"
@@ -595,7 +640,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         f"({resolved}/{len(verses)} generation complete; "
                         "marked, continuing)")
 
-        with ThreadPoolExecutor(max_workers=config.workers) as executor:
+        with ThreadPoolExecutor(max_workers=config.effective_workers) as executor:
             futures = [
                 executor.submit(generate_group, gen_fp, group)
                 for gen_fp, group in pending_generation.items()
@@ -604,7 +649,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                                  generation_started)
         _log_aggregate_stats(
             log, "Verse generation", generation_stats_before, llm,
-            generation_started, config.workers)
+            generation_started, config.effective_workers)
 
     # ---- Book introduction (Muse-style front matter) --------------------
     introduction = config.introduction or ""

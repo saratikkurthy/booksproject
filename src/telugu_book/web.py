@@ -264,10 +264,12 @@ def retrieve(chunks: list[dict], question: str, limit: int = 6) -> list[dict]:
 
 
 def answer_question(job: dict, job_dir: Path, question: str, llm) -> dict:
+    search_started = time.perf_counter()
     chunks = load_processed_chunks(job_dir)
     if not chunks:
         raise ValueError("No processed text found for this job yet")
     sources = retrieve(chunks, question)
+    search_seconds = time.perf_counter() - search_started
     context = "\n\n".join(f"[{s['label']}]\n{s['text']}" for s in sources)
     history = job.get("chat", [])[-6:]
     history_text = "\n".join(
@@ -287,9 +289,23 @@ def answer_question(job: dict, job_dir: Path, question: str, llm) -> dict:
         + (f"Recent chat:\n{history_text}\n\n" if history_text else "")
         + f"Question: {question}"
     )
+    model_started = time.perf_counter()
     answer = generate_local(llm, system, prompt, temperature=0.2,
                             max_tokens=1200, context_tokens=8192)
-    return {"answer": answer,
+    model_seconds = time.perf_counter() - model_started
+    stats = getattr(llm, "last_stats", None) or {}
+    output_tokens = int(stats.get("output_tokens") or 0)
+    timing = {
+        "search_seconds": round(search_seconds, 2),
+        "model_seconds": round(model_seconds, 2),
+        "total_seconds": round(search_seconds + model_seconds, 2),
+        "prompt_tokens": int(stats.get("prompt_tokens") or 0),
+        "output_tokens": output_tokens,
+        "tokens_per_second": (round(output_tokens / model_seconds, 1)
+                              if output_tokens and model_seconds > 0 else None),
+        "sources_used": len(sources),
+    }
+    return {"answer": answer, "timing": timing,
             "sources": [{"id": s["id"], "label": s["label"]} for s in sources]}
 
 
@@ -517,7 +533,7 @@ class JobManager:
         self.emit(
             job, "status",
             f"Resume queued (checkpoints will be reused); {model_note}; "
-            f"parallel workers {job['options'].get('workers', 64)}",
+            f"parallel workers {job['options'].get('workers', 8)}",
             stage="queued", progress=job.get("progress", 0))
         self.start(job)
 
@@ -544,7 +560,7 @@ class JobManager:
                   f"Added pages {pages}; combined selection is now "
                   f"{merged or 'full book'} (checkpoints will be reused); "
                   f"{model_note}; parallel workers "
-                  f"{job['options'].get('workers', 64)}",
+                  f"{job['options'].get('workers', 8)}",
                   stage="queued", progress=job.get("progress", 0))
         self.start(job)
 
@@ -603,7 +619,7 @@ class JobManager:
                         options.get("keep_completed_on_model_change")),
                     previous_llm_models=tuple(
                         options.get("checkpoint_models") or []),
-                    workers=max(1, min(64, int(options.get("workers") or 64))),
+                    workers=max(1, min(64, int(options.get("workers") or 8))),
                     images=bool(options.get("images", True)),
                     ocr_correction=bool(options.get("ocr_correction", True)),
                     resume=True,
@@ -643,7 +659,17 @@ class JobManager:
              "sources": result["sources"], "time": _now()},
         ])
         self._save(job)
-        self.emit(job, "chat", "Answer ready", stage="done", progress=100)
+        timing = result.get("timing") or {}
+        self.emit(job, "chat",
+                  "Answer ready in "
+                  f"{timing.get('total_seconds', '?')}s "
+                  f"(search {timing.get('search_seconds', '?')}s, "
+                  f"model {timing.get('model_seconds', '?')}s, "
+                  f"{timing.get('output_tokens', 0)} output tokens"
+                  + (f" at {timing['tokens_per_second']} tokens/sec"
+                     if timing.get("tokens_per_second") else "")
+                  + ")",
+                  stage="done", progress=100)
         return result
 
 
@@ -725,7 +751,7 @@ def _workers_from(value) -> int:
     try:
         return max(1, min(64, int(value)))
     except (TypeError, ValueError):
-        return 64
+        return 8
 
 
 def _options_from(fields: dict) -> dict:
@@ -1063,8 +1089,8 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <div><label>Local model (new jobs only)</label><select id="model"></select></div></div>
   <label>Parallel workers</label><select id="workers">
    <option>1</option><option>2</option><option>4</option><option>6</option>
-   <option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option selected>64</option></select>
-  <p class="muted">For true parallelism, start Ollama with OLLAMA_NUM_PARALLEL set to the same number. Benchmark 8, 16, 24, 32, 48 and 64; more workers are not always faster.</p>
+   <option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
+  <p class="muted">Effective concurrency is capped at 8: real-book prompts made Ollama return HTTP 500 at 16/64 workers. Start Ollama with OLLAMA_NUM_PARALLEL=8.</p>
   <label class="check"><input id="images" type="checkbox" checked> Generate Muse-style cover + scene images about every 12 verses</label>
   <label class="check"><input id="correction" type="checkbox" checked> Local-LLM OCR correction</label>
   <p class="muted">Sample first: process a few verse pages, inspect everything here, then run the full book.</p>
@@ -1090,7 +1116,7 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <label>Model for resume / new / unfinished pages</label>
   <select id="moreModel"></select>
   <label>Parallel workers for resume / new / unfinished pages</label>
-  <select id="moreWorkers"><option>1</option><option>2</option><option>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option selected>64</option></select>
+  <select id="moreWorkers"><option>1</option><option>2</option><option>4</option><option>6</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <p class="muted">Already-processed pages and verses are reused from checkpoints, even if you switch the model here; only new or unfinished work uses the model selected above. The model dropdown in “Select PDF” applies to new jobs only. The Word/PDF and chat are rebuilt for the combined page selection.</p>
  </div>
  <div class="card"><h2>Live log</h2><div id="log">Waiting for a job…</div></div>
@@ -1120,7 +1146,7 @@ async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await
 if(!$('model').options.length)$('model').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
 if(!$('moreModel').options.length)$('moreModel').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
 $('jobs').innerHTML=jobs.length?jobs.map(j=>`<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')">
-<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · pages ${esc(j.options.pages||'full book')} · workers ${esc(j.options.workers||64)}</span></div>`).join(''):'No jobs yet.';
+<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · pages ${esc(j.options.pages||'full book')} · workers ${esc(j.options.workers||8)}</span></div>`).join(''):'No jobs yet.';
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected))}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();connectEvents(id);loadJobs()};
@@ -1138,7 +1164,7 @@ $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j
 $('moreModel').disabled=$('resume').disabled;$('moreWorkers').disabled=$('resume').disabled;
 // Default the new-pages model to this job's model once per selected job,
 // without resetting a model the user then chooses in that dropdown.
-if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model;$('moreWorkers').value=String(j.options.workers||64)}
+if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model;$('moreWorkers').value=String(j.options.workers||8)}
 $('chatStatus').textContent=j.status==='done'?'Chat ready — grounded in this processed file.':'Chat unlocks when processing completes.'}
 function renderLog(list){$('log').textContent=(list||[]).map(e=>`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`).join('\n')||'No events yet.';
 $('log').scrollTop=$('log').scrollHeight}
@@ -1177,7 +1203,7 @@ $('ask').disabled=true;$('chatStatus').textContent='Searching processed file and
 try{const r=await fetch(`/api/jobs/${selected}/chat`,{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({question:q})});const d=await r.json();if(!r.ok)throw Error(d.error);
 $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sources">Sources: ${d.sources.map(s=>esc(s.label)).join(' · ')}</div></div>`;
-$('chatStatus').textContent='Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
+$('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s (search ${d.timing.search_seconds}s, model ${d.timing.model_seconds}s${d.timing.tokens_per_second?`, ${d.timing.output_tokens} output tokens at ${d.timing.tokens_per_second} tokens/sec`:''}).`:'Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 $('resume').onclick=async()=>{const model=$('moreModel').value;const workers=$('moreWorkers').value;
 const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,workers})});

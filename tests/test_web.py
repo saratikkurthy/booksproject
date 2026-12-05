@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telugu_book.web import (
     WebApp,
+    _workers_from,
     archive_leaf_hint,
     choose_archive_pdf,
     merge_page_specs,
@@ -66,6 +67,10 @@ def fake_pipeline(config, progress_callback=None):
 
 
 class WebUnitTests(unittest.TestCase):
+    def test_default_workers_is_eight(self):
+        self.assertEqual(_workers_from(None), 8)
+        self.assertEqual(_workers_from("bad"), 8)
+
     def test_archive_helpers(self):
         self.assertEqual(
             archive_leaf_hint(
@@ -178,6 +183,9 @@ class WebIntegrationTests(unittest.TestCase):
                 self.assertIn("కర్మ", chat["answer"])
                 self.assertEqual(chat["sources"][0]["label"],
                                  "Verse 5 (PDF page 107)")
+                self.assertIn("search_seconds", chat["timing"])
+                self.assertIn("model_seconds", chat["timing"])
+                self.assertIn("total_seconds", chat["timing"])
 
                 request = urllib.request.Request(
                     f"{base}/api/jobs/{job['id']}/add-pages",

@@ -24,6 +24,14 @@ class LLMError(RuntimeError):
     pass
 
 
+class LLMUnavailableError(LLMError):
+    """Ollama itself failed (HTTP 5xx/network), not model content.
+
+    Callers must stop the stage and preserve checkpoints instead of
+    retrying every verse and marking hundreds of verses failed.
+    """
+
+
 def estimate_model_memory_gb(model: str) -> float | None:
     """Rough resident size from the model name, for the fit warning."""
     match = re.search(r"(\d+(?:\.\d+)?)\s*b\b", model.lower())
@@ -186,23 +194,28 @@ class LocalLLM:
             headers={"Content-Type": "application/json"},
         )
         last_error: Exception | None = None
+        last_detail = ""
         for attempt in range(self.retries):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", "replace")[:500]
+                body = exc.read().decode("utf-8", "replace")[:1000]
                 if exc.code < 500:
                     raise LLMError(f"Local LLM HTTP {exc.code}: {body}") from exc
                 last_error = exc
+                last_detail = f"HTTP {exc.code}: {body}"
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 last_error = exc
+                last_detail = str(exc)
             if attempt < self.retries - 1:
-                time.sleep(2 ** attempt)
-        raise LLMError(
-            f"Cannot reach local LLM at {self.base_url} ({last_error}). "
-            "Is Ollama running? Try: ollama serve"
-        )
+                # Give a crashed/overloaded Ollama runner time to recover;
+                # immediate retries from every worker make the failure worse.
+                time.sleep(5 * (attempt + 1))
+        raise LLMUnavailableError(
+            f"Local LLM unavailable at {self.base_url} ({last_detail}). "
+            "Stopping to preserve checkpoints; restart Ollama, then Resume."
+        ) from last_error
 
     def list_models(self) -> list[str]:
         if self.backend == "ollama":
@@ -260,10 +273,10 @@ class LocalLLM:
                 "keep_alive": "30m",
                 "options": {"temperature": temperature,
                             "num_ctx": context_tokens,
-                            # Faster prompt ingestion on Apple Silicon;
-                            # decode speed is unchanged. 1024 is a
-                            # conservative step up from Ollama's 512.
-                            "num_batch": 1024,
+                            # Ollama's default batch size. A larger
+                            # batch did not prove stable with many
+                            # long real-book prompts in parallel.
+                            "num_batch": 512,
                             **({"num_predict": max_tokens} if max_tokens else {})},
             }
             if json_mode:

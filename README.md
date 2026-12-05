@@ -170,17 +170,23 @@ PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
 
 ## Parallel processing
 
-OCR correction and verse generation run with **64 parallel workers by
-default** (web UI selector or CLI `--workers N`, 1–64). Completed
-checkpoints are reused exactly as before; identical pages/segments share
-one task, and logs report aggregate output tokens/sec across workers.
+OCR correction and verse generation run with **8 parallel workers by
+default** (web UI selector or CLI `--workers N`). Effective concurrency
+is capped at 8 even if a larger value is requested: synthetic
+short-prompt benchmarks favoured 64, but real-book prompts made Ollama
+return HTTP 500 across workers at both 16 and 64. Completed checkpoints
+are reused exactly as before; identical pages/segments share one task,
+and logs report aggregate output tokens/sec across workers. If Ollama
+returns HTTP 5xx or becomes unreachable, the stage stops, queued work is
+cancelled, unfinished pages/verses are not marked failed, and Resume
+continues from checkpoints after Ollama is restarted.
 
 Ollama must be restarted with the same parallelism, otherwise it queues
 the requests and there is little or no gain. On macOS with the Homebrew
 service:
 
 ```bash
-launchctl setenv OLLAMA_NUM_PARALLEL 64
+launchctl setenv OLLAMA_NUM_PARALLEL 8
 launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
 brew services restart ollama
 ```
@@ -189,19 +195,25 @@ If Ollama was installed as the macOS app instead, set the same
 `launchctl` values, quit Ollama from the menu bar, and reopen it. The
 setting does not survive a reboot unless it is put in a launch agent.
 
-Benchmark before a large book, while no job is running:
+Benchmark before a large book, while no job is running. Use the
+realistic mode: it runs complete verse tasks (pratipadartha →
+tatparyam → vivaranam → bhavam) with the real prompts and context
+size. The default short-prompt mode measures decode speed only and can
+badly overstate real book throughput, because real prompts are much
+longer and every parallel slot carries a larger KV cache.
 
 ```bash
-PYTHONPATH=src python3 scripts/benchmark_parallel.py \
+PYTHONPATH=src python3 scripts/benchmark_parallel.py --realistic \
   --model qwen3:30b-a3b-instruct-2507-q4_K_M \
-  --workers 8,16,24,32,48,64
+  --workers 1,2,4,6,8 --requests-per-worker 1
 ```
 
-Choose the worker count with the highest **aggregate** tokens/sec, not
-the largest number: every parallel slot needs its own KV cache, and too
-many workers can reduce throughput or exhaust memory. Parallelism does
-not remove any required stage or shorten pratipadartha/tatparyam/
-vivaranam.
+Choose the worker count with the highest **verses/min** (and aggregate
+tokens/sec), not the largest number: too many workers can reduce
+throughput, exhaust memory, or make Ollama return HTTP 500. Do not raise
+the pipeline cap above 8 until this realistic benchmark and a real book
+run prove a higher setting stable. Parallelism does not remove any
+required stage or shorten pratipadartha/tatparyam/vivaranam.
 
 ## Options
 
@@ -211,7 +223,7 @@ vivaranam.
 | `--output-dir`, `--output-name`, `--title` | Where and what the book is called |
 | `--model NAME` | Local LLM, swappable without code changes |
 | `--llm-backend ollama\|llamacpp` | Ollama (Metal) or llama.cpp server, localhost only |
-| `--workers N` | Parallel local-LLM workers, 1–64 (default 64; match `OLLAMA_NUM_PARALLEL`) |
+| `--workers N` | Requested parallel local-LLM workers (default 8; effective cap 8; set `OLLAMA_NUM_PARALLEL=8`) |
 | `--no-ocr` | Digital PDFs only |
 | `--no-ocr-correction` | Skip LLM OCR-correction pass |
 | `--images` / `--no-images` | Local image generation on/off |

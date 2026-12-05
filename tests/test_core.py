@@ -1,10 +1,13 @@
+import io
 import json
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -13,14 +16,16 @@ from telugu_book.checkpoint import CheckpointStore, fingerprint
 from telugu_book.docx_book import build_docx
 from telugu_book.generation import (
     correct_ocr_page,
+    ensure_bhavam,
     ensure_pratipadartha,
     ensure_summary,
+    ensure_tatparyam,
     generate_verse,
     summary_target_words,
 )
 from telugu_book.config import Config
 from telugu_book.images import ImageBackendError, LocalImageGenerator, should_generate
-from telugu_book.llm import LocalLLM, parse_json_response
+from telugu_book.llm import LLMUnavailableError, LocalLLM, parse_json_response
 from telugu_book.models import UNREADABLE, Chapter, Verse, WordMeaning
 from telugu_book.pdf_pages import parse_page_range, preprocess
 from telugu_book.segmentation import segment_pages
@@ -232,6 +237,22 @@ class CheckpointTests(unittest.TestCase):
 
 
 class ParallelPipelineTests(unittest.TestCase):
+    def test_worker_safeguard_caps_moe_and_dense_at_eight(self):
+        # Real-book prompts caused Ollama HTTP 500 at 16/64 workers even
+        # though synthetic short-prompt benchmarks favoured 64.
+        self.assertEqual(Config().workers, 8)
+        self.assertEqual(Config().effective_workers, 8)
+        self.assertEqual(
+            Config(llm_model="qwen3:32b-q4_K_M", workers=64).effective_workers,
+            8)
+        self.assertEqual(
+            Config(
+                llm_model="qwen3:30b-a3b-instruct-2507-q4_K_M",
+                workers=16).effective_workers,
+            8)
+        from telugu_book.cli import build_parser
+        self.assertEqual(build_parser().parse_args([]).workers, 8)
+
     def test_verse_generation_runs_concurrently_and_checkpoints(self):
         from telugu_book import pipeline
 
@@ -304,6 +325,94 @@ class ParallelPipelineTests(unittest.TestCase):
                             for line in logs))
 
 
+    def test_correction_llm_unavailable_stops_without_marking_pages_failed(self):
+        from telugu_book import pipeline
+
+        class UnavailableLLM:
+            def __init__(self):
+                self.calls = 0
+                self.lock = threading.Lock()
+                self.total_stats = {"output_tokens": 0, "eval_seconds": 0.0}
+
+            def generate(self, *args, **kwargs):
+                with self.lock:
+                    self.calls += 1
+                raise LLMUnavailableError("HTTP 500: runner crashed")
+
+        llm = UnavailableLLM()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_pdf = root / "input.pdf"
+            input_pdf.write_bytes(b"%PDF-fake")
+            config = Config(
+                input_pdf=input_pdf, output_dir=root / "output",
+                pages="1-4", images=False, ocr_correction=True, workers=2,
+                introduction="పుస్తక పరిచయం.")
+            originals = {name: getattr(pipeline, name) for name in (
+                "pdf_page_count", "digital_text")}
+            pipeline.pdf_page_count = lambda _p: 4
+            pipeline.digital_text = lambda _p, n: (
+                f"धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः पृष्ठम् {n} ।\n" * 8)
+            try:
+                with self.assertRaises(LLMUnavailableError):
+                    pipeline.run_pipeline(config, llm=llm)
+            finally:
+                for name, value in originals.items():
+                    setattr(pipeline, name, value)
+            checkpoint = root / "output" / ".checkpoint-telugu-book"
+            self.assertLessEqual(llm.calls, 2)
+            self.assertFalse((checkpoint / "failures.json").exists())
+            self.assertEqual(
+                list((checkpoint / "pages").glob("*.corrected.txt")), [])
+
+    def test_generation_llm_unavailable_stops_without_marking_verses_failed(self):
+        from telugu_book import pipeline
+
+        class UnavailableLLM:
+            def __init__(self):
+                self.calls = 0
+                self.lock = threading.Lock()
+                self.total_stats = {"output_tokens": 0, "eval_seconds": 0.0}
+
+            def generate(self, *args, **kwargs):
+                with self.lock:
+                    self.calls += 1
+                raise LLMUnavailableError("HTTP 500: runner crashed")
+
+        words = ["धर्मः", "कर्म", "भक्तिः", "ज्ञानम्", "शान्तिः", "सत्यम्",
+                 "दया", "क्षमा", "योगः", "मोक्षः", "आत्मा", "ब्रह्म"]
+        text = "\n".join(
+            f"{word} धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ॥ {i} ॥"
+            for i, word in enumerate(words, 1))
+        llm = UnavailableLLM()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_pdf = root / "input.pdf"
+            input_pdf.write_bytes(b"%PDF-fake")
+            config = Config(
+                input_pdf=input_pdf, output_dir=root / "output",
+                pages="1-1", images=False, ocr_correction=False, workers=2,
+                introduction="పుస్తక పరిచయం.")
+            originals = {name: getattr(pipeline, name) for name in (
+                "pdf_page_count", "digital_text")}
+            pipeline.pdf_page_count = lambda _p: 1
+            pipeline.digital_text = lambda _p, _n: text
+            try:
+                with self.assertRaises(LLMUnavailableError):
+                    pipeline.run_pipeline(config, llm=llm)
+            finally:
+                for name, value in originals.items():
+                    setattr(pipeline, name, value)
+            checkpoint = root / "output" / ".checkpoint-telugu-book"
+            self.assertLessEqual(llm.calls, 2)
+            self.assertFalse((checkpoint / "failures.json").exists())
+            statuses = [
+                json.loads(path.read_text(encoding="utf-8"))["status"]
+                for path in (checkpoint / "verses").glob("*.json")]
+            self.assertTrue(statuses)
+            self.assertNotIn("failed", statuses)
+
+
 class GenerationTests(unittest.TestCase):
     def test_correction_cannot_replace_page_with_unreadable_markers(self):
         class MarkerLLM:
@@ -363,6 +472,51 @@ class GenerationTests(unittest.TestCase):
             "धर्मक्षेत्रे कुरुक्षेत्रे ।",
         )
         self.assertEqual(llm.calls, 2)
+    def test_llm_unavailable_is_not_retried_as_malformed_content(self):
+        class UnavailableLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, *args, **kwargs):
+                self.calls += 1
+                raise LLMUnavailableError("HTTP 500: runner crashed")
+
+        raw = "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n" * 8
+        llm = UnavailableLLM()
+        with self.assertRaises(LLMUnavailableError):
+            correct_ocr_page(llm, raw)
+        self.assertEqual(llm.calls, 1)  # no doomed full-page fallback
+
+        def fresh_verse(**fields):
+            return Verse("v000001", 1, 1, "1", "धर्मक्षेत्रे कुरुक्षेत्रे",
+                         telugu="ధర్మక్షేత్రే కురుక్షేత్రే", **fields)
+
+        cases = [
+            (ensure_pratipadartha, fresh_verse()),
+            (ensure_tatparyam, fresh_verse()),
+            (ensure_summary, fresh_verse(
+                tatparyam="ధర్మం గురించి చెప్పబడింది.")),
+            (ensure_bhavam, fresh_verse(
+                tatparyam="ధర్మం గురించి చెప్పబడింది.",
+                summary="ధర్మం గురించి ఇక్కడ వివరంగా చెప్పబడింది.")),
+        ]
+        for ensure, verse in cases:
+            llm = UnavailableLLM()
+            with self.assertRaises(LLMUnavailableError):
+                ensure(llm, verse)
+            self.assertEqual(llm.calls, 1)
+
+    def test_http_500_body_is_preserved_in_unavailable_error(self):
+        llm = LocalLLM(retries=1)
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:11434/api/chat", 500,
+            "Internal Server Error", {},
+            io.BytesIO(b'{"error":"runner crashed: out of memory"}'))
+        with patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(LLMUnavailableError) as caught:
+                llm.generate("system", "prompt")
+        self.assertIn("HTTP 500", str(caught.exception))
+        self.assertIn("runner crashed: out of memory", str(caught.exception))
     def test_summary_must_be_longer_than_tatparyam(self):
         verse = Verse("v000001", 1, 1, "1", "धर्मक्षेत्रे कुरुक्षेत्रे",
                       telugu="ధర్మక్షేత్రే కురుక్షేత్రే")
@@ -384,6 +538,27 @@ class GenerationTests(unittest.TestCase):
         text = '{"w": [["ధర్మః", "ధర్మం"], ["కర్మ", "పని"], ["ఫల'
         data = parse_json_response(text)
         self.assertEqual(data["w"], [["ధర్మః", "ధర్మం"], ["కర్మ", "పని"]])
+
+    def test_pratipadartha_alternate_json_shapes_and_retry_feedback(self):
+        class AlternateShapeLLM:
+            def __init__(self):
+                self.calls = 0
+                self.last_stats = {"output_tokens": 10, "done_reason": "stop"}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return "{}"
+                assert "previous reply was invalid" in prompt
+                return json.dumps(
+                    {"pratipadartha": [{"pada": "ధర్మః", "artha": "ధర్మం"}]},
+                    ensure_ascii=False)
+
+        verse = Verse("v000001", 1, 1, "1", "धर्मः")
+        ensure_pratipadartha(AlternateShapeLLM(), verse)
+        self.assertEqual(verse.pratipadartha[0].meaning, "ధర్మం")
 
     def test_truncated_pratipadartha_chunk_is_split_not_salvaged(self):
         # A reply cut off at the token cap must not be accepted as a
@@ -455,7 +630,7 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(
             llm.generate("system", "prompt", context_tokens=8192), "ధర్మం")
         self.assertEqual(captured["options"]["num_ctx"], 8192)
-        self.assertEqual(captured["options"]["num_batch"], 1024)
+        self.assertEqual(captured["options"]["num_batch"], 512)
         self.assertEqual(captured["keep_alive"], "30m")
         self.assertEqual(llm.total_stats["output_tokens"], 20)
         self.assertEqual(llm.last_stats["eval_seconds"], 2.0)

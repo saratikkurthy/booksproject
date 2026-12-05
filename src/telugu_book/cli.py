@@ -51,9 +51,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "or qwen2.5:14b-instruct-q4_K_M (about twice as fast)")
     p.add_argument("--llm-url", default="http://127.0.0.1:11434",
                    help="Local runtime URL only (127.0.0.1/localhost); cloud URLs are refused")
-    p.add_argument("--workers", type=int, default=64,
+    p.add_argument("--workers", type=int, default=8,
                    help="Parallel local-LLM workers for OCR correction and verse "
-                        "generation (1-64; set OLLAMA_NUM_PARALLEL to match)")
+                        "generation (default 8; effective concurrency is capped "
+                        "at 8; set OLLAMA_NUM_PARALLEL=8)")
     p.add_argument("--images", dest="images", action="store_true", default=True)
     p.add_argument("--no-images", dest="images", action="store_false")
     p.add_argument("--image-frequency", choices=["scene", "chapter", "verse", "section"], default="scene")

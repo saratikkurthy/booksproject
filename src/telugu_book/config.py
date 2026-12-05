@@ -35,7 +35,7 @@ class Config:
     # Concurrent local-LLM requests for OCR correction and verse
     # generation. Ollama must also be started with a matching
     # OLLAMA_NUM_PARALLEL value; otherwise requests simply queue there.
-    workers: int = 64
+    workers: int = 8
     # Explicit model switch inside an existing job (web "Process more
     # pages"): completed correction/verse checkpoints made with one of
     # these previous models are kept as-is, and only new or unfinished
@@ -85,6 +85,19 @@ class Config:
                 f"Refusing non-local LLM URL {self.llm_url!r}. "
                 "This tool is fully local: use 127.0.0.1 / localhost only."
             )
+
+    @property
+    def effective_workers(self) -> int:
+        """Safe concurrency for real-book prompts.
+
+        Synthetic short-prompt benchmarks favoured 64 workers, but real
+        correction/generation prompts made Ollama return HTTP 500 across
+        workers at both 64 and 16, for MoE and dense models alike. Cap
+        effective concurrency at 8 until a realistic verse-task benchmark
+        on the target Mac proves a higher setting stable. The requested
+        value is retained so existing jobs/logs remain understandable.
+        """
+        return min(self.workers, 8)
 
     @property
     def book_title(self) -> str:

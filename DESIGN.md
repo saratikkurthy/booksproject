@@ -137,8 +137,13 @@ are reused. Judge speed and quality on the sample before a full book.
 ## Parallel local-LLM processing
 
 OCR correction pages and verse-generation tasks are independent units, so
-the pipeline processes them with a configurable thread pool (default 64,
-range 1–64) while preserving page/verse order in the final book.
+the pipeline processes them with a configurable thread pool (default 8,
+effective concurrency capped at 8) while preserving page/verse order in
+the final book. Real-book prompts made Ollama return HTTP 500 at 16/64
+workers despite synthetic short-prompt benchmarks favouring 64. An
+Ollama HTTP 5xx/network failure is a circuit breaker: queued groups are
+cancelled/stopped, unfinished pages/verses are not marked failed, and
+Resume continues from checkpoints after Ollama is restarted.
 Identical correction fingerprints and identical verse fingerprints are
 grouped so duplicates are generated once. Checkpoint failure records,
 run logging, and LLM token statistics are thread-safe; per-thread LLM
@@ -150,4 +155,6 @@ True inference parallelism also requires the local server to accept
 concurrent requests: Ollama needs `OLLAMA_NUM_PARALLEL` set to at least
 the selected worker count before it is restarted. Each slot consumes
 additional KV-cache memory at the uniform 8192-token context, so the
-benchmark script measures aggregate tokens/sec at several worker counts up to 64 and the fastest measured setting should be used.
+realistic benchmark script measures complete verse tasks at worker counts
+up to the cap; do not raise the cap until realistic and real-book runs
+prove a higher setting stable.

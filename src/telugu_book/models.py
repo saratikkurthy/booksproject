@@ -12,10 +12,13 @@ class WordMeaning:
 
     @classmethod
     def from_dict(cls, data: dict) -> "WordMeaning":
-        return cls(
-            word=str(data.get("word") or data.get("word_telugu") or "").strip(),
-            meaning=str(data.get("meaning") or data.get("meaning_telugu") or "").strip(),
-        )
+        word = next((data.get(k) for k in
+                     ("word", "word_telugu", "pada", "shabda", "term")
+                     if data.get(k)), "")
+        meaning = next((data.get(k) for k in
+                        ("meaning", "meaning_telugu", "artha", "gloss",
+                         "definition") if data.get(k)), "")
+        return cls(word=str(word).strip(), meaning=str(meaning).strip())
 
 
 @dataclass

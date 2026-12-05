@@ -19,7 +19,7 @@ import re
 from typing import Callable
 
 from . import prompts
-from .llm import generate_local, parse_json_response
+from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
 from .transliteration import contains_telugu, word_count
 
@@ -113,6 +113,10 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             corrected = _apply_correction_edits(
                 raw_text, parse_json_response(response))
             return _correction_guardrail(raw_text, corrected)
+        except LLMUnavailableError:
+            # Ollama infrastructure failure is not malformed content:
+            # do not make another doomed fallback call.
+            raise
         except Exception as exc:
             # One full-page fallback preserves the correction stage when a
             # model cannot follow the compact edit format.
@@ -164,15 +168,30 @@ def _pratipadartha_chunks(text: str, max_chars: int = 140) -> list[str]:
 
 
 def _word_meanings_from_data(data) -> list[WordMeaning]:
-    """Accept compact pairs, with old verbose objects as a fallback."""
+    """Accept compact pairs and common alternate JSON shapes.
+
+    The local model sometimes returns the same pairs under another key
+    (for example "pratipadartha") or as a word->meaning object. Those
+    replies contain the required meanings; rejecting them only because
+    the key differs wastes a verse. Empty replies still fail.
+    """
+    items = data
     if isinstance(data, dict):
-        items = data.get("w")
+        items = None
+        for key in ("w", "words", "pratipadartha", "word_meanings",
+                    "pairs", "items", "data"):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
         if items is None:
-            items = data.get("words")
-    else:
-        items = data
+            # Any other list value, or a direct word -> meaning mapping.
+            items = next((v for v in data.values() if isinstance(v, list)), None)
+        if items is None and data and all(
+                isinstance(v, str) for v in data.values()):
+            items = [[word, meaning] for word, meaning in data.items()]
     if not isinstance(items, list) or not items:
-        raise ValueError("pratipadartha JSON has no words list")
+        keys = sorted(data) if isinstance(data, dict) else type(data).__name__
+        raise ValueError(f"pratipadartha JSON has no words list (keys={keys})")
     words: list[WordMeaning] = []
     for item in items:
         if isinstance(item, list) and len(item) == 2:
@@ -223,14 +242,24 @@ def _pratipadartha_for_chunk(
     progress: Callable[[str], None] | None,
     depth: int = 0,
 ) -> list[WordMeaning]:
+    if not re.search(r"[\u0900-\u097f]", chunk):
+        return []  # verse number/danda-only fragment: no words to gloss
     last: Exception | None = None
+    response = ""
     for attempt in range(1, attempts + 1):
         try:
-            system, prompt = prompts.pratipadartha(chunk)
+            feedback = ""
+            if attempt > 1:
+                feedback = (
+                    "IMPORTANT: the previous reply was invalid or empty. "
+                    "Return ONLY {\"w\": [[\"word\", \"meaning\"]]} "
+                    "with at least one pair; do not return {} or another key.")
+            system, prompt = prompts.pratipadartha(
+                chunk, retry_feedback=feedback)
             response = generate_local(
                 llm, system, prompt,
                 json_mode=True,
-                temperature=0.1,
+                temperature=0.1 + 0.1 * (attempt - 1),
                 max_tokens=PRATIPADARTHA_MAX_TOKENS,
                 context_tokens=8192,
             )
@@ -257,10 +286,13 @@ def _pratipadartha_for_chunk(
                             depth=depth + 1))
                     return words
             return _word_meanings_from_data(parse_json_response(response))
+        except LLMUnavailableError:
+            raise
         except Exception as exc:  # malformed local-model output: re-ask
-            last = exc
+            last = ValueError(f"{exc}; response={response[:200]!r}") \
+                if response else exc
             if progress and attempt < attempts:
-                progress(f"{label} retry {attempt + 1}/{attempts}: {exc}")
+                progress(f"{label} retry {attempt + 1}/{attempts}: {last}")
     raise GenerationError(
         f"{label} failed after {attempts} tries: {last}")
 
@@ -304,6 +336,8 @@ def ensure_tatparyam(llm, verse: Verse, attempts: int = 3,
                 raise ValueError("tatparyam is not usable Telugu prose")
             verse.tatparyam = text
             return
+        except LLMUnavailableError:
+            raise
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:
@@ -364,6 +398,8 @@ def ensure_summary(
                 )
             verse.summary = text
             return
+        except LLMUnavailableError:
+            raise
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:
@@ -393,6 +429,8 @@ def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
             verse.bhavam = bhavam
             verse.note = note
             return
+        except LLMUnavailableError:
+            raise
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:

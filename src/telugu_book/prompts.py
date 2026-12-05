@@ -52,7 +52,8 @@ OCR text:
 {raw_page_text}"""
 
 
-def pratipadartha(verse_devanagari: str, verse_telugu: str = "") -> tuple[str, str]:
+def pratipadartha(verse_devanagari: str, verse_telugu: str = "",
+                  retry_feedback: str = "") -> tuple[str, str]:
     # verse_telugu is accepted for call-site compatibility but intentionally
     # not sent: repeating the verse in a second script costs prompt tokens.
     return SYSTEM, f"""Give pratipadartha (word-by-word meaning) for this verse.
@@ -68,7 +69,8 @@ Rules:
 - If a printed word is doubtful, keep it and mark the meaning with
   [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
 - Output ONLY valid JSON in exactly this shape:
-{{"w": [["...", "..."]]}}"""
+{{"w": [["...", "..."]]}}
+{retry_feedback}"""
 
 
 def tatparyam(
