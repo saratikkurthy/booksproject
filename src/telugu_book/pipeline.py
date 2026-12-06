@@ -179,9 +179,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
 
     needs_llm = not config.ocr_only and (config.ocr_correction or True)
     quality_llm = None
+    correction_llm = None
+    correction_model = config.correction_model or config.llm_model
     if needs_llm and llm is None:
         llm = LocalLLM(config.llm_backend, config.llm_model, config.llm_url,
-                       timeout=config.llm_timeout, retries=config.llm_retries)
+                       timeout=config.llm_timeout, retries=config.llm_retries,
+                       think=config.think)
         ok, detail = llm.health()
         if not ok:
             raise RuntimeError(detail + "  (Run with --check to verify the whole setup.)")
@@ -189,7 +192,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if config.quality_model and config.quality_model != config.llm_model:
             quality_llm = LocalLLM(
                 config.llm_backend, config.quality_model, config.llm_url,
-                timeout=config.llm_timeout, retries=config.llm_retries)
+                timeout=config.llm_timeout, retries=config.llm_retries,
+                       think=config.think)
             ok, detail = quality_llm.health()
             if not ok:
                 raise RuntimeError(
@@ -197,9 +201,23 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     + detail)
             log(f"Selective re-run model: {config.quality_model} "
                 "(only auto-flagged verses)")
+        if correction_model != config.llm_model:
+            correction_llm = LocalLLM(
+                config.llm_backend, correction_model, config.llm_url,
+                timeout=config.llm_timeout, retries=config.llm_retries,
+                       think=config.think)
+            ok, detail = correction_llm.health()
+            if not ok:
+                raise RuntimeError(
+                    "Correction model is not available: " + detail)
+            log(f"Correction model: {correction_model} "
+                "(OCR/page/verse correction only)")
     elif needs_llm:
         # Injected LLM (tests): reuse it for the selective re-run.
         quality_llm = llm
+        correction_llm = llm
+    if correction_llm is None:
+        correction_llm = llm
     if config.effective_workers != config.workers:
         log(f"Worker safeguard: using {config.effective_workers} effective "
             f"workers instead of requested {config.workers}; real-book "
@@ -329,7 +347,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         fp = fingerprint({
             "raw_sha256": fingerprint(raw), "correction": correction_on,
             "digital": is_digital,
-            "model": config.llm_model if correction_on else None,
+            "model": correction_model if correction_on else None,
             "prompt_version": PROMPT_VERSION,
         })
         candidate_fps = [fp] + [fingerprint({
@@ -395,11 +413,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             raw = leader["raw"]
             log(f"page {leader['index']}/{len(raw_pages)}: "
                 "OCR correction (local LLM)")
-            stats_before = _llm_stats_snapshot(llm)
+            stats_before = _llm_stats_snapshot(correction_llm)
             error: Exception | None = None
             try:
-                corrected = correct_ocr_page(llm, raw, log=log)
-                _log_llm_stats(log, "OCR correction", stats_before, llm)
+                corrected = correct_ocr_page(correction_llm, raw, log=log)
+                _log_llm_stats(log, "OCR correction", stats_before, correction_llm)
             except LLMUnavailableError as exc:
                 correction_stop.set()
                 log(f"  STOPPING OCR correction: {exc} Page "
@@ -485,7 +503,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             if verse.is_unreadable or len(verse.devanagari) > 1000:
                 continue
             fp = fingerprint({
-                "verse": verse.devanagari, "model": config.llm_model,
+                "verse": verse.devanagari, "model": correction_model,
                 "prompt_version": PROMPT_VERSION, "stage": "verse-correction",
             })
             verse.correction_fingerprint = fp
@@ -506,7 +524,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 leader = group[0]
                 try:
                     corrected = correct_verse_text(
-                        llm, leader.devanagari,
+                        correction_llm, leader.devanagari,
                         correction_context.get(leader.id, ""))
                 except LLMUnavailableError:
                     raise
@@ -571,7 +589,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "verse": verse.devanagari, "model": config.llm_model,
             "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
             "summary_min_words": config.summary_min_words,
-            "quality_review": config.quality_review,
+            "quality_review": config.quality_review, "think": config.think,
             "context": context_by_id.get(verse.id, ""),
         })
         verse.generation_fingerprint = gen_fp
@@ -579,7 +597,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "verse": verse.devanagari, "model": model,
             "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
             "summary_min_words": config.summary_min_words,
-            "quality_review": config.quality_review,
+            "quality_review": config.quality_review, "think": config.think,
             "context": context_by_id.get(verse.id, ""),
         }) for model in previous_models + (
             [config.quality_model]
@@ -868,7 +886,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         "backend": config.llm_backend,
                         "prompt_version": PROMPT_VERSION,
                         "summary_min_words": config.summary_min_words,
-                        "quality_review": config.quality_review,
+                        "quality_review": config.quality_review, "think": config.think,
                         "context": context_by_id.get(leader.id, ""),
                     })
                     for verse in group:

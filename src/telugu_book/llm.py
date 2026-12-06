@@ -162,6 +162,7 @@ class LocalLLM:
         base_url: str = "http://127.0.0.1:11434",
         timeout: int = 900,
         retries: int = 3,
+        think: bool = False,
     ):
         if urlparse(base_url).hostname not in LOCAL_HOSTS:
             raise LLMError(f"Refusing non-local LLM URL: {base_url}")
@@ -170,6 +171,7 @@ class LocalLLM:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.retries = retries
+        self.think = think
         self._local = threading.local()
         self._stats_lock = threading.Lock()
         self.total_stats: dict = {
@@ -282,7 +284,7 @@ class LocalLLM:
                 # Thinking models (e.g. Qwen3) otherwise spend the output
                 # budget reasoning and can break pratipadartha JSON.
                 # Non-thinking models ignore this flag.
-                "think": False,
+                "think": self.think,
                 # Keep the model resident between the many calls in a book
                 # run; reloading a 32B model would dwarf other overheads.
                 "keep_alive": "30m",
@@ -292,7 +294,7 @@ class LocalLLM:
                             # batch did not prove stable with many
                             # long real-book prompts in parallel.
                             "num_batch": 512,
-                            **({"num_predict": max_tokens} if max_tokens else {})},
+                            **({"num_predict": max_tokens + (2048 if self.think else 0)} if max_tokens else {})},
             }
             if json_mode:
                 payload["format"] = "json"

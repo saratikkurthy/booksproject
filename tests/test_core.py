@@ -237,7 +237,7 @@ class CheckpointTests(unittest.TestCase):
                     "verse": verse.devanagari, "model": old_model,
                     "backend": "ollama", "prompt_version": PROMPT_VERSION,
                     "summary_min_words": None,
-                    "quality_review": True,
+                    "quality_review": True, "think": False,
                     "context": "\n".join(context_parts),
                 })
                 store.write_json(verse.to_dict(), "verses", f"{verse.id}.json")

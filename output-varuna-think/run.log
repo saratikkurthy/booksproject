@@ -1,0 +1,99 @@
+[10:17:15] Input: varuna_purana.pdf (28 pages); processing pages 1-2
+[10:17:15] Ollama reachable; model gemma4:26b available
+[10:17:15] Correction model: qwen3:32b-q4_K_M (OCR/page/verse correction only)
+[10:17:15] page 1/2 (PDF page 1): rendering/OCR
+[10:17:15]   rendered page 1: 2550x3300px, ink coverage 5.30%
+[10:17:16]   raw OCR page 1: 956 chars
+[10:17:16] page 2/2 (PDF page 2): rendering/OCR
+[10:17:16]   rendered page 2: 2550x3300px, ink coverage 5.96%
+[10:17:17]   raw OCR page 2: 1096 chars
+[10:17:17] Parallel OCR correction: 2 page(s) with 8 worker(s). Ollama must be started with OLLAMA_NUM_PARALLEL=8 for true parallelism.
+[10:17:17] page 1/2: OCR correction (local LLM)
+[10:17:17] page 2/2: OCR correction (local LLM)
+[10:18:17] OCR correction still running: 0/2 task(s) complete, 2 pending, 1m 00s elapsed
+[10:19:17] OCR correction still running: 0/2 task(s) complete, 2 pending, 2m 00s elapsed
+[10:20:17] OCR correction still running: 0/2 task(s) complete, 2 pending, 3m 00s elapsed
+[10:21:17] OCR correction still running: 0/2 task(s) complete, 2 pending, 4m 00s elapsed
+[10:21:42]   OCR correction: 2779 output tokens, 11.6 tokens/sec
+[10:21:42]   corrected page 1: 956 raw chars -> 952 corrected chars, 0 unreadable marker(s)
+[10:21:42] page 1/2: correction complete
+[10:21:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 4m 24s elapsed
+[10:22:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 5m 24s elapsed
+[10:23:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 6m 24s elapsed
+[10:24:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 7m 24s elapsed
+[10:25:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 8m 24s elapsed
+[10:26:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 9m 24s elapsed
+[10:27:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 10m 24s elapsed
+[10:27:52]   OCR line-edit correction unusable (Local LLM returned an empty response); falling back to full-page correction
+[10:28:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 11m 24s elapsed
+[10:29:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 12m 24s elapsed
+[10:30:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 13m 24s elapsed
+[10:31:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 14m 24s elapsed
+[10:32:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 15m 24s elapsed
+[10:33:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 16m 24s elapsed
+[10:34:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 17m 24s elapsed
+[10:35:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 18m 24s elapsed
+[10:36:42] OCR correction still running: 1/2 task(s) complete, 1 pending, 19m 24s elapsed
+[10:37:06]   OCR correction: 8192 output tokens, 9.1 tokens/sec
+[10:37:06]   corrected page 2: 1096 raw chars -> 1096 corrected chars, 0 unreadable marker(s)
+[10:37:06] page 2/2: correction complete
+[10:37:06] OCR correction aggregate: finished in 1188.3 sec across 8 worker(s)
+[10:37:06] Segmentation: 1 chapter(s), 12 verse(s)/segment(s), 0 unreadable
+[10:37:06] Verse-level OCR correction: 12 verse(s) with 8 worker(s)
+[10:38:06] Verse OCR correction still running: 0/12 task(s) complete, 12 pending, 1m 00s elapsed
+[10:38:36] verse 1/12: verse OCR correction complete
+[10:38:36] Verse OCR correction still running: 1/12 task(s) complete, 11 pending, 1m 30s elapsed
+[10:39:36] Verse OCR correction still running: 1/12 task(s) complete, 11 pending, 2m 30s elapsed
+[10:40:33] verse 7/12: verse OCR correction complete
+[10:40:33] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 3m 27s elapsed
+[10:41:33] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 4m 27s elapsed
+[10:42:33] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 5m 27s elapsed
+[10:43:33] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 6m 27s elapsed
+[10:44:33] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 7m 27s elapsed
+[10:45:33] Verse OCR correction still running: 2/12 task(s) complete, 10 pending, 8m 27s elapsed
+[10:46:12] verse 2/12: verse OCR correction complete
+[10:46:12] Verse OCR correction still running: 3/12 task(s) complete, 9 pending, 9m 05s elapsed
+[10:47:12] Verse OCR correction still running: 3/12 task(s) complete, 9 pending, 10m 05s elapsed
+[10:48:12] Verse OCR correction still running: 3/12 task(s) complete, 9 pending, 11m 05s elapsed
+[10:49:12] Verse OCR correction still running: 3/12 task(s) complete, 9 pending, 12m 05s elapsed
+[10:50:12] verse 3/12: verse OCR correction complete
+[10:50:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 13m 05s elapsed
+[10:51:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 14m 05s elapsed
+[10:52:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 15m 05s elapsed
+[10:53:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 16m 05s elapsed
+[10:54:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 17m 05s elapsed
+[10:55:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 18m 05s elapsed
+[10:56:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 19m 05s elapsed
+[10:57:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 20m 05s elapsed
+[10:58:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 21m 05s elapsed
+[10:59:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 22m 05s elapsed
+[11:00:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 23m 05s elapsed
+[11:01:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 24m 05s elapsed
+[11:02:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 25m 05s elapsed
+[11:03:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 26m 05s elapsed
+[11:04:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 27m 05s elapsed
+[11:05:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 28m 05s elapsed
+[11:06:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 29m 05s elapsed
+[11:07:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 30m 05s elapsed
+[11:08:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 31m 05s elapsed
+[11:09:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 32m 05s elapsed
+[11:10:12] Verse OCR correction still running: 4/12 task(s) complete, 8 pending, 33m 05s elapsed
+[11:10:13] verse 10/12: verse OCR correction complete
+[11:10:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 33m 07s elapsed
+[11:11:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 34m 07s elapsed
+[11:12:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 35m 07s elapsed
+[11:13:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 36m 07s elapsed
+[11:14:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 37m 07s elapsed
+[11:15:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 38m 07s elapsed
+[11:16:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 39m 07s elapsed
+[11:17:13] Verse OCR correction still running: 5/12 task(s) complete, 7 pending, 40m 07s elapsed
+[11:17:57] verse 12/12: verse OCR correction complete
+[11:17:57] Verse OCR correction still running: 6/12 task(s) complete, 6 pending, 40m 51s elapsed
+[11:18:57] Verse OCR correction still running: 6/12 task(s) complete, 6 pending, 41m 51s elapsed
+[11:19:49] verse 4/12: verse OCR correction complete
+[11:19:49] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 42m 43s elapsed
+[11:20:49] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 43m 43s elapsed
+[11:21:49] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 44m 43s elapsed
+[11:22:49] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 45m 43s elapsed
+[11:23:49] Verse OCR correction still running: 7/12 task(s) complete, 5 pending, 46m 43s elapsed
+[11:26:27] verse 5/12: verse OCR correction complete

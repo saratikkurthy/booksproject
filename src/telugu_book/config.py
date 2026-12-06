@@ -69,6 +69,11 @@ class Config:
     # draft a large book while dense-model time is spent only where the
     # draft looks suspicious.
     quality_model: str | None = None
+    # Optional separate model for OCR/page/verse correction only.
+    # Lets a model that keeps Devanagari clean correct the source while
+    # a faster/more fluent Telugu model generates meanings.
+    correction_model: str | None = None
+    think: bool = False
     show_devanagari: bool = True
     telugu_font: str = "Noto Serif Telugu"
     devanagari_font: str = "Noto Serif Devanagari"

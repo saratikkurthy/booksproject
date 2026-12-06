@@ -74,6 +74,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Draft-review-revise each verse (default)")
     p.add_argument("--no-quality-review", dest="quality_review",
                    action="store_false")
+    p.add_argument("--correction-model", default=None,
+                   help="Local model used only for OCR/page/verse correction; "
+                        "main --model generates Telugu meanings. Example: "
+                        "--model gemma4:26b --correction-model qwen3:32b-q4_K_M")
+    p.add_argument("--think", action="store_true", default=False,
+                   help="Enable model thinking/reasoning (slower, may improve meanings)")
     p.add_argument("--quality-model", default=None,
                    help="Denser local model used only to re-run verses "
                         "with automatic quality flags (placeholder, "
@@ -130,6 +136,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
         summary_min_words=args.summary_min_words,
         quality_review=args.quality_review,
         quality_model=args.quality_model,
+        correction_model=args.correction_model,
+        think=args.think,
         show_devanagari=args.show_devanagari,
         resume=args.resume,
         retry_failed=args.retry_failed,
