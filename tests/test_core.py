@@ -1104,5 +1104,117 @@ class ImageBackendTests(unittest.TestCase):
             gen.generate("a scene", Path("unused.png"))
 
 
+class ParserGroundingTests(unittest.TestCase):
+    def test_hints_are_advisory_in_prompts(self):
+        from telugu_book import prompts
+        _, prompt = prompts.pratipadartha(
+            "पञ्चाक्षरजपासक्ताः", parser_hints="x -> y + z")
+        self.assertIn("advisory; reject a wrong split", prompt)
+        self.assertIn("x -> y + z", prompt)
+
+
+class QualityFlagTests(unittest.TestCase):
+    def test_flags_placeholder_tautology_and_source_damage(self):
+        from telugu_book.quality import needs_rerun, quality_flags
+        verse = Verse(
+            id="v1", global_index=1, chapter_index=1, number="1",
+            devanagari="शौनकाद्ा धर्मः", telugu="శౌనకాదా ధర్మః",
+            pratipadartha=[WordMeaning("ధర్మః", "ధర్మః"),
+                           WordMeaning("క్షేత్రే", "[అర్థం తయారుకాలేదు — సరిచూడండి]")],
+            tatparyam="ధర్మం గురించి ఇక్కడ స్పష్టంగా చెప్పబడింది.",
+            summary=("ధర్మం గురించి ఇక్కడ వివరంగా చెప్పబడింది. మనిషి తన "
+                     "కర్తవ్యాన్ని శ్రద్ధగా చేయాలని ఈ శ్లోకం బోధిస్తుంది."),
+            bhavam="ధర్మం గురించిన భావం.", status="done")
+        flags = quality_flags(verse)
+        self.assertIn("source extraction damage", flags)
+        self.assertIn("pratipadartha tautology", flags)
+        self.assertIn("placeholder meaning", flags)
+        self.assertTrue(needs_rerun(flags))
+        self.assertFalse(needs_rerun(["source extraction damage"]))
+
+    def test_selective_rerun_only_flagged_and_keeps_better(self):
+        from telugu_book import pipeline
+
+        class TwoTierLLM:
+            def __init__(self, improve=True):
+                self.improve = improve
+                self.lock = threading.Lock()
+                self.dharma_tatparyam_calls = 0
+                self.total_stats = {"output_tokens": 0, "eval_seconds": 0.0}
+
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                if json_mode and "bhavam" in prompt:
+                    return json.dumps(
+                        {"bhavam": "ధర్మం గురించిన భావం.", "note": ""},
+                        ensure_ascii=False)
+                if json_mode:
+                    return json.dumps({"w": [
+                        [i, "ధర్మం", "కర్తవ్యం"] for i in range(1, 6)
+                    ]}, ensure_ascii=False)
+                if "vivaranam" in prompt or "expanded explanation" in prompt:
+                    return ("ఇది సామాన్య పాఠకుడికి సులభంగా అర్థమయ్యే వివరణ. "
+                            "ధర్మం గురించి ఇక్కడ వివరంగా చెప్పబడింది. మనిషి "
+                            "తన కర్తవ్యాన్ని శ్రద్ధగా చేయాలి.")
+                if "Verse (Devanagari): धर्मः" in prompt:
+                    with self.lock:
+                        self.dharma_tatparyam_calls += 1
+                        calls = self.dharma_tatparyam_calls
+                    if not self.improve or calls <= 3:
+                        return ("ధర్మం అంటే కర్తవ్యం, క్షేత్రం అంటే స్థలం "
+                                "అని చెప్పబడింది.")
+                return "ఇక్కడ ధర్మం గురించి స్పష్టంగా చెప్పబడింది."
+
+        text = "\n".join(
+            [f"{word} धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ॥ {i} ॥"
+             for i, word in enumerate(
+                 ["धर्मः", "कर्म", "भक्तिः", "ज्ञानम्", "शान्तिः", "सत्यम्"],
+                 1)]) + "\n"
+
+        def run(tmp, llm):
+            root = Path(tmp)
+            input_pdf = root / "input.pdf"
+            input_pdf.write_bytes(b"%PDF-fake")
+            config = Config(
+                input_pdf=input_pdf, output_dir=root / "output",
+                pages="1-1", images=False, ocr_correction=False,
+                llm_model="fast-model", quality_model="dense-model",
+                quality_review=False, workers=2,
+                introduction="పుస్తక పరిచయం.")
+            logs = []
+            originals = {name: getattr(pipeline, name) for name in (
+                "pdf_page_count", "digital_text", "build_docx",
+                "convert_docx_to_pdf", "pdf_outline_pages")}
+            pipeline.pdf_page_count = lambda _p: 1
+            pipeline.digital_text = lambda _p, _n: text
+            pipeline.build_docx = lambda *a, **k: None
+            pipeline.convert_docx_to_pdf = lambda *a, **k: None
+            pipeline.pdf_outline_pages = lambda _p: {}
+            try:
+                report = pipeline.run_pipeline(
+                    config, llm=llm, progress_callback=logs.append)
+            finally:
+                for name, value in originals.items():
+                    setattr(pipeline, name, value)
+            return report, logs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report, logs = run(tmp, TwoTierLLM(improve=True))
+            self.assertEqual(report["quality_rerun_improved_verses"], 1)
+            self.assertEqual(report["quality_flagged_verses"], 0)
+            self.assertTrue(any(
+                "Selective re-run: 1 flagged verse(s)" in line
+                for line in logs))
+        with tempfile.TemporaryDirectory() as tmp:
+            report, logs = run(tmp, TwoTierLLM(improve=False))
+            self.assertEqual(report["quality_rerun_improved_verses"], 0)
+            self.assertEqual(report["quality_flagged_verses"], 1)
+            # Resume must not re-run the same flagged verse again.
+            report, logs = run(tmp, TwoTierLLM(improve=False))
+            self.assertFalse(any(
+                "Selective re-run:" in line for line in logs))
+
+
 if __name__ == "__main__":
     unittest.main()

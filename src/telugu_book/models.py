@@ -70,6 +70,9 @@ class Verse:
     status: str = "pending"  # pending | done | failed | unreadable
     error: str = ""
     generation_fingerprint: str = ""
+    quality_flags: list[str] = field(default_factory=list)
+    quality_rerun_model: str = ""
+    quality_rerun_fingerprint: str = ""
     correction_fingerprint: str = ""
     image_fingerprint: str = ""
 

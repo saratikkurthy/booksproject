@@ -11,8 +11,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telugu_book.web import (
-    DEFAULT_MODELS,
+    load_review_overrides,
+    save_review_override,
+    INDEX_HTML,
     WebApp,
+    available_models,
+    default_model,
     _workers_from,
     archive_leaf_hint,
     choose_archive_pdf,
@@ -72,8 +76,42 @@ class WebUnitTests(unittest.TestCase):
         self.assertEqual(_workers_from(None), 8)
         self.assertEqual(_workers_from("bad"), 8)
 
-    def test_q8_model_is_in_web_choices(self):
-        self.assertIn("qwen3:32b-q8_0", DEFAULT_MODELS)
+    def test_web_choices_are_installed_ollama_models_only(self):
+        from unittest.mock import patch
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"models": [
+                    {"name": "gemma3:27b-it-q8_0"},
+                    {"name": "custom:latest"},
+                    {"name": "gemma3:27b-it-q8_0"},
+                ]}).encode()
+
+        with patch("telugu_book.web.urllib.request.urlopen",
+                   return_value=Response()):
+            self.assertEqual(available_models(),
+                             ["gemma3:27b-it-q8_0", "custom:latest"])
+
+    def test_default_model_is_not_simply_first_installed(self):
+        # A newly pulled benchmark model must not silently become the
+        # new-job default just because Ollama lists it first.
+        self.assertEqual(
+            default_model(["gemma3:27b-it-q8_0",
+                           "qwen2.5:32b-instruct-q4_K_M",
+                           "qwen3:32b-q4_K_M"]),
+            "qwen3:32b-q4_K_M")
+        self.assertEqual(
+            default_model(["gemma3:27b-it-q8_0", "custom:latest"]),
+            "gemma3:27b-it-q8_0")
+        # The browser remembers the user's own last choice.
+        self.assertIn("teluguBookModel", INDEX_HTML)
+        self.assertIn("d.default_model", INDEX_HTML)
 
     def test_archive_helpers(self):
         self.assertEqual(
@@ -261,6 +299,18 @@ class WebIntegrationTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class ReviewWorkflowTests(unittest.TestCase):
+    def test_save_and_load_override(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            job_dir = Path(tmp)
+            save_review_override(job_dir, "v000001", {
+                "tatparyam": "సరిచేసిన తాత్పర్యం", "reviewed": True})
+            data = load_review_overrides(job_dir)
+            self.assertEqual(data["v000001"]["tatparyam"], "సరిచేసిన తాత్పర్యం")
+            self.assertTrue(data["v000001"]["reviewed"])
 
 
 if __name__ == "__main__":

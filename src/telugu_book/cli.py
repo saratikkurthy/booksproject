@@ -74,6 +74,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Draft-review-revise each verse (default)")
     p.add_argument("--no-quality-review", dest="quality_review",
                    action="store_false")
+    p.add_argument("--quality-model", default=None,
+                   help="Denser local model used only to re-run verses "
+                        "with automatic quality flags (placeholder, "
+                        "tautology, word-list, copied vivaranam, missing "
+                        "fields); the version with fewer flags is kept. "
+                        "Example: --model qwen3:30b-a3b-instruct-2507-q4_K_M "
+                        "--quality-model qwen3:32b-q4_K_M")
     p.add_argument("--show-devanagari", action="store_true", default=True,
                    help="Show original Devanagari verse (default)")
     p.add_argument("--hide-devanagari", dest="show_devanagari", action="store_false")
@@ -122,6 +129,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         image_style=args.image_style,
         summary_min_words=args.summary_min_words,
         quality_review=args.quality_review,
+        quality_model=args.quality_model,
         show_devanagari=args.show_devanagari,
         resume=args.resume,
         retry_failed=args.retry_failed,

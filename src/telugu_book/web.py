@@ -39,18 +39,9 @@ from .pipeline import run_pipeline
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
-DEFAULT_MODELS = [
-    "qwen3:32b-q4_K_M",
-    "qwen3:32b-q8_0",
-    "qwen3:30b-a3b-instruct-2507-q4_K_M",
-    "qwen2.5:32b-instruct-q4_K_M",
-    "qwen2.5:14b-instruct-q4_K_M",
-]
-
-
 def available_models() -> list[str]:
-    """Recommended models plus every model installed in local Ollama."""
-    models = list(DEFAULT_MODELS)
+    """Every model installed in local Ollama; no hardcoded model list."""
+    models: list[str] = []
     try:
         with urllib.request.urlopen(
                 "http://127.0.0.1:11434/api/tags", timeout=1) as response:
@@ -62,6 +53,24 @@ def available_models() -> list[str]:
     except Exception:
         pass
     return models
+
+
+# Preferred default only; the dropdown list itself is never hardcoded.
+# Defaulting to the first entry Ollama returns would let list order
+# (in practice most-recently-pulled first) silently switch new jobs to
+# a benchmark model instead of the quality benchmark winner.
+PREFERRED_DEFAULT_MODEL = "qwen3:32b-q4_K_M"
+
+
+def _default_from(models: list[str]) -> str:
+    for candidate in (PREFERRED_DEFAULT_MODEL, Config().llm_model):
+        if candidate in models:
+            return candidate
+    return models[0] if models else Config().llm_model
+
+
+def default_model(models: list[str] | None = None) -> str:
+    return _default_from(available_models() if models is None else models)
 STAGES = [
     ("queued", "Queued"),
     ("download", "Download / upload"),
@@ -224,6 +233,35 @@ def _tokens(text: str) -> list[str]:
     return [t.lower() for t in _TOKEN_RE.findall(text or "") if len(t) > 1]
 
 
+REVIEW_FIELDS = ("devanagari", "telugu", "pratipadartha", "tatparyam",
+                 "summary", "bhavam", "note")
+
+
+def load_review_overrides(job_dir: Path) -> dict:
+    path = job_dir / "output" / "review-overrides.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_review_override(job_dir: Path, verse_id: str, fields: dict) -> dict:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", verse_id or ""):
+        raise ValueError("Invalid verse id")
+    overrides = load_review_overrides(job_dir)
+    edit = {k: str(fields.get(k) or "") for k in REVIEW_FIELDS}
+    edit["reviewed"] = bool(fields.get("reviewed"))
+    overrides[verse_id] = edit
+    path = job_dir / "output" / "review-overrides.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(overrides, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(path)
+    return edit
+
+
 def load_processed_chunks(job_dir: Path) -> list[dict]:
     """Verses + corrected page text from a finished job, as chat sources."""
     chunks: list[dict] = []
@@ -245,7 +283,17 @@ def load_processed_chunks(job_dir: Path) -> list[dict]:
             ] if x)
             if text.strip():
                 chunks.append({
+                    "fields": {
+                        "devanagari": v.get("devanagari", ""),
+                        "telugu": v.get("telugu", ""),
+                        "pratipadartha": pratipadartha,
+                        "tatparyam": v.get("tatparyam", ""),
+                        "summary": v.get("summary", ""),
+                        "bhavam": v.get("bhavam", ""),
+                        "note": v.get("note", ""),
+                    },
                     "id": v.get("id", path.stem),
+                    "quality_flags": v.get("quality_flags") or [],
                     "label": (f"Verse {v.get('number') or v.get('global_index')}"
                               f" (PDF page {v.get('source_page')})"),
                     "text": text,
@@ -435,6 +483,7 @@ class JobManager:
             ("Telugu book (PDF)", "telugu-book.pdf"),
             ("Telugu book (Word)", "telugu-book.docx"),
             ("Run report", "telugu-book.report.json"),
+            ("Quality flags", "quality-flags.json"),
             ("Corrected text", "telugu-book.corrected.txt"),
             ("Raw OCR text", "telugu-book.raw-ocr.txt"),
             ("Source PDF", "../input.pdf"),
@@ -525,7 +574,7 @@ class JobManager:
     def _switch_model(self, job: dict, model: str | None) -> str:
         """Switch model for unfinished work, keeping completed checkpoints."""
         model = (model or "").strip()
-        previous_model = job["options"].get("model") or DEFAULT_MODELS[0]
+        previous_model = job["options"].get("model") or default_model()
         if not model or model == previous_model:
             return f"model {previous_model}"
         checkpoint_models = list(
@@ -539,12 +588,15 @@ class JobManager:
                 f"(completed checkpoints from {previous_model} kept)")
 
     def resume(self, job: dict, model: str | None = None,
-               workers: int | None = None) -> None:
+               workers: int | None = None,
+               quality_model: str | None = None) -> None:
         if job["status"] in {"queued", "running", "downloading"}:
             raise ValueError("Job is already running")
         if workers is not None:
             job["options"]["workers"] = max(1, min(64, int(workers)))
         model_note = self._switch_model(job, model)
+        if quality_model is not None:
+            job["options"]["quality_model"] = quality_model.strip() or None
         job["status"] = "queued"
         job["error"] = ""
         self.emit(
@@ -556,7 +608,8 @@ class JobManager:
 
     def add_pages(self, job: dict, pages: str | None,
                   model: str | None = None,
-                  workers: int | None = None) -> None:
+                  workers: int | None = None,
+                  quality_model: str | None = None) -> None:
         if job["status"] in {"queued", "running", "downloading"}:
             raise ValueError("Job is already running")
         existing = job["options"].get("pages")
@@ -571,6 +624,8 @@ class JobManager:
         # Optional model switch for new/unfinished work only; completed
         # checkpoints from the previous model are kept.
         model_note = self._switch_model(job, model)
+        if quality_model is not None:
+            job["options"]["quality_model"] = quality_model.strip() or None
         job["status"] = "queued"
         job["error"] = ""
         self.emit(job, "status",
@@ -631,7 +686,8 @@ class JobManager:
                     subtitle=options.get("subtitle") or None,
                     source_note=options.get("source_note") or None,
                     pages=options.get("pages") or None,
-                    llm_model=options.get("model") or DEFAULT_MODELS[0],
+                    llm_model=options.get("model") or default_model(),
+                    quality_model=options.get("quality_model") or None,
                     keep_completed_on_model_change=bool(
                         options.get("keep_completed_on_model_change")),
                     previous_llm_models=tuple(
@@ -668,7 +724,7 @@ class JobManager:
             raise ValueError("Ask a question first")
         self.emit(job, "chat", "Searching processed verses/pages for your question",
                   stage="done", progress=100)
-        llm = self.llm_factory(job["options"].get("model") or DEFAULT_MODELS[0])
+        llm = self.llm_factory(job["options"].get("model") or default_model())
         result = answer_question(job, self.job_dir(job["id"]), question, llm)
         job.setdefault("chat", []).extend([
             {"role": "user", "content": question, "time": _now()},
@@ -777,7 +833,8 @@ def _options_from(fields: dict) -> dict:
         "subtitle": (fields.get("subtitle") or "").strip() or None,
         "source_note": (fields.get("source_note") or "").strip() or None,
         "pages": (fields.get("pages") or "").strip() or None,
-        "model": (fields.get("model") or DEFAULT_MODELS[0]).strip(),
+        "model": (fields.get("model") or default_model()).strip(),
+        "quality_model": (fields.get("quality_model") or "").strip() or None,
         "workers": _workers_from(fields.get("workers")),
         "images": fields.get("images") in {"1", "true", "on", True},
         "ocr_correction": fields.get("ocr_correction") in {"1", "true", "on", True},
@@ -835,8 +892,10 @@ class WebApp:
                     elif path == "/api/jobs":
                         jobs = sorted(manager.jobs.values(),
                                       key=lambda j: j["created_at"], reverse=True)
+                        models = available_models()
                         self.send_json({"jobs": [manager.public(j) for j in jobs],
-                                        "models": available_models(),
+                                        "models": models,
+                                        "default_model": default_model(models),
                                         "stages": STAGES})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})", path):
                         job = self.job_or_404(match.group(1))
@@ -851,9 +910,21 @@ class WebApp:
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/verses", path):
                         job = self.job_or_404(match.group(1))
                         if job:
-                            chunks = load_processed_chunks(manager.job_dir(job["id"]))
-                            self.send_json({"verses": [
-                                c for c in chunks if not c["id"].startswith("page-")]})
+                            job_dir = manager.job_dir(job["id"])
+                            chunks = load_processed_chunks(job_dir)
+                            overrides = load_review_overrides(job_dir)
+                            verses = []
+                            for c in chunks:
+                                if c["id"].startswith("page-"):
+                                    continue
+                                edit = overrides.get(c["id"]) or {}
+                                if edit:
+                                    c = {**c, "fields": {**c.get("fields", {}),
+                                         **{k: edit[k] for k in REVIEW_FIELDS
+                                            if k in edit}},
+                                         "reviewed": bool(edit.get("reviewed"))}
+                                verses.append(c)
+                            self.send_json({"verses": verses})
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/download/([^/]+)", path):
                         job = self.job_or_404(match.group(1))
@@ -925,20 +996,32 @@ class WebApp:
                             payload = json.loads(self.read_body() or b"{}")
                             result = manager.chat(job, payload.get("question", ""))
                             self.send_json(result)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/review", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            if job["status"] in {"queued", "running", "downloading"}:
+                                raise ValueError("Cannot review while job is running")
+                            payload = json.loads(self.read_body() or b"{}")
+                            edit = save_review_override(
+                                manager.job_dir(job["id"]),
+                                str(payload.get("verse_id") or ""), payload)
+                            self.send_json({"saved": True, "edit": edit})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/add-pages", path):
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
                             manager.add_pages(job, payload.get("pages"),
                                               payload.get("model"),
-                                              payload.get("workers"))
+                                              payload.get("workers"),
+                                              payload.get("quality_model"))
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
                             manager.resume(job, payload.get("model"),
-                                           payload.get("workers"))
+                                           payload.get("workers"),
+                                           payload.get("quality_model"))
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/delete", path):
                         job = self.job_or_404(match.group(1))
@@ -1104,6 +1187,8 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <label>Source note (optional)</label><input id="sourceNote" placeholder="మూల ప్రతి / manuscript / collection details">
   <div class="row"><div><label>Pages</label><input id="pages" placeholder="107-111 sample · blank = full book"></div>
   <div><label>Local model (new jobs only)</label><select id="model"></select></div></div>
+  <label>Quality model for auto-flagged verses only (optional)</label><select id="qualityModel"></select>
+  <p class="muted">Fast model drafts all verses; only auto-flagged verses (placeholder, tautology, word-list, copied vivaranam, missing fields) are re-run with this denser model, keeping the version with fewer flags.</p>
   <label>Parallel workers</label><select id="workers">
    <option>1</option><option>2</option><option>4</option><option>6</option>
    <option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
@@ -1132,13 +1217,15 @@ border-radius:99px;padding:2px 9px;font-size:12px;margin-right:5px}
   <button class="secondary" id="addPages" disabled>Process more pages</button></div>
   <label>Model for resume / new / unfinished pages</label>
   <select id="moreModel"></select>
+  <label>Quality model for auto-flagged verses only</label>
+  <select id="moreQualityModel"></select>
   <label>Parallel workers for resume / new / unfinished pages</label>
   <select id="moreWorkers"><option>1</option><option>2</option><option>4</option><option>6</option><option selected>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <p class="muted">Already-processed pages and verses are reused from checkpoints, even if you switch the model here; only new or unfinished work uses the model selected above. The model dropdown in “Select PDF” applies to new jobs only. The Word/PDF and chat are rebuilt for the combined page selection.</p>
  </div>
  <div class="card"><h2>Live log</h2><div id="log">Waiting for a job…</div></div>
- <div class="card"><h2>Processed verses</h2>
-  <input id="verseSearch" placeholder="Search verses, meanings, page…">
+ <div class="card"><h2>Human review — processed verses</h2><p class="muted">Edit any field, tick Reviewed, Save review, then Resume to rebuild Word/PDF with your edits. Draft checkpoints are not overwritten.</p>
+  <input id="verseSearch" placeholder="Search verses, meanings, page… (type a flag e.g. placeholder)">
   <div id="verses" class="muted" style="margin-top:10px">Verses appear after processing.</div></div>
 </section>
 <section><div class="card"><h2>3 · Chat with the processed file</h2>
@@ -1159,9 +1246,9 @@ $('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggl
 async function health(){const r=await fetch('/api/health');const d=await r.json();
 $('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}</div>`).join('')}
 $('refreshHealth').onclick=health;
+$('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
-if(!$('model').options.length)$('model').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
-if(!$('moreModel').options.length)$('moreModel').innerHTML=d.models.map(m=>`<option>${esc(m)}</option>`).join('');
+if(d.models.length){for(const id of ['model','moreModel','qualityModel','moreQualityModel']){const el=$(id);let cur=el.value;if(id==='model'&&!d.models.includes(cur))cur=localStorage.getItem('teluguBookModel')||d.default_model||'';const blank=id.includes('uality')?'<option value="">None (flag only, no re-run)</option>':'';el.innerHTML=blank+d.models.map(m=>`<option>${esc(m)}</option>`).join('');if(d.models.includes(cur))el.value=cur}}else if(!$('model').options.length){for(const id of ['model','moreModel','qualityModel','moreQualityModel']){$(id).innerHTML='<option value="">No Ollama models installed</option>'}}
 $('jobs').innerHTML=jobs.length?jobs.map(j=>`<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')">
 <b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · pages ${esc(j.options.pages||'full book')} · workers ${esc(j.options.workers||8)}</span></div>`).join(''):'No jobs yet.';
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected))}
@@ -1173,15 +1260,15 @@ $('detail').innerHTML=`<span class="pill">${esc(j.status)}</span><span class="pi
 (j.error?`<div class="bad">${esc(j.error)}</div>`:'');
 const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
-const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Images ${r.images_generated_or_reused} generated/reused, ${r.images_skipped} skipped`:'';
+const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused, ${r.images_skipped} skipped`:'';
 $('downloads').innerHTML=(j.downloads||[]).map(d=>`<div><a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">⬇ ${esc(d.label)}</a> <span class="muted">${fmtSize(d.size)}</span></div>`).join('');
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
-$('moreModel').disabled=$('resume').disabled;$('moreWorkers').disabled=$('resume').disabled;
+$('moreModel').disabled=$('resume').disabled;$('moreWorkers').disabled=$('resume').disabled;$('moreQualityModel').disabled=$('resume').disabled;
 // Default the new-pages model to this job's model once per selected job,
 // without resetting a model the user then chooses in that dropdown.
-if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model;$('moreWorkers').value=String(j.options.workers||8)}
+if(moreModelJob!==j.id){moreModelJob=j.id;if(j.options.model)$('moreModel').value=j.options.model;$('moreQualityModel').value=j.options.quality_model||'';$('moreWorkers').value=String(j.options.workers||8)}
 $('chatStatus').textContent=j.status==='done'?'Chat ready — grounded in this processed file.':'Chat unlocks when processing completes.'}
 function renderLog(list){$('log').textContent=(list||[]).map(e=>`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`).join('\n')||'No events yet.';
 $('log').scrollTop=$('log').scrollHeight}
@@ -1194,10 +1281,11 @@ if(d.job.status==='done'){loadVerses();loadJobs()}}}
 async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/verses`);
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
-const list=verses.filter(v=>!q||(v.label+' '+v.text).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>`<details><summary>${esc(v.label)}</summary><div class="verse">${esc(v.text)}</div></details>`).join(''):'No processed verses yet.'}
+const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;return `<details><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'No processed verses yet.'}
+window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';loadVerses()}
 $('verseSearch').oninput=renderVerses;
-function options(){return{title:$('title').value,subtitle:$('subtitle').value,source_note:$('sourceNote').value,pages:$('pages').value,model:$('model').value,workers:$('workers').value,
+function options(){return{title:$('title').value,subtitle:$('subtitle').value,source_note:$('sourceNote').value,pages:$('pages').value,model:$('model').value,quality_model:$('qualityModel').value,workers:$('workers').value,
 images:$('images').checked,ocr_correction:$('correction').checked}}
 $('process').onclick=()=>{const o=options();$('process').disabled=true;
 if(mode==='url'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1222,13 +1310,13 @@ body:JSON.stringify({question:q})});const d=await r.json();if(!r.ok)throw Error(
 $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sources">Sources: ${d.sources.map(s=>esc(s.label)).join(' · ')}</div></div>`;
 $('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s (search ${d.timing.search_seconds}s, model ${d.timing.model_seconds}s${d.timing.tokens_per_second?`, ${d.timing.output_tokens} output tokens at ${d.timing.tokens_per_second} tokens/sec`:''}).`:'Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
-$('resume').onclick=async()=>{const model=$('moreModel').value;const workers=$('moreWorkers').value;
-const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,workers})});
+$('resume').onclick=async()=>{const model=$('moreModel').value;const workers=$('moreWorkers').value;const quality_model=$('moreQualityModel').value;
+const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,workers,quality_model})});
 const d=await r.json();if(!r.ok){alert(d.error);return}selectJob(selected)};
-$('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const model=$('moreModel').value;const workers=$('moreWorkers').value;
+$('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const model=$('moreModel').value;const workers=$('moreWorkers').value;const quality_model=$('moreQualityModel').value;
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({pages,model,workers})});const d=await r.json();if(!r.ok){alert(d.error);return}
+body:JSON.stringify({pages,model,workers,quality_model})});const d=await r.json();if(!r.ok){alert(d.error);return}
 $('morePages').value='';selectJob(selected)};
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
 await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;loadJobs()};

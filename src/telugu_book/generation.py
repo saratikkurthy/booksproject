@@ -27,6 +27,7 @@ from typing import Callable
 from . import prompts
 from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
+from .parser_grounding import parser_hints
 from .transliteration import contains_telugu, word_count
 
 
@@ -384,7 +385,8 @@ def _pratipadartha_for_chunk(
                     "covering every numbered token in order; do not return "
                     "{} , unindexed pairs, tautologies or grammar labels.")
             system, prompt = prompts.pratipadartha(
-                chunk, retry_feedback=feedback)
+                chunk, retry_feedback=feedback,
+                parser_hints=parser_hints(chunk))
             response = generate_local(
                 llm, system, prompt,
                 json_mode=True,
@@ -504,6 +506,7 @@ def ensure_tatparyam(llm, verse: Verse, attempts: int = 3,
             system, prompt = prompts.tatparyam(
                 verse.devanagari, "", pratipadartha_text(verse),
                 context=context, retry_feedback=feedback,
+                parser_hints=parser_hints(verse.devanagari),
             )
             text = generate_local(
                 llm, system, prompt,
@@ -687,7 +690,8 @@ def review_verse_fields(llm, verse: Verse, context: str = "",
     try:
         system, prompt = prompts.review_fields(
             verse.devanagari, pratipadartha_text(verse), verse.tatparyam,
-            verse.summary, verse.bhavam, context=context)
+            verse.summary, verse.bhavam, context=context,
+            parser_hints=parser_hints(verse.devanagari))
         response = generate_local(
             llm, system, prompt, json_mode=True, temperature=0.1,
             max_tokens=1800, context_tokens=8192)

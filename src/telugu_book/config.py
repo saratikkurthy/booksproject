@@ -62,6 +62,13 @@ class Config:
 
     summary_min_words: int | None = None
     quality_review: bool = True
+    # Selective re-run: after generation, verses with automatic quality
+    # flags (placeholder/tautology/word-list/copy/missing fields) are
+    # regenerated once with this denser model, keeping whichever version
+    # has fewer flags. None = flag only, no re-run. Lets a fast MoE model
+    # draft a large book while dense-model time is spent only where the
+    # draft looks suspicious.
+    quality_model: str | None = None
     show_devanagari: bool = True
     telugu_font: str = "Noto Serif Telugu"
     devanagari_font: str = "Noto Serif Devanagari"

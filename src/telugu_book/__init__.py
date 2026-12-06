@@ -1,7 +1,7 @@
 """Fully local Sanskrit/Hindi scanned PDF -> Telugu book pipeline."""
 
 __version__ = "0.1.0"
-PROMPT_VERSION = "14"
+PROMPT_VERSION = "15"
 # Bumped when raw page extraction/OCR changes, so Resume re-extracts
 # instead of reusing damaged raw checkpoints. 9: glyph-order digital
 # extraction + matra normalization (no invented consonants).

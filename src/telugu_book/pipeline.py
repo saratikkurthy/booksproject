@@ -17,6 +17,7 @@ the new model. A prompt-version change still invalidates as usual.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -46,6 +47,7 @@ from .pdf_pages import (
     render_page,
 )
 from .prompts import book_introduction, cover_prompt, image_caption, image_prompt
+from .quality import needs_rerun, quality_flags
 from .segmentation import segment_pages
 from .transliteration import devanagari_to_telugu, word_count
 
@@ -176,6 +178,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if len(pages) > 1 else f"Input: {config.input_pdf}; processing page {pages[0]}")
 
     needs_llm = not config.ocr_only and (config.ocr_correction or True)
+    quality_llm = None
     if needs_llm and llm is None:
         llm = LocalLLM(config.llm_backend, config.llm_model, config.llm_url,
                        timeout=config.llm_timeout, retries=config.llm_retries)
@@ -183,6 +186,20 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if not ok:
             raise RuntimeError(detail + "  (Run with --check to verify the whole setup.)")
         log(detail)
+        if config.quality_model and config.quality_model != config.llm_model:
+            quality_llm = LocalLLM(
+                config.llm_backend, config.quality_model, config.llm_url,
+                timeout=config.llm_timeout, retries=config.llm_retries)
+            ok, detail = quality_llm.health()
+            if not ok:
+                raise RuntimeError(
+                    "Quality model for selective re-run is not available: "
+                    + detail)
+            log(f"Selective re-run model: {config.quality_model} "
+                "(only auto-flagged verses)")
+    elif needs_llm:
+        # Injected LLM (tests): reuse it for the selective re-run.
+        quality_llm = llm
     if config.effective_workers != config.workers:
         log(f"Worker safeguard: using {config.effective_workers} effective "
             f"workers instead of requested {config.workers}; real-book "
@@ -564,7 +581,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "summary_min_words": config.summary_min_words,
             "quality_review": config.quality_review,
             "context": context_by_id.get(verse.id, ""),
-        }) for model in previous_models]
+        }) for model in previous_models + (
+            [config.quality_model]
+            if config.quality_model and config.quality_model != config.llm_model
+            else [])]
         saved = checkpoint.read_json("verses", f"{verse.id}.json") if config.resume else None
         kept_from_previous_model = False
         if (saved
@@ -588,6 +608,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             verse.image_fingerprint = restored.image_fingerprint
             verse.status = restored.status
             verse.error = restored.error
+            verse.quality_flags = restored.quality_flags
+            verse.quality_rerun_model = restored.quality_rerun_model
+            verse.quality_rerun_fingerprint = restored.quality_rerun_fingerprint
         elif saved:
             log(f"verse {verse.global_index}: checkpoint ignored "
                 "(verse text/model/settings changed); regenerating")
@@ -744,6 +767,181 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         _log_aggregate_stats(
             log, "Verse generation", generation_stats_before, llm,
             generation_started, config.effective_workers)
+
+    # ---- Auto-flag + selective re-run with the denser model -------------
+    # Flags catch mechanical failure classes only; they cannot prove a
+    # meaning correct. Flagged verses are regenerated once with the
+    # quality model and whichever version has fewer flags is kept, so a
+    # worse re-run never replaces the draft. Source-damage flags are not
+    # re-run (a denser model cannot fix the source); they stay flagged
+    # for human review.
+    def write_quality_flags(reviewed_ids: set[str] | None = None) -> int:
+        flagged = []
+        for verse in verses:
+            verse.quality_flags = ([] if reviewed_ids and verse.id in reviewed_ids
+                                   else quality_flags(verse))
+            if verse.quality_flags:
+                flagged.append({
+                    "id": verse.id,
+                    "verse": verse.global_index,
+                    "chapter": verse.chapter_index,
+                    "number": verse.number,
+                    "source_page": verse.source_page,
+                    "flags": verse.quality_flags,
+                    "quality_rerun_model": verse.quality_rerun_model,
+                })
+            save_verse(verse)
+        (config.output_dir / "quality-flags.json").write_text(
+            json.dumps(flagged, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        return len(flagged)
+
+    quality_rerun_count = 0
+    flagged_count = write_quality_flags()
+    log(f"Quality auto-flag: {flagged_count}/{len(verses)} verse(s) flagged "
+        "(see quality-flags.json)")
+    if (config.quality_model and config.quality_model != config.llm_model
+            and quality_llm is not None):
+        rerun_groups: dict[str, list[Verse]] = {}
+        for verse in verses:
+            if verse.is_unreadable or not needs_rerun(verse.quality_flags):
+                continue
+            attempt_fp = fingerprint({
+                "verse": verse.devanagari,
+                "quality_model": config.quality_model,
+                "prompt_version": PROMPT_VERSION,
+                "context": context_by_id.get(verse.id, ""),
+            })
+            if verse.quality_rerun_fingerprint == attempt_fp:
+                continue  # already tried this model on this text
+            verse.quality_rerun_fingerprint = attempt_fp
+            rerun_groups.setdefault(attempt_fp, []).append(verse)
+        if rerun_groups:
+            rerun_total = sum(len(g) for g in rerun_groups.values())
+            log(f"Selective re-run: {rerun_total} flagged verse(s) with "
+                f"{config.quality_model} ({len(rerun_groups)} unique task(s), "
+                f"{config.effective_workers} worker(s)); unflagged verses "
+                "are not regenerated")
+            rerun_started = time.monotonic()
+            rerun_stop = threading.Event()
+            rerun_count_lock = threading.Lock()
+
+            def rerun_group(attempt_fp: str, group: list[Verse]) -> None:
+                nonlocal quality_rerun_count
+                if rerun_stop.is_set():
+                    return
+                leader = group[0]
+                old_flags = list(leader.quality_flags)
+                candidate = Verse.from_dict(leader.to_dict())
+                candidate.pratipadartha = []
+                candidate.tatparyam = ""
+                candidate.summary = ""
+                candidate.bhavam = ""
+                candidate.note = ""
+                candidate.status = "pending"
+                candidate.error = ""
+                try:
+                    generate_verse(
+                        quality_llm, candidate, config.summary_min_words,
+                        checkpoint=None,
+                        progress=lambda field, v=leader: log(
+                            f"verse {v.global_index}/{len(verses)}: "
+                            f"quality re-run {field}"),
+                        context=context_by_id.get(leader.id, ""),
+                        quality_review=config.quality_review,
+                    )
+                except LLMUnavailableError:
+                    rerun_stop.set()
+                    raise
+                except Exception as exc:
+                    for verse in group:
+                        verse.quality_rerun_model = config.quality_model or ""
+                        save_verse(verse)
+                    log(f"  verse {leader.global_index}: quality re-run "
+                        f"failed ({exc}); draft kept")
+                    return
+                new_flags = quality_flags(candidate)
+                if len(new_flags) < len(old_flags):
+                    quality_fp = fingerprint({
+                        "verse": leader.devanagari,
+                        "model": config.quality_model,
+                        "backend": config.llm_backend,
+                        "prompt_version": PROMPT_VERSION,
+                        "summary_min_words": config.summary_min_words,
+                        "quality_review": config.quality_review,
+                        "context": context_by_id.get(leader.id, ""),
+                    })
+                    for verse in group:
+                        verse.pratipadartha = [
+                            WordMeaning(w.word, w.meaning)
+                            for w in candidate.pratipadartha]
+                        verse.tatparyam = candidate.tatparyam
+                        verse.summary = candidate.summary
+                        verse.bhavam = candidate.bhavam
+                        verse.note = candidate.note
+                        verse.status = "done"
+                        verse.error = ""
+                        verse.generation_fingerprint = quality_fp
+                        verse.quality_rerun_model = config.quality_model or ""
+                        verse.quality_flags = list(new_flags)
+                        save_verse(verse)
+                        checkpoint.clear_failed(verse.id)
+                    with rerun_count_lock:
+                        quality_rerun_count += len(group)
+                    log(f"verse {leader.global_index}: quality re-run kept "
+                        f"({len(old_flags)} -> {len(new_flags)} flag(s): "
+                        f"{', '.join(new_flags) or 'none'})")
+                else:
+                    for verse in group:
+                        verse.quality_rerun_model = config.quality_model or ""
+                        save_verse(verse)
+                    log(f"verse {leader.global_index}: quality re-run not "
+                        f"better ({len(old_flags)} -> {len(new_flags)} "
+                        "flag(s)); draft kept")
+
+            with ThreadPoolExecutor(
+                    max_workers=config.effective_workers) as executor:
+                futures = [executor.submit(rerun_group, fp, group)
+                           for fp, group in rerun_groups.items()]
+                _wait_with_heartbeat(log, "Selective quality re-run",
+                                     futures, rerun_started)
+            flagged_count = write_quality_flags()
+            log(f"Selective re-run complete: {quality_rerun_count} verse(s) "
+                f"improved; {flagged_count}/{len(verses)} verse(s) still "
+                "flagged for human review")
+
+    # ---- Human review overrides (web UI edits win over drafts) ----------
+    review_path = config.output_dir / "review-overrides.json"
+    if review_path.exists():
+        try:
+            overrides = json.loads(review_path.read_text(encoding="utf-8"))
+            applied = 0
+            reviewed_ids: set[str] = set()
+            for verse in verses:
+                edit = overrides.get(verse.id) if isinstance(overrides, dict) else None
+                if not isinstance(edit, dict):
+                    continue
+                for field_name in ("devanagari", "telugu", "tatparyam",
+                                   "summary", "bhavam", "note"):
+                    if isinstance(edit.get(field_name), str):
+                        setattr(verse, field_name, edit[field_name])
+                if isinstance(edit.get("pratipadartha"), str):
+                    pairs = []
+                    for part in edit["pratipadartha"].split(";"):
+                        if "=" in part:
+                            word, meaning = part.split("=", 1)
+                            if word.strip() and meaning.strip():
+                                pairs.append(WordMeaning(word.strip(), meaning.strip()))
+                    if pairs:
+                        verse.pratipadartha = pairs
+                applied += 1
+                if edit.get("reviewed"):
+                    reviewed_ids.add(verse.id)
+            if applied:
+                log(f"Human review overrides applied to {applied} verse(s)")
+                flagged_count = write_quality_flags(reviewed_ids)
+        except Exception as exc:
+            log(f"Human review overrides ignored: {exc}")
 
     # ---- Book introduction (Muse-style front matter) --------------------
     introduction = config.introduction or ""
@@ -956,6 +1154,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "verses_found": len(verses),
         "unreadable_verses": sum(1 for v in verses if v.is_unreadable),
         "failed_verses": sum(1 for v in verses if v.status == "failed"),
+        "quality_flagged_verses": flagged_count,
+        "quality_rerun_improved_verses": quality_rerun_count,
+        "quality_model": config.quality_model,
         "summary_length_violations": violations,
         "images_generated_or_reused": images_done,
         "images_skipped": images_skipped,
