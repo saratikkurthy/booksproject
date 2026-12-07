@@ -1284,7 +1284,8 @@ LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 padding:0 20px}input{width:100%;padding:12px;font-size:18px;text-align:center;
 letter-spacing:2px;text-transform:uppercase;box-sizing:border-box}
 button{width:100%;padding:12px;margin-top:12px;font-size:16px;cursor:pointer}
-.bad{color:#b3261e}</style></head><body>
+.bad{color:#b3261e}
+</style></head>
 <h2>Telugu Book</h2>
 <p>Enter the access code shown in the Web UI on the Mac
 (“Access from other devices” card).</p>
@@ -1805,60 +1806,184 @@ INDEX_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Telugu Book — Local Web UI + Chatbot</title>
 <style>
-:root{color-scheme:light;--navy:#12264a;--navy2:#1b3a6b;--gold:#c9a227;--gold2:#e7c65a;
---bg:#f4f1ea;--card:#fff;--ink:#1d2735;--muted:#687386;--line:#e3e0d8;--bad:#b3261e;--ok:#177245;
---radius:16px;--shadow:0 2px 14px rgba(18,38,74,.08)}
-*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans Telugu",sans-serif;background:var(--bg);color:var(--ink);line-height:1.45}
-header{background:linear-gradient(135deg,var(--navy),var(--navy2));color:#fff;padding:22px 28px;border-bottom:4px solid var(--gold)}
-header h1{margin:0;font-size:30px;letter-spacing:.2px}header h1 .gold{color:var(--gold2)}
-.sub{color:#cdd9ee;margin-top:5px;font-size:14px;max-width:900px}
-main{display:grid;grid-template-columns:390px minmax(0,1fr);gap:18px;padding:20px 24px 32px;align-items:start;max-width:1500px;margin:0 auto}
-.col{min-width:0}.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin-bottom:16px;box-shadow:var(--shadow)}
-h2{font-size:18px;margin:0 0 6px;color:var(--navy)}.step{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:var(--gold);color:var(--navy);font-size:13px;font-weight:800;margin-right:8px;vertical-align:2px}
-.stephead{font-weight:700;color:var(--navy);margin:16px 0 4px;font-size:15px}.stephead:first-of-type{margin-top:8px}
-label{display:block;font-size:13px;font-weight:600;color:#45536a;margin:12px 0 5px}
-input,select,textarea{width:100%;padding:10px 12px;border:1px solid #cfd4de;border-radius:10px;background:#fff;color:var(--ink);font:inherit;min-height:42px}
-input:focus,select:focus,textarea:focus{outline:2px solid var(--gold2);border-color:var(--gold)}
-button{background:var(--navy);color:#fff;border:0;border-radius:10px;padding:11px 16px;font:inherit;font-weight:700;cursor:pointer;min-height:42px}
-button:hover{background:var(--navy2)}button.secondary{background:#fff;color:var(--navy);border:1px solid #b9c4d8}
-button.secondary:hover{border-color:var(--navy)}button:disabled{opacity:.45;cursor:not-allowed}
-#process{width:100%;background:linear-gradient(135deg,var(--gold),var(--gold2));color:var(--navy);font-size:17px;padding:14px;margin-top:16px}
-.row{display:flex;gap:10px;align-items:end}.row>*{flex:1;min-width:0}
-.check{display:flex;gap:9px;align-items:center;margin-top:12px;color:var(--ink);font-size:14px;font-weight:500}
-.check input{width:18px;height:18px;min-height:0;accent-color:var(--navy);flex:0 0 auto}
-.tabs{display:flex;gap:6px;background:#eef1f6;border-radius:12px;padding:5px;margin:10px 0}
-.tabs button{flex:1;background:transparent;color:var(--muted);border:0;padding:9px 6px;min-height:38px}
-.tabs button.active{background:#fff;color:var(--navy);box-shadow:0 1px 5px rgba(18,38,74,.15)}
-.bar{height:14px;background:#e8ebf1;border-radius:99px;overflow:hidden;flex:1}
-.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--navy2),var(--gold));transition:width .4s}
-.stages{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
-.stage{border:1px solid var(--line);border-radius:99px;padding:5px 11px;font-size:12px;color:var(--muted);background:#fafbfc}
-.stage.active{border-color:var(--gold);color:var(--navy);font-weight:800;background:#fdf6dd}
+:root{color-scheme:light;--navy:#10233f;--navy2:#1c3d6e;--navy3:#2a5298;--gold:#c9a227;--gold2:#ecd27a;--goldsoft:#fdf6dd;
+--bg:#f5f2ea;--card:#fffdf8;--ink:#1b2637;--muted:#6b7689;--line:#e6e0d2;--line2:#d8d2c2;--bad:#b3261e;--ok:#177245;--warn:#9a6a00;
+--radius:18px;--radius-s:12px;--shadow:0 1px 2px rgba(16,35,63,.05),0 10px 30px -12px rgba(16,35,63,.16);
+--shadow-lift:0 2px 4px rgba(16,35,63,.06),0 18px 40px -14px rgba(16,35,63,.25)}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans Telugu","Noto Sans",sans-serif;background:radial-gradient(1100px 500px at 85% -10%,#efe3bd33,transparent 60%),var(--bg);color:var(--ink);line-height:1.55;font-size:15.5px;-webkit-font-smoothing:antialiased}
+h1,h2,h3{letter-spacing:-.01em}button,input,select,textarea{font:inherit}
+::selection{background:var(--gold2)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:22px;margin-bottom:16px;box-shadow:var(--shadow)}
+h2{font-size:18px;margin:0 0 8px;color:var(--navy);font-weight:750}
+.step{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,var(--gold),var(--gold2));color:var(--navy);font-size:13px;font-weight:800;margin-right:9px;vertical-align:-6px;box-shadow:0 3px 8px -2px rgba(201,162,39,.7)}
+.stephead{font-weight:750;color:var(--navy);margin:22px 0 6px;font-size:15.5px;display:flex;align-items:center}
+.stephead:first-of-type{margin-top:10px}
+label{display:block;font-size:12.5px;font-weight:650;letter-spacing:.02em;color:#4a5872;margin:14px 0 6px}
+input,select,textarea{width:100%;padding:11px 13px;border:1.5px solid var(--line2);border-radius:var(--radius-s);background:#fff;color:var(--ink);min-height:44px;transition:border-color .15s,box-shadow .15s}
+input::placeholder,textarea::placeholder{color:#a3abbc}
+input:hover,select:hover,textarea:hover{border-color:#c4bda6}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--gold);box-shadow:0 0 0 3px rgba(201,162,39,.22)}
+input[type=file]{padding:9px 12px;background:#fbf9f2}
+input:disabled,select:disabled,textarea:disabled{background:#f1eee4;color:var(--muted)}
+button{background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff;border:0;border-radius:var(--radius-s);padding:11px 18px;font-weight:700;cursor:pointer;min-height:44px;box-shadow:0 6px 16px -8px rgba(16,35,63,.65);transition:transform .12s,box-shadow .12s,filter .12s}
+button:hover{filter:brightness(1.14);transform:translateY(-1px)}button:active{transform:translateY(0)}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid rgba(201,162,39,.55);outline-offset:2px}
+button.secondary{background:#fff;color:var(--navy);border:1.5px solid #c3cddd;box-shadow:none}
+button.secondary:hover{border-color:var(--navy2);background:#f4f7fc;filter:none}
+button:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
+#process{width:100%;background:linear-gradient(135deg,#b98f14,var(--gold) 45%,var(--gold2));color:var(--navy);font-size:17px;font-weight:800;padding:15px;margin-top:18px;border-radius:14px;box-shadow:0 12px 26px -10px rgba(201,162,39,.85)}
+.row{display:flex;gap:12px;align-items:end}.row>*{flex:1;min-width:0}
+.check{display:flex;gap:10px;align-items:center;margin-top:13px;color:var(--ink);font-size:14px;font-weight:550;cursor:pointer}
+.check input{width:19px;height:19px;min-height:0;accent-color:var(--navy2);flex:0 0 auto;cursor:pointer}
+.tabs{display:flex;gap:6px;background:#ece8db;border-radius:14px;padding:5px;margin:12px 0}
+.tabs button{flex:1;background:transparent;color:var(--muted);border:0;padding:10px 6px;min-height:40px;box-shadow:none}
+.tabs button:hover{transform:none;color:var(--navy)}
+.tabs button.active{background:#fff;color:var(--navy);box-shadow:0 2px 8px rgba(16,35,63,.14)}
+.bar{height:13px;background:#e9e4d4;border-radius:99px;overflow:hidden;flex:1;box-shadow:inset 0 1px 3px rgba(16,35,63,.12)}
+.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--navy2),var(--navy3) 55%,var(--gold));transition:width .45s ease}
+.minibar{height:6px;background:#e9e4d4;border-radius:99px;overflow:hidden;margin-top:9px}
+.minibar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--navy2),var(--gold))}
+.stages{display:flex;flex-wrap:wrap;gap:7px;margin:14px 0}
+.stage{border:1px solid var(--line);border-radius:99px;padding:5px 12px;font-size:12px;font-weight:600;color:var(--muted);background:#fbf9f2}
+.stage.active{border-color:var(--gold);color:var(--navy);font-weight:800;background:var(--goldsoft);box-shadow:0 0 0 3px rgba(201,162,39,.16)}
 .stage.done{border-color:#bfe3cf;color:var(--ok);background:#f0faf4}
-#log{height:320px;overflow:auto;background:#0e1a30;color:#e8eefb;border-radius:12px;padding:13px;font:12.5px/1.6 ui-monospace,SFMono-Regular,monospace;white-space:pre-wrap;word-break:break-word}
-.job{border:1px solid var(--line);border-radius:12px;padding:11px 13px;margin:8px 0;cursor:pointer;background:#fff}
-.job:hover{border-color:var(--gold)}.job.selected{border-color:var(--navy);background:#f2f5fb;box-shadow:inset 3px 0 0 var(--gold)}
-.muted{color:var(--muted);font-size:13px}.bad{color:var(--bad)}.ok{color:var(--ok)}
-#chat{height:380px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:4px 2px}
-.msg{padding:11px 13px;border-radius:14px;max-width:92%;white-space:pre-wrap;line-height:1.55}
-.msg.user{align-self:flex-end;background:var(--navy);color:#fff}.msg.assistant{align-self:flex-start;background:#f2f5fb;border:1px solid var(--line)}
-.sources{font-size:12px;color:var(--muted);margin-top:7px}a{color:var(--navy2);font-weight:600}
-details{border-top:1px solid var(--line);padding:9px 0}summary{cursor:pointer;font-weight:650;color:var(--navy)}
-details.advanced,details.compact{border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin-top:14px;background:#fcfcfa}
-details.advanced h3{font-size:14px;margin:16px 0 2px;color:var(--navy2)}
-details.compact{margin:0 0 12px;background:var(--card);box-shadow:var(--shadow)}
-.verse{white-space:pre-wrap;line-height:1.65}
-.pill{display:inline-block;background:#eef1f6;border-radius:99px;padding:2px 10px;font-size:12px;font-weight:700;color:var(--navy);margin-right:5px}
-#downloads a{display:inline-block;background:#f2f5fb;border:1px solid var(--line);border-radius:99px;padding:6px 13px;margin:0 6px 8px 0;text-decoration:none}
+#log{overflow:auto;background:linear-gradient(180deg,#0d1c33,#0a1628);color:#dbe7fa;border:1px solid #1d3357;border-radius:14px;padding:16px 18px;font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;box-shadow:inset 0 2px 14px rgba(0,0,0,.35)}
+.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
+.jobgrid .empty{grid-column:1/-1}
+.job{border:1.5px solid var(--line);border-radius:14px;padding:13px 15px;cursor:pointer;background:#fff;transition:border-color .15s,box-shadow .15s,transform .12s;min-width:0}
+.job:hover{border-color:var(--gold);box-shadow:var(--shadow);transform:translateY(-1px)}
+.job.selected{border-color:var(--gold);background:linear-gradient(180deg,#fdf8e7,#fbf3d9);box-shadow:inset 4px 0 0 var(--gold),0 0 0 1px var(--gold),var(--shadow)}
+.jobhead{display:flex;align-items:center;gap:9px}
+.jobtitle{flex:1;min-width:0;color:var(--navy);font-size:15.5px;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.jobpct{flex:0 0 auto;font-weight:800;color:var(--navy);font-size:13px;min-width:40px;text-align:right}
+.jobmeta{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.chip{display:inline-flex;align-items:center;max-width:100%;background:#f0ecdd;color:#5b6577;border:1px solid #e6dfc9;border-radius:99px;padding:2px 9px;font-size:11.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chip.model{max-width:190px;background:#e9eef7;border-color:#d5deee;color:var(--navy2)}
+.jobbar{display:flex;align-items:center;gap:10px;margin-top:11px}
+.jobbar .minibar{flex:1;margin-top:0}
+.jobtools{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
+.jobtools input[type=search]{flex:1 1 220px;margin:0}
+.filterchips{display:flex;flex-wrap:wrap;gap:6px}
+.filterchip{background:#fff;color:var(--muted);border:1.5px solid var(--line2);border-radius:99px;padding:6px 13px;font-size:12.5px;font-weight:700;box-shadow:none}
+.filterchip:hover{border-color:var(--gold);color:var(--navy);transform:none;filter:none}
+.filterchip.active{background:linear-gradient(145deg,var(--gold2),var(--gold));border-color:var(--gold);color:var(--navy)}
+.filterchip .fcount{opacity:.65;font-weight:800;margin-left:4px}
+.badge{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:2px 11px;font-size:11.5px;font-weight:750;letter-spacing:.02em;text-transform:capitalize}
+.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.badge.running,.badge.queued,.badge.downloading{background:#e3ecfd;color:var(--navy2)}
+.badge.running::before{animation:pulse 1.2s ease-in-out infinite}
+.badge.done{background:#e2f4e9;color:var(--ok)}.badge.failed,.badge.error{background:#fde8e6;color:var(--bad)}.badge.interrupted{background:#fdf0d3;color:#92600a}
+.badge.idle{background:#efece2;color:var(--muted)}
+@keyframes pulse{50%{opacity:.25}}
+.muted{color:var(--muted);font-size:13.5px}.bad{color:var(--bad)}.ok{color:var(--ok)}
+.empty{border:1.5px dashed var(--line2);border-radius:14px;padding:26px 18px;text-align:center;color:var(--muted);background:#fbf9f2}
+#chat{overflow:auto;display:flex;flex-direction:column;gap:12px;padding:6px 2px}
+.msg{padding:12px 15px;border-radius:16px;max-width:90%;white-space:pre-wrap;line-height:1.6;box-shadow:0 2px 8px -4px rgba(16,35,63,.18)}
+.msg.user{align-self:flex-end;background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff;border-bottom-right-radius:5px}
+.msg.assistant{align-self:flex-start;background:#fff;border:1px solid var(--line);border-bottom-left-radius:5px}
+.sources{font-size:12px;color:var(--muted);margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}
+a{color:var(--navy2);font-weight:650}
+details{border-top:1px solid var(--line);padding:10px 0}summary{cursor:pointer;font-weight:700;color:var(--navy);padding:2px 0}
+details.advanced,details.compact{border:1px solid var(--line);border-radius:14px;padding:12px 16px;margin-top:16px;background:#fcfaf3}
+details.advanced h3{font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:20px 0 2px;color:var(--navy2)}
+details.compact{margin:0 0 14px;background:var(--card);box-shadow:var(--shadow)}
+details.review-card{border:1px solid var(--line);border-radius:14px;padding:12px 16px;margin:10px 0;background:#fff;transition:border-color .15s,box-shadow .15s}
+details.review-card:hover{border-color:var(--gold);box-shadow:var(--shadow)}
+details.review-card[open]{border-color:#c3cddd;box-shadow:var(--shadow)}
+.verse{white-space:pre-wrap;line-height:1.7}
+.pill{display:inline-block;background:#e9eef7;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:700;color:var(--navy);margin-right:6px}
+#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+#downloads a{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px;text-decoration:none;color:var(--navy);box-shadow:var(--shadow);transition:border-color .15s,transform .12s}
+#downloads a:hover{border-color:var(--gold);transform:translateY(-1px)}
+#downloads .dlsize{margin-left:auto;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap}
 .panel[hidden]{display:none}
-@media(max-width:980px){main{grid-template-columns:1fr;padding:14px 12px 26px}header{padding:18px 16px}header h1{font-size:25px}
-.card{padding:15px}#chat{height:300px}#log{height:260px}.row{flex-wrap:wrap}.row>*{flex:1 1 140px}}
+.app{min-height:100vh}
+.sidebar{position:fixed;inset:0 auto 0 0;width:262px;background:linear-gradient(185deg,#16294b,var(--navy) 45%,#0a1830);color:#fff;display:flex;flex-direction:column;padding:22px 14px 16px;z-index:40;transition:width .2s,transform .25s;box-shadow:6px 0 30px -18px rgba(10,24,48,.8)}
+.brand{display:flex;gap:13px;align-items:center;padding:2px 8px 20px;border-bottom:1px solid rgba(255,255,255,.13);margin-bottom:16px}
+.brandmark{width:50px;height:50px;flex:0 0 auto;border-radius:15px;background:linear-gradient(145deg,var(--gold2),var(--gold) 60%,#a87f10);color:var(--navy);display:flex;align-items:center;justify-content:center;box-shadow:0 10px 22px -8px rgba(201,162,39,.9),inset 0 1px 0 rgba(255,255,255,.55)}
+.brand h1{margin:0;font-size:22px;font-weight:800}.brand .gold{color:var(--gold2)}
+.brandsub{color:#a9bddd;font-size:11.5px;margin-top:3px;letter-spacing:.05em;text-transform:uppercase;font-weight:650}
+.menu{display:flex;flex-direction:column;gap:4px}
+.navitem{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:transparent;color:#c9d6ee;border:0;border-radius:12px;padding:11px 12px;font-weight:600;box-shadow:none;position:relative}
+.navitem:hover{background:rgba(255,255,255,.08);color:#fff;transform:none;filter:none}
+.navitem.active{background:linear-gradient(135deg,rgba(201,162,39,.28),rgba(201,162,39,.14));color:#ffe9a8;box-shadow:inset 3px 0 0 var(--gold)}
+.navicon{width:24px;height:24px;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:15px;border-radius:8px;background:rgba(255,255,255,.08)}
+.navitem.active .navicon{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+.sidefoot{margin-top:auto;color:#8fa3c6;font-size:12px;line-height:1.65;padding:14px 10px 2px;border-top:1px solid rgba(255,255,255,.13)}
+.content{margin-left:262px;transition:margin .2s;min-height:100vh}
+.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;background:rgba(245,242,234,.88);backdrop-filter:blur(10px);padding:13px 26px;border-bottom:1px solid var(--line)}
+#menuToggle{background:#fff;color:var(--navy);border:1.5px solid var(--line2);width:44px;padding:9px 0;font-size:17px;box-shadow:none;flex:0 0 auto}
+#pageTitle{font-size:21px;font-weight:800;color:var(--navy);line-height:1.15}
+.topsub{color:var(--muted);font-size:12.5px;margin-top:1px}
+#topJobPill{margin-left:auto;display:none;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-radius:99px;padding:6px 14px 6px 10px;font-size:12.5px;font-weight:650;color:var(--navy);box-shadow:var(--shadow);max-width:46vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{display:block;max-width:1160px;margin:0 auto;padding:26px 26px 44px}
+.view[hidden]{display:none}.view.narrow{max-width:800px;margin:0 auto}
+.viewhead{margin:0 0 16px}.viewhead p{margin:0;font-size:14.5px}
+.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:16px}
+.stat{position:relative;overflow:hidden;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:20px;transition:transform .12s,box-shadow .12s}
+.stat:hover{transform:translateY(-2px);box-shadow:var(--shadow-lift)}
+.stat::before{content:"";position:absolute;inset:0 auto 0 0;width:5px;background:linear-gradient(180deg,var(--navy2),var(--gold))}
+.stat .staticon{position:absolute;top:14px;right:16px;width:38px;height:38px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:17px;background:#eef2f9;color:var(--navy2)}
+.stat span{display:block;font-size:36px;font-weight:850;color:var(--navy);line-height:1}
+.stat label{margin:8px 0 0;font-size:12.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.helpsteps{line-height:1.8;padding-left:22px;margin:8px 0}
+#log{height:calc(100vh - 300px);min-height:340px}
+#chat{height:calc(100vh - 445px);min-height:280px}
+.scrim{display:none}
+body.nav-collapsed .sidebar{width:82px}body.nav-collapsed .content{margin-left:82px}
+body.nav-collapsed .brandtext,body.nav-collapsed .navlabel,body.nav-collapsed .sidefoot{display:none}
+body.nav-collapsed .navitem{justify-content:center;padding:11px 0}body.nav-collapsed .brand{justify-content:center;padding-left:0;padding-right:0}
+@media(max-width:900px){.sidebar{transform:translateX(-106%);width:272px;box-shadow:0 0 50px rgba(0,0,0,.4)}
+body.nav-open .sidebar{transform:none}.content{margin-left:0!important}
+body.nav-open .scrim{display:block;position:fixed;inset:0;background:rgba(10,20,40,.5);z-index:35;backdrop-filter:blur(2px)}
+main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-columns:repeat(2,1fr);gap:11px}
+.card{padding:17px}#topJobPill{display:none!important}.row{flex-wrap:wrap}.row>*{flex:1 1 140px}
+#log{height:calc(100vh - 300px);min-height:300px}#chat{height:320px}.msg{max-width:94%}
+.bottomnav{display:flex!important}}
+.bottomnav{display:none;position:fixed;left:10px;right:10px;bottom:10px;z-index:45;background:rgba(16,35,63,.96);backdrop-filter:blur(10px);border-radius:20px;padding:7px;box-shadow:0 18px 40px -12px rgba(10,24,48,.65)}
+.bottomnav button{flex:1;background:transparent;color:#c9d6ee;border:0;box-shadow:none;border-radius:14px;padding:8px 2px;min-height:52px;font-size:10.5px;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:3px}
+.bottomnav button .bicon{font-size:17px;line-height:1}
+.bottomnav button:hover{transform:none;filter:none;color:#fff}
+.bottomnav button.active{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
 </style></head><body>
-<header><h1>Telugu <span class="gold">Book</span></h1><div class="sub">Sanskrit, Hindi or English PDF → Telugu book with images and chatbot. Everything runs locally on this Mac.</div></header>
+<div class="app">
+<aside class="sidebar" id="sidebar">
+ <div class="brand"><div class="brandmark" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2.2-7-2.2v13.2c2.8 0 5.2.7 7 2.2 1.8-1.5 4.2-2.2 7-2.2V3.8c-2.8 0-5.2.7-7 2.2z"/><path d="M12 6v13.2"/></svg></div><div class="brandtext"><h1>Telugu <span class="gold">Book</span></h1><div class="brandsub">Local book studio</div></div></div>
+ <nav class="menu" aria-label="Main menu">
+  <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon">▦</span><span class="navlabel">Dashboard</span></button>
+  <button type="button" class="navitem" data-nav="new"><span class="navicon">＋</span><span class="navlabel">New Book</span></button>
+  <button type="button" class="navitem" data-nav="jobs"><span class="navicon">▤</span><span class="navlabel">Books / Jobs</span></button>
+  <button type="button" class="navitem" data-nav="log"><span class="navicon">☰</span><span class="navlabel">Live Log</span></button>
+  <button type="button" class="navitem" data-nav="review"><span class="navicon">✎</span><span class="navlabel">Review</span></button>
+  <button type="button" class="navitem" data-nav="chat"><span class="navicon">◐</span><span class="navlabel">Chat</span></button>
+  <button type="button" class="navitem" data-nav="downloads"><span class="navicon">↓</span><span class="navlabel">Downloads</span></button>
+  <button type="button" class="navitem" data-nav="settings"><span class="navicon">⚙</span><span class="navlabel">Settings &amp; Access</span></button>
+  <button type="button" class="navitem" data-nav="help"><span class="navicon">?</span><span class="navlabel">Help</span></button>
+ </nav>
+ <div class="sidefoot">Runs locally on this Mac.<br>Same Wi-Fi access in Settings.</div>
+</aside>
+<div class="scrim" id="scrim"></div>
+<div class="content">
+ <div class="topbar"><button type="button" id="menuToggle" aria-label="Toggle menu">☰</button>
+  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
 <main>
-<section class="col">
- <div class="card"><h2>New book</h2><div class="stephead"><span class="step">1</span>Select PDF</div>
+<section class="view" id="view-dashboard" data-view="dashboard">
+ <div class="statgrid">
+  <div class="stat"><div class="staticon" aria-hidden="true">▤</div><span id="dashTotal">0</span><label>Total jobs</label></div>
+  <div class="stat"><div class="staticon" aria-hidden="true">▶</div><span id="dashRunning">0</span><label>Running</label></div>
+  <div class="stat"><div class="staticon" aria-hidden="true">✓</div><span id="dashDone">0</span><label>Done</label></div>
+  <div class="stat"><div class="staticon" aria-hidden="true">!</div><span id="dashFailed">0</span><label>Failed</label></div>
+ </div>
+ <div class="card"><h2>Selected job</h2><div id="dashSelected" class="muted">No job selected yet.</div>
+  <div class="row" style="margin-top:14px"><button type="button" data-go="new">＋ New Book</button>
+  <button type="button" class="secondary" data-go="log">View Live Log</button>
+  <button type="button" class="secondary" data-go="jobs">Open Books / Jobs</button>
+  <button type="button" class="secondary" data-go="downloads">Downloads</button></div></div>
+ <div class="card"><h2>Recent jobs</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+</section>
+<section class="view narrow" id="view-new" data-view="new" hidden>
+ <div class="card"><div class="stephead" style="margin-top:0"><span class="step">1</span>Select PDF</div>
   <div class="tabs"><button id="tabLocal" class="active">Local file</button>
   <button id="tabUrl">URL / archive.org</button></div>
   <div id="localPane"><label>PDF from this computer</label>
@@ -1922,21 +2047,23 @@ details.compact{margin:0 0 12px;background:var(--card);box-shadow:var(--shadow)}
     <button id="process" style="width:100%">Process PDF</button>
   <div id="uploadProgress" class="muted" style="margin-top:8px"></div>
  </div>
- <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
- <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button></details>
- <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
- <div id="accessInfo" class="muted">Checking…</div>
- <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate access code</button>
- <p class="muted">Open the address on a phone/tablet/laptop on the same Wi-Fi and enter the code once. Same Wi-Fi only — do not port-forward or share the code outside your home network. If macOS asks about incoming connections, click Allow.</p></details>
 </section>
-<section class="col">
- <div class="card"><h2>Books / jobs</h2><div id="jobs" class="muted">No jobs yet.</div></div>
- <div class="card"><h2>All progress</h2>
+<section class="view" id="view-jobs" data-view="jobs" hidden>
+ <div class="card"><div class="jobtools"><input id="jobSearch" type="search" placeholder="Search books / jobs…" aria-label="Search jobs">
+  <div class="filterchips" role="group" aria-label="Filter by status">
+   <button type="button" class="filterchip active" data-job-filter="all">All<span class="fcount" id="fcAll"></span></button>
+   <button type="button" class="filterchip" data-job-filter="running">Running<span class="fcount" id="fcRunning"></span></button>
+   <button type="button" class="filterchip" data-job-filter="done">Done<span class="fcount" id="fcDone"></span></button>
+   <button type="button" class="filterchip" data-job-filter="interrupted">Interrupted<span class="fcount" id="fcInterrupted"></span></button>
+   <button type="button" class="filterchip" data-job-filter="failed">Failed<span class="fcount" id="fcFailed"></span></button>
+  </div></div>
+  <div id="jobs" class="jobgrid">No jobs yet.</div></div>
+ <div class="card"><h2>Selected job progress</h2>
   <div id="jobTitle" class="muted">Select or start a job.</div>
   <div class="row" style="margin:12px 0"><div class="bar"><i id="progressFill" style="width:0%"></i></div>
   <strong id="progressText" style="flex:0 0 58px;text-align:right">0%</strong></div>
   <div id="detail"></div><div id="stages" class="stages"></div>
-  <div id="stats" class="muted"></div><div id="downloads" style="margin:12px 0"></div>
+  <div id="stats" class="muted"></div>
   <div class="row"><button class="secondary" id="resume" disabled>Resume</button>
   <button class="secondary" id="delete" disabled>Delete job</button></div>
   <details class="advanced"><summary>Resume / process more pages — settings</summary>
@@ -2000,12 +2127,17 @@ details.compact{margin:0 0 12px;background:var(--card);box-shadow:var(--shadow)}
   <p class="muted">Already-processed pages and verses are reused from checkpoints, even if you switch the model here; only new or unfinished work uses the settings above. Changing OCR/model/image settings redoes only the affected checkpoints. The Word/PDF and chat are rebuilt for the combined page selection.</p>
    </details>
  </div>
- <div class="tabs" role="tablist"><button type="button" class="active" data-tab="log">Live log</button><button type="button" data-tab="review">Review</button><button type="button" data-tab="chat">Chat</button></div>
- <div class="panel" id="panel-log"><div class="card"><h2>Live log</h2><div id="log">Waiting for a job…</div></div></div>
- <div class="panel" id="panel-review" hidden><div class="card"><h2>Human review — processed verses / paragraphs</h2><p class="muted">Edit any field, tick Reviewed, Save review, then Resume to rebuild Word/PDF with your edits. Draft checkpoints are not overwritten.</p>
+</section>
+<section class="view" id="view-log" data-view="log" hidden>
+ <div class="panel" id="panel-log"><div class="card"><div class="muted selectedJobLabel" style="margin-bottom:10px">No job selected</div><div id="log">Waiting for a job…</div></div></div>
+</section>
+<section class="view" id="view-review" data-view="review" hidden>
+ <div class="panel" id="panel-review"><div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted">Edit any field, tick Reviewed, Save review, then Resume to rebuild Word/PDF with your edits. Draft checkpoints are not overwritten.</p>
   <input id="verseSearch" placeholder="Search verses/paragraphs, meanings, page… (type a flag e.g. placeholder)">
   <div id="verses" class="muted" style="margin-top:10px">Verses appear after processing.</div></div></div>
- <div class="panel" id="panel-chat" hidden><div class="card"><h2>Chat with the processed file</h2>
+</section>
+<section class="view narrow" id="view-chat" data-view="chat" hidden>
+ <div class="panel" id="panel-chat"><div class="card"><div class="muted selectedJobLabel" style="margin-bottom:10px">No job selected</div>
  <div id="chat"><div class="msg assistant">Process a PDF first. Then ask me about its verses/paragraphs, meanings, chapters or pages. Answers use only the processed file and show sources.</div></div>
  <label>Your question</label>
  <textarea id="question" rows="3" placeholder="ఈ శ్లోకం తాత్పర్యం ఏమిటి? / What does chapter 3 verse 5 mean?"></textarea>
@@ -2013,9 +2145,75 @@ details.compact{margin:0 0 12px;background:var(--card);box-shadow:var(--shadow)}
  <div id="chatStatus" class="muted" style="margin-top:8px"></div>
 </div></div>
 </section>
+<section class="view" id="view-downloads" data-view="downloads" hidden>
+ <div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted" style="margin-top:6px">Telugu PDF, Word document, report and source files appear here when available.</p>
+ <div id="downloads" style="margin:12px 0"><span class="muted">No downloads yet — select or process a job.</span></div></div>
+</section>
+<section class="view" id="view-settings" data-view="settings" hidden>
+ <div class="card"><h2>Defaults for new books</h2>
+  <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main. Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
+ <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
+ <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button></details>
+ <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
+ <div id="accessInfo" class="muted">Checking…</div>
+ <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate access code</button>
+ <p class="muted">Open the address on a phone/tablet/laptop on the same Wi-Fi and enter the code once. Same Wi-Fi only — do not port-forward or share the code outside your home network. If macOS asks about incoming connections, click Allow.</p></details>
+</section>
+<section class="view" id="view-help" data-view="help" hidden>
+ <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
+  <li>Open <b>New Book</b> and select a PDF from this computer, or paste a PDF / archive.org URL.</li>
+  <li>Choose <b>Source language</b>: Sanskrit (verses with pratipadartha, tatparyam, vivaranam), Hindi or English (paragraph-wise Telugu translation).</li>
+  <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode. Blank Pages means the full book.</li>
+  <li>Check model and workers, then click <b>Process PDF</b>.</li>
+  <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
+  <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
+  <li>Get the finished PDF/Word from <b>Downloads</b>, and ask questions about the processed file in <b>Chat</b>.</li></ol></div>
+ <div class="card"><h2>Monitor from phone or another device</h2>
+  <p class="muted">Open <b>Settings &amp; Access</b> on this Mac, note the address and access code, then open that address on a device on the same Wi-Fi and enter the code once. Same Wi-Fi only — do not port-forward. If the Mac sleeps, the page is unreachable until it wakes.</p></div>
+ <div class="card"><h2>Good to know</h2><p class="muted">Processing is fully local; meanings are machine drafts. Already-processed pages/verses are reused from checkpoints on Resume. Sample a few pages and approve quality before a full book.</p></div>
+</section>
 </main>
+</div>
+<nav class="bottomnav" aria-label="Quick menu">
+<button type="button" data-go="dashboard"><span class="bicon">▦</span>Home</button>
+<button type="button" data-go="new"><span class="bicon">＋</span>New</button>
+<button type="button" data-go="jobs"><span class="bicon">▤</span>Jobs</button>
+<button type="button" data-go="log"><span class="bicon">☰</span>Log</button>
+<button type="button" data-go="chat"><span class="bicon">◐</span>Chat</button>
+</nav>
+</div>
+</div>
 <script>
-const $=id=>document.getElementById(id);let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],moreModelJob=null;
+const $=id=>document.getElementById(id);
+const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'Books / Jobs',log:'Live Log',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Hindi · English → Telugu book',new:'Select a PDF, choose language and settings, then Process PDF',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+function showView(name){if(!VIEWS.includes(name))name='dashboard';
+document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
+document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
+$('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
+if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
+if(name==='log')$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
+document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
+document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
+window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
+$('menuToggle').onclick=()=>{if(window.innerWidth<=900)document.body.classList.toggle('nav-open');else document.body.classList.toggle('nav-collapsed')};
+$('scrim').onclick=()=>document.body.classList.remove('nav-open');
+function badge(st){const k=['queued','running','downloading','done','failed','error','interrupted'].includes(st)?st:'idle';return `<span class="badge ${k}">${esc(st||'idle')}</span>`}
+function jobCard(j,go){const p=Math.round(j.progress||0);const o=j.options||{};const model=o.model||'';
+const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span class="chip ${cls||''}"${title?` title="${esc(title)}"`:''}>${esc(t)}</span>`:'';
+return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
+<div class="jobhead"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>${badge(j.status)}</div>
+<div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
+<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip('pages '+(o.pages||'full book'))}${chip('workers '+(o.workers||4))}${chip(model,'model',model)}</div></div>`}
+function renderDashboard(){const running=jobs.filter(j=>['queued','running','downloading'].includes(j.status)).length;
+$('dashTotal').textContent=jobs.length;$('dashRunning').textContent=running;
+$('dashDone').textContent=jobs.filter(j=>j.status==='done').length;
+$('dashFailed').textContent=jobs.filter(j=>['failed','error','interrupted'].includes(j.status)).length;
+const sel=jobs.find(j=>j.id===selected);
+$('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> · ${esc(sel.status)} · ${esc(sel.stage)} · ${Math.round(sel.progress||0)}%${sel.detail?' · '+esc(sel.detail):''}`:'No job selected yet.';
+$('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
+let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],moreModelJob=null,jobFilter='all',jobQuery='';
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
 const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'stabilityai/stable-diffusion-xl-base-1.0',image_size:'1024',image_style:'traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false};
@@ -2033,21 +2231,41 @@ $('refreshHealth').onclick=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
 $('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',hindi:'hin',english:'eng'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
+function jobMatches(j){const st=j.status;
+if(jobFilter==='running'&&!['queued','running','downloading'].includes(st))return false;
+if(jobFilter==='done'&&st!=='done')return false;
+if(jobFilter==='interrupted'&&st!=='interrupted')return false;
+if(jobFilter==='failed'&&!['failed','error'].includes(st))return false;
+if(jobQuery){const o=j.options||{};const hay=(j.title+' '+st+' '+j.stage+' '+(o.model||'')+' '+(o.source_language||'')).toLowerCase();
+if(!hay.includes(jobQuery))return false}
+return true}
+function renderJobs(){const counts={all:jobs.length,
+running:jobs.filter(j=>['queued','running','downloading'].includes(j.status)).length,
+done:jobs.filter(j=>j.status==='done').length,
+interrupted:jobs.filter(j=>j.status==='interrupted').length,
+failed:jobs.filter(j=>['failed','error'].includes(j.status)).length};
+$('fcAll').textContent=counts.all;$('fcRunning').textContent=counts.running;$('fcDone').textContent=counts.done;
+$('fcInterrupted').textContent=counts.interrupted;$('fcFailed').textContent=counts.failed;
+document.querySelectorAll('[data-job-filter]').forEach(b=>b.classList.toggle('active',b.dataset.jobFilter===jobFilter));
+const list=jobs.filter(jobMatches);
+$('jobs').innerHTML=list.length?list.map(j=>jobCard(j,false)).join(''):
+(jobs.length?'<div class="empty">No jobs match this search / filter.</div>':'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>')}
+document.querySelectorAll('[data-job-filter]').forEach(b=>b.onclick=()=>{jobFilter=b.dataset.jobFilter;renderJobs()});
+$('jobSearch').oninput=e=>{jobQuery=e.target.value.trim().toLowerCase();renderJobs()};
 async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
-populateModels(d.models||[],d.default_model);
-$('jobs').innerHTML=jobs.length?jobs.map(j=>`<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')">
-<b>${esc(j.title)}</b><br><span class="muted">${esc(j.status)} · ${esc(j.stage)} · ${Math.round(j.progress||0)}% · ${esc(j.options.model||'')} · ${esc(j.options.source_language||'sanskrit')} · pages ${esc(j.options.pages||'full book')} · workers ${esc(j.options.workers||4)}</span></div>`).join(''):'No jobs yet.';
+populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length)selectJob(jobs[0].id)}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();connectEvents(id);loadJobs()};
-function renderJob(j){if(!j)return;$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
+function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
-$('detail').innerHTML=`<span class="pill">${esc(j.status)}</span><span class="pill">${esc(j.stage)}</span> ${esc(j.detail||'')}`+
+const tp=$('topJobPill');tp.style.display='flex';tp.innerHTML=badge(j.status)+`<span>${esc(j.title)} · ${Math.round(j.progress||0)}%</span>`;
+$('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span> ${esc(j.detail||'')}`+
 (j.error?`<div class="bad">${esc(j.error)}</div>`:'');
 const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused, ${r.images_skipped} skipped`:'';
-$('downloads').innerHTML=(j.downloads||[]).map(d=>`<div><a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">⬇ ${esc(d.label)}</a> <span class="muted">${fmtSize(d.size)}</span></div>`).join('');
+$('downloads').innerHTML=(j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span aria-hidden="true">⬇</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>';
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
@@ -2068,14 +2286,14 @@ async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/$
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=(f.source_text||f.translation);const fields=prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'No processed verses/paragraphs yet.'}
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=(f.source_text||f.translation);const fields=prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
 $('process').onclick=()=>{const o=options();$('process').disabled=true;
 if(mode==='url'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({...o,url:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
-if(!r.ok)throw Error(d.error);await loadJobs(d.job.id)}).catch(e=>alert(e.message)).finally(()=>$('process').disabled=false);return}
+if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);showView('log')}).catch(e=>alert(e.message)).finally(()=>$('process').disabled=false);return}
 const file=$('pdfFile').files[0];if(!file){alert('Choose a local PDF first');$('process').disabled=false;return}
 const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
@@ -2083,7 +2301,7 @@ xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 `Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
 xhr.onload=async()=>{const d=JSON.parse(xhr.responseText);$('process').disabled=false;
 if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Upload complete.';
-await loadJobs(d.job.id)};xhr.onerror=()=>{$('process').disabled=false;alert('Upload failed')};xhr.send(fd)};
+await loadJobs(d.job.id);showView('log')};xhr.onerror=()=>{$('process').disabled=false;alert('Upload failed')};xhr.send(fd)};
 function renderChat(list){if(!list||!list.length)return;$('chat').innerHTML=list.map(m=>
 `<div class="msg ${m.role}">${esc(m.content)}${m.sources?`<div class="sources">Sources: ${m.sources.map(s=>esc(s.label)).join(' · ')}</div>`:''}</div>`).join('');
 $('chat').scrollTop=$('chat').scrollHeight}
@@ -2097,12 +2315,12 @@ $('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 $('resume').onclick=async()=>{const options=collectOptions('more');if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
 const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});
-const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;selectJob(selected)};
+const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;selectJob(selected);showView('log')};
 $('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const options=collectOptions('more');
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${options.model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({pages,options})});const d=await r.json();if(!r.ok){alert(d.error);return}
-$('morePages').value='';moreModelJob=null;selectJob(selected)};
+$('morePages').value='';moreModelJob=null;selectJob(selected);showView('log')};
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
 await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;loadJobs()};
 async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();
@@ -2110,7 +2328,7 @@ if(!d.local||!d.code)return;$('accessCard').hidden=false;
 $('accessInfo').innerHTML=(d.urls.length?d.urls.map(u=>`<div><a href="${esc(u)}">${esc(u)}</a></div>`).join(''):'<div>No LAN address found — check Wi-Fi.</div>')+`<div style="margin-top:8px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b></div>`}catch(e){}}
 $('regenCode').onclick=async()=>{if(!confirm('Regenerate access code? Other devices must enter the new code.'))return;
 await fetch('/api/access/regenerate',{method:'POST'});loadAccess()};
-document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x===b));['log','review','chat'].forEach(t=>$('panel-'+t).hidden=t!==b.dataset.tab)});
+showView(location.hash.slice(1)||'dashboard');
 health();loadJobs();loadAccess();
 </script></body></html>
 """

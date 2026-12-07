@@ -177,7 +177,7 @@ class WebIntegrationTests(unittest.TestCase):
                 with urllib.request.urlopen(base + "/") as resp:
                     html = resp.read().decode("utf-8")
                 self.assertIn("Chat with the processed file", html)
-                self.assertIn("All progress", html)
+                self.assertIn("Selected job progress", html)
                 self.assertIn("Local model (new jobs only)", html)
                 self.assertIn("Model for resume / new / unfinished pages", html)
                 self.assertIn("Parallel workers", html)

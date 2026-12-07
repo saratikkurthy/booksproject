@@ -5,6 +5,9 @@ Prompt version 5 follows the Muse Varuna Purana book pattern: original
 Devanagari and Telugu lipi, pratipadartha, tatparyam, context-aware
 vivaranam, short bhavam, and an honesty note only for doubtful readings.
 
+Prompt version 16 adds bundled offline glossary hints (common function
+words/pronouns/verbs) to pratipadartha, tatparyam and review prompts.
+
 Prompt version 11 adds measurable quality gates: verse correction returns
 token edits only (unchanged words cannot regress), pratipadartha entries
 carry source-token indexes so coverage can be verified, and tatparyam /
@@ -128,7 +131,8 @@ Verse:
 
 
 def pratipadartha(verse_devanagari: str, verse_telugu: str = "",
-                  retry_feedback: str = "", parser_hints: str = "") -> tuple[str, str]:
+                  retry_feedback: str = "", parser_hints: str = "",
+                  glossary_hints: str = "") -> tuple[str, str]:
     # verse_telugu is accepted for call-site compatibility but intentionally
     # not sent: repeating the verse in a second script costs prompt tokens.
     tokens = source_tokens(verse_devanagari)
@@ -141,6 +145,10 @@ Numbered source tokens:
 {numbered}
 Local Sanskrit parser split hints (advisory; reject a wrong split):
 {parser_hints or "none"}
+Bundled glossary hints for common words (advisory; reject a gloss that
+does not fit this verse's grammar/context, and preserve negation,
+pronoun person/case and verb person/tense exactly):
+{glossary_hints or "none"}
 
 Rules:
 - Every numbered token must appear at least once, in increasing token
@@ -171,6 +179,7 @@ def tatparyam(
     context: str = "",
     retry_feedback: str = "",
     parser_hints: str = "",
+    glossary_hints: str = "",
 ) -> tuple[str, str]:
     # Compatibility: older callers passed (devanagari, telugu, meanings).
     # Only Devanagari + meanings + same-book context are sent to the model.
@@ -180,6 +189,10 @@ Verse (Devanagari): {verse_devanagari}
 Word meanings: {pratipadartha_text}
 Local Sanskrit parser split hints (advisory; reject a wrong split):
 {parser_hints or "none"}
+Bundled glossary hints for common words (advisory; reject a gloss that
+does not fit this verse's grammar/context, and preserve negation,
+pronoun person/case and verb person/tense exactly):
+{glossary_hints or "none"}
 Same-book context (speaker/chapter/neighbours, for syntax only):
 {context or "No neighbouring context available."}
 
@@ -295,7 +308,8 @@ Rules:
 
 def review_fields(verse_devanagari: str, pratipadartha_text: str,
                   tatparyam_text: str, vivaranam_text: str,
-                  bhavam_text: str, context: str = "", parser_hints: str = "") -> tuple[str, str]:
+                  bhavam_text: str, context: str = "", parser_hints: str = "",
+                  glossary_hints: str = "") -> tuple[str, str]:
     return SYSTEM, f"""You are a strict Sanskrit/Hindi-to-Telugu editor. Review
 the draft fields against the source verse and return corrected fields.
 
@@ -304,6 +318,10 @@ Context from this book only:
 {context or "No neighbouring context available."}
 Local Sanskrit parser split hints (advisory; reject a wrong split):
 {parser_hints or "none"}
+Bundled glossary hints for common words (advisory; reject a gloss that
+does not fit this verse's grammar/context, and preserve negation,
+pronoun person/case and verb person/tense exactly):
+{glossary_hints or "none"}
 
 Draft pratipadartha: {pratipadartha_text}
 Draft tatparyam: {tatparyam_text}

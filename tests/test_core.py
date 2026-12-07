@@ -145,6 +145,76 @@ class SegmentationTests(unittest.TestCase):
         self.assertEqual(verses[2].speaker_devanagari, "नारद उवाच")
         self.assertEqual(chapters[0].subtitle_devanagari, "शान्तिकथनं")
 
+    def test_numbered_book_fragments_speaker_colophon_exact_count(self):
+        # Synthetic numbered book: invocation, a speaker heading in the
+        # middle of verse 2, an embedded printed number (३ति), a merged
+        # speaker token, a trailing half-verse fragment and a merged
+        # colophon must not inflate the count; an unnumbered full verse
+        # filling a printed-number gap in chapter 2 is kept as verse 3.
+        text = (
+            "॥ श्रीगणेशाय नमः ॥\n"
+            "प्रथमोऽध्यायः\n"
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः\n"
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय १\n"
+            "एतं मे संशयं कृष्ण छेत्तुमर्हस्यशेषतः\n"
+            "नारद उवाच\n"
+            "त्वदन्यः संशयस्यास्य छेत्ता न ह्युपपद्यते २\n"
+            "बहूनि मे व्यतीतानि जन्मानि तव चार्जुन\n"
+            "तान्यहं वेद सर्वाणि न त्वं वेत्थ परन्तप ३ति\n"
+            "श्रीसत्युवाच\n"
+            "अजोऽपि सन्नव्ययात्मा भूतानामीश्वरोऽपि सन्\n"
+            "प्रकृतिं स्वामधिष्ठाय सम्भवाम्यात्ममायया ४\n"
+            "यदा यदा हि धर्मस्य ग्लानिर्भवति भारत\n"
+            "अभ्युत्थानमधर्मस्य तदात्मानं सृजाम्यहम् ५\n"
+            "परित्राणाय साधूनां विनाशाय च दुष्कृताम्\n"
+            "इतयुपपुराणेवारुणेकालहरणंनाम प्रथमोऽध्यायः\n"
+            "द्वितीयोऽध्यायः\n"
+            "कर्मण्येवाधिकारस्ते मा फलेषु कदाचन\n"
+            "मा कर्मफलहेतुर्भूर्मा ते सङ्गोऽस्त्वकर्मणि १\n"
+            "योगस्थः कुरु कर्माणि सङ्गं त्यक्त्वा धनञ्जय\n"
+            "सिद्ध्यसिद्ध्योः समो भूत्वा समत्वं योग उच्यते २\n"
+            "बुद्धियुक्तो जहातीह उभे सुकृतदुष्कृते\n"
+            "तस्माद्योगाय युज्यस्व योगः कर्मसु कौशलम्\n"
+            "दूरेण ह्यवरं कर्म बुद्धियोगाद्धनञ्जय\n"
+            "बुद्धौ शरणमन्विच्छ कृपणाः फलहेतवः ४\n"
+            "न हि कश्चित्क्षणमपि जातु तिष्ठत्यकर्मकृत्\n"
+            "कार्यते ह्यवशः कर्म सर्वः प्रकृतिजैर्गुणैः ५\n"
+            "इति श्रीकठोपनिषदि शान्तिकथनं द्वितीयोऽध्यायः\n")
+        chapters, verses = segment_pages([(1, text)])
+        self.assertEqual(len(chapters), 2)
+        self.assertEqual(
+            [sum(1 for v in verses if v.chapter_index == c.index)
+             for c in chapters], [5, 5])
+        self.assertEqual([v.number for v in verses],
+                         ["1", "2", "3", "4", "5", "1", "2", "3", "4", "5"])
+        self.assertEqual(chapters[0].invocation_devanagari, "श्रीगणेशाय नमः")
+        self.assertEqual(chapters[0].subtitle_devanagari, "कालहरणं")
+        self.assertEqual(chapters[1].subtitle_devanagari, "शान्तिकथनं")
+        # Verse 2 contains both halves around the speaker heading.
+        self.assertIn("एतं मे संशयं", verses[1].devanagari)
+        self.assertIn("त्वदन्यः", verses[1].devanagari)
+        self.assertEqual(verses[1].speaker_devanagari, "नारद उवाच")
+        # Embedded printed digits are removed from verse 3's text.
+        self.assertNotIn("३", verses[2].devanagari)
+        # Merged speaker token is a speaker, not verse text.
+        self.assertEqual(verses[3].speaker_devanagari, "श्रीसत्युवाच")
+        self.assertNotIn("श्रीसत्युवाच", verses[3].devanagari)
+        # Trailing half-verse fragment merged into verse 5.
+        self.assertIn("परित्राणाय", verses[4].devanagari)
+        self.assertTrue(all("इतयुपपुराणे" not in v.devanagari
+                            for v in verses))
+
+    def test_unnumbered_book_behaviour_preserved(self):
+        # No printed numbers: short verses are not merged away.
+        text = (
+            "प्रथमोऽध्यायः\n"
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥\n"
+            "एतं मे संशयं कृष्ण छेत्तुमर्हस्यशेषतः ।\n"
+            "त्वदन्यः संशयस्यास्य छेत्ता न ह्युपपद्यते ॥\n")
+        _chapters, verses = segment_pages([(1, text)])
+        self.assertEqual(len(verses), 2)
+
     def test_one_unreadable_line_does_not_swallow_readable_commentary(self):
         text = (
             "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
@@ -1144,6 +1214,31 @@ class ParserGroundingTests(unittest.TestCase):
             "पञ्चाक्षरजपासक्ताः", parser_hints="x -> y + z")
         self.assertIn("advisory; reject a wrong split", prompt)
         self.assertIn("x -> y + z", prompt)
+
+
+class GlossaryGroundingTests(unittest.TestCase):
+    def test_glossary_hints_match_function_words_only(self):
+        from telugu_book.glossary import glossary_hints
+        hints = glossary_hints("अहम् एव न जानाति तत्पदम् च")
+        self.assertIn("अहम् ≈ నేను", hints)
+        self.assertIn("न ≈ కాదు/లేదు", hints)
+        self.assertIn("च ≈ మరియు", hints)
+        # No stem-prefix false hint inside a compound.
+        self.assertNotIn("तत्पदम्", hints)
+        self.assertEqual(glossary_hints("पञ्चाक्षरजपासक्ताः"), "")
+
+    def test_glossary_hints_are_advisory_in_prompts(self):
+        from telugu_book import prompts
+        for _system, prompt in (
+                prompts.pratipadartha(
+                    "अहम् एव", glossary_hints="अहम् ≈ నేను"),
+                prompts.tatparyam(
+                    "अहम् एव", "", "", glossary_hints="अहम् ≈ నేను"),
+                prompts.review_fields(
+                    "अहम् एव", "", "", "", "",
+                    glossary_hints="अहम् ≈ నేను")):
+            self.assertIn("Bundled glossary hints", prompt)
+            self.assertIn("अहम् ≈ నేను", prompt)
 
 
 class QualityFlagTests(unittest.TestCase):

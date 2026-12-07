@@ -320,7 +320,7 @@ remembers your last choice and otherwise defaults to
 `qwen3:32b-q4_K_M` when installed.
 
 
-Prompt version 15 adds optional local Sanskrit parser grounding: install `sanskrit-parser` (in requirements.txt) and long-token sandhi/compound split hints are supplied to pratipadartha, tatparyam and quality review as advisory hints. If unavailable, generation continues without hints.
+Prompt version 15 adds optional local Sanskrit parser grounding: install `sanskrit-parser` (in requirements.txt) and long-token sandhi/compound split hints are supplied to pratipadartha, tatparyam and quality review as advisory hints. If unavailable, generation continues without hints. Prompt version 16 adds a small bundled offline Sanskrit glossary (common function words, pronouns, particles and frequent verb/noun forms with Telugu glosses) supplied as advisory hints to the same prompts, so negation, pronoun person/case and verb forms are grounded without any cloud dictionary. Printed verse numbers, when present and sequential, now govern segmentation: unnumbered half-verse fragments (including a speaker heading falling mid-verse) merge into the following numbered verse instead of inflating the verse count, and invocation/colophon lines are never counted as verses.
 
 
 Human review workflow: in the web UI, open a processed verse/paragraph, edit its fields (Devanagari/Telugu/pratipadartha/tatparyam/vivaranam/bhavam/note for Sanskrit; original paragraph/Telugu translation/note for Hindi/English), tick Reviewed, Save review, then Resume to rebuild Word/PDF. Edits are stored in `output/review-overrides.json` and applied over draft checkpoints without overwriting them.
