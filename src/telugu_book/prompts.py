@@ -19,20 +19,38 @@ SYSTEM = (
     "text; mark unreadable source plainly."
 )
 
+_LANGUAGE_NAMES = {
+    "sanskrit": "Sanskrit/Hindi Devanagari",
+    "hindi": "Hindi Devanagari",
+    "english": "English",
+}
 
-def ocr_correction_edits(numbered_lines: str) -> tuple[str, str]:
+
+def _system_for(source_language: str) -> str:
+    if source_language == "english":
+        return ("Faithful English-to-Telugu translator. Never invent or "
+                "borrow text; mark unreadable source plainly.")
+    if source_language == "hindi":
+        return ("Faithful Hindi-to-Telugu translator. Never invent or "
+                "borrow text; mark unreadable source plainly.")
+    return SYSTEM
+
+
+def ocr_correction_edits(numbered_lines: str,
+                         source_language: str = "sanskrit") -> tuple[str, str]:
     """Ask for line edits only, so unchanged OCR is not regenerated."""
-    return SYSTEM, f"""Correct OCR errors in these numbered Devanagari lines.
+    language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
+    return _system_for(source_language), f"""Correct OCR errors in these numbered {language} lines.
 
 Rules:
 - Fix broken conjuncts, wrong characters and obvious OCR mistakes only.
 - Return ONLY JSON: {{"edits": [[line_number, "complete corrected line"]]}}
 - Include only changed lines; omit unchanged lines.
 - Do not translate, summarise, shorten, add, remove, merge, split or
-  reorder lines. Preserve danda marks (। ॥), verse numbers and headings.
-- Keep imperfect Devanagari as-is rather than deleting it. Use exactly
+  reorder lines. Preserve punctuation, numbers and headings.
+- Keep imperfect text as-is rather than deleting it. Use exactly
   [verse text not readable in source] ONLY for a line with no readable
-  Devanagari words at all.
+  words at all.
 - Preserve a doubtful printed reading exactly; do not silently emend it.
 - Remove running headers, footers and printed page numbers only.
 - If nothing needs correction, return {{"edits": []}}.
@@ -41,20 +59,22 @@ Lines:
 {numbered_lines}"""
 
 
-def ocr_correction(raw_page_text: str) -> tuple[str, str]:
+def ocr_correction(raw_page_text: str,
+                   source_language: str = "sanskrit") -> tuple[str, str]:
     """Full-page correction fallback if line-edit JSON is unusable."""
-    return SYSTEM, f"""Correct OCR errors in this Devanagari page text.
+    language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
+    return _system_for(source_language), f"""Correct OCR errors in this {language} page text.
 
 Rules:
 - Fix broken conjuncts, wrong characters and obvious OCR mistakes only.
-- Preserve every line, line breaks, danda marks (। ॥), verse numbers and headings.
+- Preserve every line, line breaks, punctuation, numbers and headings.
 - Do not translate, summarise, shorten, add, remove or reorder text.
-- Keep imperfect Devanagari as-is rather than deleting it. Use exactly
+- Keep imperfect text as-is rather than deleting it. Use exactly
   [verse text not readable in source] ONLY for a line with no readable
-  Devanagari words at all.
+  words at all.
 - Preserve a doubtful printed reading exactly; do not silently emend it.
 - Remove running headers, footers and printed page numbers only.
-- Output only the corrected Devanagari text, nothing else.
+- Output only the corrected text, nothing else.
 
 OCR text:
 {raw_page_text}"""
@@ -307,7 +327,33 @@ Output ONLY valid JSON:
 def book_introduction(title: str, chapter_summary: str,
                       opening: str, closing: str,
                       source_note: str = "",
-                      scope: str = "full book") -> tuple[str, str]:
+                      scope: str = "full book",
+                      source_language: str = "sanskrit") -> tuple[str, str]:
+    if source_language in {"hindi", "english"}:
+        language = "Hindi" if source_language == "hindi" else "English"
+        return _system_for(source_language), f"""Write a book introduction (పుస్తక పరిచయం) in clear Telugu.
+
+Book title: {title}
+Source language: {language}
+Processed scope: {scope}
+Chapters and paragraph counts in the processed scope:
+{chapter_summary}
+Opening Telugu translation: {opening}
+Closing Telugu translation: {closing}
+Source note supplied by user: {source_note or "not supplied"}
+
+Rules:
+- Three or four short paragraphs.
+- Explain the subject/story frame from the supplied opening/closing only,
+  and say plainly that this is a paragraph-by-paragraph Telugu translation
+  of the {language} source, prepared locally as a draft.
+- State chapter/paragraph totals only for the processed scope above. If
+  the scope is a selected portion/sample, say so plainly and never present
+  its counts as the whole book's totals.
+- Say unreadable source passages are marked in place, never filled in
+  from another edition or by guesswork.
+- Do not invent author/source facts beyond the supplied source note.
+- Output only Telugu introduction paragraphs, no heading."""
     return SYSTEM, f"""Write a book introduction (పుస్తక పరిచయం) in clear Telugu.
 
 Book title: {title}
@@ -332,11 +378,70 @@ Rules:
 - Output only Telugu introduction paragraphs, no heading."""
 
 
-def cover_prompt(title: str, introduction: str) -> tuple[str, str]:
-    return SYSTEM, f"""Describe one vertical book-cover scene for this book.
+def cover_prompt(title: str, introduction: str,
+                 source_language: str = "sanskrit") -> tuple[str, str]:
+    subject = ("central figure or subject" if source_language in
+               {"hindi", "english"} else "central sacred figure or subject")
+    return _system_for(source_language), f"""Describe one vertical book-cover scene for this book.
 
 Title: {title}
 Introduction: {introduction[:1200]}
 
-Output ONLY one English sentence naming the central sacred figure or
-subject, setting, action and mood. No text or letters in the scene."""
+Output ONLY one English sentence naming the {subject}, setting, action
+and mood. No text or letters in the scene."""
+
+
+def translate_paragraph(source_text: str, source_language: str,
+                        context: str = "",
+                        retry_feedback: str = "") -> tuple[str, str]:
+    """Faithful paragraph translation for Hindi/English prose books."""
+    language = "Hindi" if source_language == "hindi" else "English"
+    return _system_for(source_language), f"""Translate this {language} paragraph into Telugu.
+
+Same-book context (neighbouring paragraphs, for pronouns/names only;
+do not translate the context):
+{context or "No neighbouring context available."}
+
+Paragraph to translate:
+{source_text}
+
+Rules:
+- Faithful, complete translation: preserve meaning, person, tense,
+  negation, questions, dialogue, names, numbers and emphasis. Do not
+  summarise, shorten, explain, add commentary or omit sentences.
+- Natural, clear Telugu prose in the same paragraph shape. Keep proper
+  names recognisable in Telugu lipi; keep numbers/dates accurate.
+- Output ONLY the Telugu translation, with no heading, label, quotes
+  around the whole paragraph, or original-language text.
+{retry_feedback}"""
+
+
+def review_translation(source_text: str, draft: str, source_language: str,
+                       context: str = "") -> tuple[str, str]:
+    language = "Hindi" if source_language == "hindi" else "English"
+    return _system_for(source_language), f"""You are a strict {language}-to-Telugu editor.
+Compare the draft Telugu translation with the source paragraph and return
+a corrected complete Telugu translation.
+
+Same-book context (for pronouns/names only):
+{context or "No neighbouring context available."}
+
+Source paragraph:
+{source_text}
+
+Draft Telugu translation:
+{draft}
+
+Fix mistranslations, omissions, additions, wrong names/numbers, negation
+or question errors, and unnatural Telugu. Keep correct parts. Do not
+summarise or add commentary. Output ONLY the corrected Telugu translation."""
+
+
+def translate_heading(heading: str, source_language: str) -> tuple[str, str]:
+    language = "Hindi" if source_language == "hindi" else "English"
+    return _system_for(source_language), f"""Translate this {language} chapter heading into Telugu.
+
+Heading: {heading}
+
+Output ONLY the short Telugu heading, with no label or explanation.
+Keep any chapter number accurate."""

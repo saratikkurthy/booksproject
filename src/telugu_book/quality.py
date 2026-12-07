@@ -40,6 +40,25 @@ def quality_flags(verse: Verse) -> list[str]:
 
     if verse.is_unreadable:
         return ["unreadable source"]
+    if verse.kind == "paragraph" or verse.source_language in {"hindi", "english"}:
+        # Prose mode has no verse fields to miss; only the translation
+        # itself (and damaged Hindi source) can be flagged.
+        if verse.source_language == "hindi" and extraction_damage(
+                verse.source_text or verse.devanagari):
+            add("source extraction damage")
+        if verse.status == "failed":
+            add("generation failed")
+        translation = verse.translation or verse.telugu
+        if not translation:
+            add("missing translation")
+        else:
+            if PLACEHOLDER in translation:
+                add("placeholder meaning")
+            if not contains_telugu(translation):
+                add("translation not Telugu")
+        if verse.note:
+            add("doubtful reading note")
+        return flags
     if extraction_damage(verse.devanagari):
         add("source extraction damage")
     if verse.status == "failed":

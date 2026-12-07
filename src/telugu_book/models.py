@@ -33,6 +33,11 @@ class Chapter:
     invocation_telugu: str = ""
     colophon_devanagari: str = ""
     colophon_telugu: str = ""
+    # Prose modes: original heading and its Telugu translation. The
+    # title_devanagari/title_telugu fields mirror these for compatibility
+    # with existing checkpoints, TOC code and the web UI.
+    title_source: str = ""
+    title_translation: str = ""
 
     @property
     def bookmark(self) -> str:
@@ -55,6 +60,12 @@ class Verse:
     number: str  # as printed in source if found, else sequential
     devanagari: str
     telugu: str = ""
+    # Prose modes (Hindi/English): original paragraph and faithful Telugu
+    # translation. devanagari/telugu mirror these so checkpoints, chat and
+    # human review keep working; the book body shows translation only.
+    source_text: str = ""
+    translation: str = ""
+    source_language: str = "sanskrit"
     pratipadartha: list[WordMeaning] = field(default_factory=list)
     tatparyam: str = ""
     summary: str = ""
@@ -66,7 +77,7 @@ class Verse:
     image_caption: str = ""
     image_prompt: str = ""
     source_page: int | None = None
-    kind: str = "verse"  # verse | prose | unreadable
+    kind: str = "verse"  # verse | prose | paragraph | unreadable
     status: str = "pending"  # pending | done | failed | unreadable
     error: str = ""
     generation_fingerprint: str = ""
@@ -78,7 +89,9 @@ class Verse:
 
     @property
     def is_unreadable(self) -> bool:
-        return self.kind == "unreadable" or self.devanagari.strip() == UNREADABLE
+        return (self.kind == "unreadable"
+                or self.devanagari.strip() == UNREADABLE
+                or self.source_text.strip() == UNREADABLE)
 
     def to_dict(self) -> dict:
         data = asdict(self)

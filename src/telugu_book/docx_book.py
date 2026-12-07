@@ -36,6 +36,12 @@ LBL_DRAFT = (
     "గమనిక: ఈ పుస్తకంలోని అర్థాలు, వివరణలు స్థానిక కంప్యూటర్ నమూనా "
     "తయారుచేసిన ముసాయిదా (draft). ప్రచురణకు ముందు పండితులచే సరిచూసుకోండి."
 )
+LBL_UNREADABLE_PROSE = "[మూలంలో ఈ భాగం చదవలేకపోయాము / text not readable in source]"
+LBL_FAILED_PROSE = "[ఈ భాగం అనువాదం తయారుకాలేదు — retry చేయండి / translation failed, please retry]"
+LBL_DRAFT_PROSE = (
+    "గమనిక: ఈ తెలుగు అనువాదం స్థానిక కంప్యూటర్ నమూనా తయారుచేసిన "
+    "ముసాయిదా (draft). ప్రచురణకు ముందు సరిచూసుకోండి."
+)
 _TELUGU_DIGITS = str.maketrans("0123456789", "౦౧౨౩౪౫౬౭౮౯")
 _ORDINALS = {
     1: "మొదటి", 2: "రెండో", 3: "మూడో", 4: "నాల్గో", 5: "ఐదో",
@@ -53,9 +59,27 @@ def chapter_ordinal(index: int) -> str:
     return _ORDINALS.get(index, f"{telugu_number(index)}వ")
 
 
-def chapter_label(chapter: Chapter, verses: list[Verse]) -> str:
+def chapter_label(chapter: Chapter, verses: list[Verse],
+                  source_language: str = "sanskrit") -> str:
     own = [v for v in verses if v.chapter_index == chapter.index]
     label = f"{chapter_ordinal(chapter.index)} అధ్యాయం"
+    if source_language in {"hindi", "english"}:
+        title = (chapter.title_translation or chapter.title_telugu or "").strip()
+        # Drop a leading "Chapter 1:" / "अध्याय १:" prefix; the ordinal
+        # already says it. A bare chapter heading adds nothing.
+        for separator in (":", "—", "–", "-"):
+            if separator in title:
+                prefix, suffix = title.split(separator, 1)
+                if len(prefix.split()) <= 4 and suffix.strip():
+                    title = suffix.strip()
+                break
+        if title and title.lower().split()[0] not in {
+                "chapter", "part", "book", "section", "अध्याय", "भाग",
+                "అధ్యాయం", "భాగం"}:
+            label += f" — {title}"
+        if own:
+            label += f" ({len(own)} పేరాలు)"
+        return label
     if chapter.subtitle_telugu:
         label += f" — {chapter.subtitle_telugu}"
     if own:
@@ -185,10 +209,16 @@ def build_docx(
     source_note: str = "",
     introduction: str = "",
     cover_image: str = "",
+    source_language: str = "sanskrit",
 ) -> Path:
     """Muse-style A4 book: cover, title page, introduction, TOC, then
     Devanagari + Telugu lipi + pratipadartha + tatparyam + vivaranam +
     bhavam (+ honesty note) for every verse, pictures at suitable scenes."""
+    # Defensive: never emit a TOC entry / blank heading for a chapter
+    # whose verses were cut by a page range or verse cap.
+    retained_chapters = {v.chapter_index for v in verses}
+    chapters = [c for c in chapters if c.index in retained_chapters]
+    prose = source_language in {"hindi", "english"}
     from docx import Document
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.enum.text import (
@@ -278,10 +308,12 @@ def build_docx(
             _set_run(p.add_run(text), telugu_font, size, bold, italic, color=color)
         return p
 
-    cover_para("॥ శ్రీగణేశాయ నమః ॥", size=12, bold=True,
-               color="F6C453", space_after=10)
+    if not prose:
+        cover_para("॥ శ్రీగణేశాయ నమః ॥", size=12, bold=True,
+                   color="F6C453", space_after=10)
     cover_para(title, size=34, bold=True, color="F6C453", space_after=8)
-    cover_para("ప్రతిపదార్థ — తాత్పర్య — వివరణ — భావ సహితం",
+    cover_para("తెలుగు అనువాదం" if prose else
+               "ప్రతిపదార్థ — తాత్పర్య — వివరణ — భావ సహితం",
                size=12.5, bold=True, space_after=14)
     if cover_path and Path(cover_path).exists():
         image_p = cell.add_paragraph()
@@ -297,11 +329,12 @@ def build_docx(
     title_p.paragraph_format.page_break_before = True
     if subtitle:
         para(subtitle, size=14, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=28)
-    para("మూలము — ప్రతిపదార్థము — తాత్పర్యము — వివరణ — భావము సహితం",
+    para("తెలుగు అనువాదం" if prose else
+         "మూలము — ప్రతిపదార్థము — తాత్పర్యము — వివరణ — భావము సహితం",
          size=12.5, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=42)
     if source_note:
         para(source_note, size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=18)
-    para(LBL_DRAFT, size=10.5, italic=True,
+    para(LBL_DRAFT_PROSE if prose else LBL_DRAFT, size=10.5, italic=True,
          align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8)
 
     # ---- Introduction -----------------------------------------------------
@@ -339,7 +372,8 @@ def build_docx(
         entry.paragraph_format.tab_stops.add_tab_stop(
             Cm(17.2), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
         _add_internal_hyperlink(
-            entry, chapter.bookmark, chapter_label(chapter, verses), telugu_font)
+            entry, chapter.bookmark,
+            chapter_label(chapter, verses, source_language), telugu_font)
         page_no = (toc_page_numbers or {}).get(chapter.bookmark)
         _set_run(entry.add_run(f"\t{page_no if page_no else ''}"), telugu_font, 12)
 
@@ -349,7 +383,8 @@ def build_docx(
         heading.paragraph_format.page_break_before = True
         heading.paragraph_format.space_before = Pt(6)
         heading.paragraph_format.space_after = Pt(14)
-        _set_run(heading.add_run(chapter_label(chapter, verses)),
+        _set_run(heading.add_run(
+            chapter_label(chapter, verses, source_language)),
                  telugu_font, 17, bold=True, color="6B3410")
         _add_bookmark(heading, chapter.bookmark, chapter.index)
         if chapter.invocation_devanagari:
@@ -358,11 +393,49 @@ def build_docx(
                  lang="hi-IN", space_after=4)
             para(chapter.invocation_telugu, size=12,
                  align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
-        if show_devanagari and chapter.title_devanagari:
+        if not prose and show_devanagari and chapter.title_devanagari:
             para(f"{chapter.title_devanagari} · {chapter.title_telugu}",
                  size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=16)
 
         for verse in [v for v in verses if v.chapter_index == chapter.index]:
+            if prose:
+                # Telugu translation only in the book body; the original
+                # paragraph stays in checkpoints/report/chat/human review.
+                if verse.is_unreadable:
+                    para(LBL_UNREADABLE_PROSE, italic=True)
+                    continue
+                translation = verse.translation or verse.telugu
+                if verse.status == "failed" and not translation:
+                    para(LBL_FAILED_PROSE, italic=True)
+                    continue
+                if translation:
+                    p = para(translation, size=12, space_after=10)
+                    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                    p.paragraph_format.first_line_indent = Cm(0.7)
+                if verse.note:
+                    labelled(LBL_NOTE, verse.note)
+                if verse.image_path and Path(verse.image_path).exists():
+                    img_p = doc.add_paragraph()
+                    img_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    img_p.paragraph_format.space_before = Pt(12)
+                    img_p.paragraph_format.space_after = Pt(6)
+                    portrait = False
+                    try:
+                        from PIL import Image
+                        with Image.open(verse.image_path) as image:
+                            portrait = image.height > image.width
+                    except Exception:
+                        pass
+                    if portrait:
+                        img_p.add_run().add_picture(
+                            verse.image_path, height=Inches(6.8))
+                    else:
+                        img_p.add_run().add_picture(
+                            verse.image_path, width=Inches(6.4))
+                    if verse.image_caption:
+                        para(verse.image_caption, size=10.5, italic=True,
+                             align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
+                continue
             v_heading = doc.add_heading(level=2)
             v_heading.paragraph_format.space_before = Pt(14)
             v_heading.paragraph_format.space_after = Pt(8)
@@ -422,15 +495,16 @@ def build_docx(
                 if verse.image_caption:
                     para(verse.image_caption, size=10.5, italic=True,
                          align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
-        if chapter.colophon_devanagari:
+        if not prose and chapter.colophon_devanagari:
             para(chapter.colophon_devanagari, size=12,
                  align=WD_ALIGN_PARAGRAPH.CENTER, font=devanagari_font,
                  lang="hi-IN", space_before=18, space_after=4)
             para(chapter.colophon_telugu, size=12,
                  align=WD_ALIGN_PARAGRAPH.CENTER, space_after=4)
-        para(f"॥ {chapter_ordinal(chapter.index)} అధ్యాయం సమాప్తం ॥",
-             size=12, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
-             space_before=8, space_after=8)
+        if not prose:
+            para(f"॥ {chapter_ordinal(chapter.index)} అధ్యాయం సమాప్తం ॥",
+                 size=12, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
+                 space_before=8, space_after=8)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))

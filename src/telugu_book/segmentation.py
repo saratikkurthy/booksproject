@@ -156,7 +156,10 @@ def _colophon_subtitle(line: str) -> str:
     return subtitle
 
 
-def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Verse]]:
+def segment_pages(pages: list[tuple[int, str]],
+                  source_language: str = "sanskrit") -> tuple[list[Chapter], list[Verse]]:
+    if source_language in {"hindi", "english"}:
+        return segment_prose_pages(pages, source_language)
     chapters: list[Chapter] = []
     verses: list[Verse] = []
     buffer: list[str] = []
@@ -409,4 +412,204 @@ def segment_pages(pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Ver
             start = numbers[0]
             for offset, verse in enumerate(chapter_verses):
                 verse.number = str(start + offset)
+    return chapters, verses
+
+
+# ---------------------------------------------------------------------------
+# Hindi / English prose segmentation
+# ---------------------------------------------------------------------------
+
+_ENGLISH_NUMBER_WORDS = (
+    "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    "thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    "twenty[- ]one|twenty[- ]two|twenty[- ]three|twenty[- ]four|"
+    "twenty[- ]five|twenty[- ]six|twenty[- ]seven|twenty[- ]eight|"
+    "twenty[- ]nine|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred")
+_ENGLISH_CHAPTER_RE = re.compile(
+    r"^(?:chapter|part|book|section)\s+"
+    r"(?:\d{1,3}|[ivxlcdm]{1,8}|" + _ENGLISH_NUMBER_WORDS + r")"
+    r"(?:\s*[:.\-–—]\s*.*)?$",
+    re.IGNORECASE)
+_ENGLISH_NUMBERED_HEADING_RE = re.compile(
+    r"^\d{1,3}[.)]\s+[A-Z][^.!?]{2,80}$")
+_HINDI_CHAPTER_RE = re.compile(
+    r"^(?:अध्याय|भाग|खण्ड|खंड|परिच्छेद|प्रकरण)\s*"
+    r"(?:[०-९0-9]{1,3}|पहला|दूसरा|तीसरा|चौथा|पाँचवाँ|छठा|सातवाँ|आठवाँ|नौवाँ|दसवाँ)?"
+    r"(?:\s*[:.\-–—]\s*.*)?$")
+_HINDI_NUMBERED_HEADING_RE = re.compile(
+    r"^[०-९0-9]{1,3}[.)]\s+[\u0900-\u097f][^।.!?]{2,80}$")
+
+
+def _is_prose_heading(line: str, source_language: str) -> bool:
+    text = line.strip(" \t")
+    if not text or len(text) > 110:
+        return False
+    if source_language == "english":
+        if _ENGLISH_CHAPTER_RE.match(text):
+            return True
+        # Numbered title-case headings, e.g. "1. The Beginning".
+        if _ENGLISH_NUMBERED_HEADING_RE.match(text):
+            words = text.split()[1:]
+            return bool(words) and sum(
+                1 for w in words if w[:1].isupper()) >= max(1, len(words) // 2)
+        return False
+    return bool(_HINDI_CHAPTER_RE.match(text)
+                or _HINDI_NUMBERED_HEADING_RE.match(text))
+
+
+def _join_wrapped(lines: list[str]) -> str:
+    text = ""
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if not text:
+            text = line
+        elif text.endswith("-") and line[:1].islower():
+            text = text[:-1] + line  # hyphenated word split across lines
+        else:
+            text = f"{text} {line}"
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def segment_prose_pages(
+        pages: list[tuple[int, str]],
+        source_language: str) -> tuple[list[Chapter], list[Verse]]:
+    """Segment Hindi/English prose into chapters and paragraphs.
+
+    Paragraph breaks come from blank lines where present; for digital/OCR
+    text without blank lines, a short final wrapped line ending in
+    sentence punctuation is treated as the paragraph end. Long paragraphs
+    are split at sentence boundaries so each local-LLM translation call
+    stays bounded. Unreadable markers stay in place.
+    """
+    chapters: list[Chapter] = []
+    verses: list[Verse] = []
+    buffer: list[str] = []
+    buffer_page: int | None = None
+
+    def ensure_chapter(page: int | None) -> Chapter:
+        if not chapters:
+            chapters.append(Chapter(
+                index=1, title_devanagari="", title_telugu="",
+                source_page=page))
+        return chapters[-1]
+
+    def add_paragraph(text: str, page: int | None) -> None:
+        text = text.strip()
+        if not text:
+            return
+        if UNREADABLE in text and text != UNREADABLE:
+            parts = text.split(UNREADABLE)
+            for index, part in enumerate(parts):
+                if part.strip():
+                    add_paragraph(part, page)
+                if index < len(parts) - 1:
+                    add_paragraph(UNREADABLE, page)
+            return
+        if len(text) > 1600:
+            for chunk in _split_long(text, max_chars=1600):
+                add_paragraph(chunk, page)
+            return
+        chapter = ensure_chapter(page)
+        own = sum(1 for v in verses if v.chapter_index == chapter.index)
+        unreadable = text == UNREADABLE
+        verses.append(Verse(
+            id=f"v{len(verses) + 1:06d}",
+            global_index=len(verses) + 1,
+            chapter_index=chapter.index,
+            number=str(own + 1),
+            devanagari=text,
+            telugu=UNREADABLE if unreadable else "",
+            source_text=text,
+            translation="",
+            source_language=source_language,
+            source_page=page,
+            kind="unreadable" if unreadable else "paragraph",
+            status="unreadable" if unreadable else "pending"))
+
+    def flush() -> None:
+        nonlocal buffer, buffer_page
+        if buffer:
+            add_paragraph(_join_wrapped(buffer), buffer_page)
+        buffer = []
+        buffer_page = None
+
+    # Repeated short lines across pages are running headers/footers.
+    repeated: set[str] = set()
+    if len(pages) >= 3:
+        counts: dict[str, int] = {}
+        for _page_no, text in pages:
+            for line in {ln.strip() for ln in text.splitlines() if ln.strip()}:
+                if len(line) <= 80 and not _is_prose_heading(
+                        line, source_language):
+                    counts[line] = counts.get(line, 0) + 1
+        repeated = {line for line, count in counts.items()
+                    if count >= 3 and count >= len(pages) * 0.4}
+
+    for page_no, text in pages:
+        raw_lines = text.splitlines()
+        lengths = sorted(len(ln.strip()) for ln in raw_lines
+                         if len(ln.strip()) >= 30)
+        typical = lengths[int(len(lengths) * 0.75)] if lengths else 0
+        previous_line = ""
+        for raw in raw_lines:
+            line = re.sub(r"\s+", " ", raw.replace("\u00a0", " ")).strip()
+            if not line:
+                flush()
+                previous_line = ""
+                continue
+            if line in repeated:
+                continue
+            if re.fullmatch(r"[0-9०-९]{1,4}", line):
+                continue  # printed page number
+            if _is_prose_heading(line, source_language):
+                flush()
+                current = ensure_chapter(page_no)
+                has_paragraphs = any(
+                    v.chapter_index == current.index for v in verses)
+                title_telugu = (devanagari_to_telugu(line)
+                                if source_language == "hindi" else line)
+                if has_paragraphs:
+                    chapters.append(Chapter(
+                        index=len(chapters) + 1,
+                        title_devanagari=line,
+                        title_telugu=title_telugu,
+                        source_page=page_no,
+                        title_source=line,
+                        title_translation=title_telugu))
+                else:
+                    current.title_devanagari = line
+                    current.title_telugu = title_telugu
+                    current.source_page = page_no
+                    current.title_source = line
+                    current.title_translation = title_telugu
+                previous_line = ""
+                continue
+            if line == UNREADABLE:
+                flush()
+                add_paragraph(UNREADABLE, page_no)
+                previous_line = ""
+                continue
+            # No blank line: previous wrapped line was short and ended a
+            # sentence, so this line starts a new paragraph.
+            if (buffer and previous_line
+                    and re.search(r"[.!?।॥][\"'”’)]?$", previous_line)
+                    and typical >= 55
+                    and len(previous_line) < typical * 0.78
+                    and (len(buffer) >= 2
+                         or len(_join_wrapped(buffer)) > typical * 1.2)):
+                flush()
+            if not buffer:
+                buffer_page = page_no
+            buffer.append(line)
+            previous_line = line
+        # Page end: keep an unfinished paragraph open for the next page
+        # (no terminal punctuation), otherwise close it.
+        if buffer and re.search(r"[.!?।॥][\"'”’)]?$",
+                                _join_wrapped(buffer)):
+            flush()
+    flush()
+    if not chapters:
+        ensure_chapter(pages[0][0] if pages else None)
     return chapters, verses

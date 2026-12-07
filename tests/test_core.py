@@ -1086,6 +1086,31 @@ class DocxTests(unittest.TestCase):
             ]
             self.assertEqual(order, sorted(order))  # required per-verse order
 
+    def test_docx_omits_chapter_with_no_retained_verses(self):
+        # Page range / --max-verses can capture the next chapter heading
+        # while retaining none of its verses; it must not become a TOC
+        # entry or a blank chapter page.
+        chapters = [
+            Chapter(1, "प्रथमोऽध्यायः", "ప్రథమోఽధ్యాయః", 1),
+            Chapter(2, "द्वितीयोऽध्यायः", "ద్వితీయోఽధ్యాయః", 4),
+        ]
+        verse = Verse(
+            "v000001", 1, 1, "1", "धर्मक्षेत्रे कुरुक्षेत्रे",
+            telugu="ధర్మక్షేత్రే కురుక్షేత్రే",
+            tatparyam="ఇది తాత్పర్యం.",
+            summary="ఇది తాత్పర్యం కంటే పొడవైన సులభమైన వివరణ.",
+            bhavam="ఇది భావం.",
+            status="done",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "book.docx"
+            build_docx(chapters, [verse], out, "Sample")
+            with zipfile.ZipFile(out) as zf:
+                xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn('w:anchor="chap_1"', xml)
+            self.assertNotIn('w:anchor="chap_2"', xml)
+            self.assertNotIn("రెండో అధ్యాయం", xml)
+
 
 class ImageBackendTests(unittest.TestCase):
     def test_default_is_muse_style_scene_images(self):

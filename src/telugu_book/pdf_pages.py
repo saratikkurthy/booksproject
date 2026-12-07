@@ -120,7 +120,8 @@ def _rawdict_text(page) -> str:
     return "\n".join(lines)
 
 
-def digital_text(path: Path, page_no: int) -> str:
+def digital_text(path: Path, page_no: int,
+                 source_language: str = "sanskrit") -> str:
     """Embedded text for a page, or '' if it is a scanned image page."""
     fitz = _fitz()
     with fitz.open(path) as doc:
@@ -128,8 +129,11 @@ def digital_text(path: Path, page_no: int) -> str:
         text = _rawdict_text(page) or page.get_text("text", sort=True) or ""
     text = normalize_digital_text(text)
     # A scanned page sometimes carries a junk OCR layer of a few characters.
-    devanagari = len(re.findall(r"[\u0900-\u097f]", text))
-    return text if devanagari >= 40 else ""
+    if source_language == "english":
+        letters = len(re.findall(r"[A-Za-z]", text))
+    else:
+        letters = len(re.findall(r"[\u0900-\u097f]", text))
+    return text if letters >= 40 else ""
 
 
 def render_page(path: Path, page_no: int, dpi: int):

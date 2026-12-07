@@ -1,11 +1,21 @@
-# Sanskrit/Hindi Scanned PDF → Telugu Book (Fully Local)
+# Sanskrit / Hindi / English PDF → Telugu Book (Fully Local)
 
-Convert a scanned Sanskrit/Hindi book (Devanagari, image PDF) into a complete
-Telugu book. Every verse is presented in this order:
+Convert a scanned or digital Sanskrit, Hindi or English book into a
+complete Telugu book, fully locally.
+
+- **Sanskrit** (default in the Web UI): verse mode. Every verse is
+  presented in this order:
 
 **Devanagari original → Verse in Telugu lipi → Pratipadartha → Tatparyam
 → Vivaranam (context-aware, longer) → Bhavam (short essence) → honesty
 note for doubtful readings; scene images at suitable places**
+
+- **Hindi** and **English**: prose mode. Chapters and paragraphs are
+  segmented and translated paragraph by paragraph into faithful Telugu
+  prose. No pratipadartha/tatparyam/vivaranam fields are produced; the
+  book body shows the Telugu translation only, while the original
+  paragraph is kept in checkpoints, the report inputs, human review and
+  chat sources. Chapter headings are translated.
 
 Outputs: **Word (.docx) + PDF** of the same book, with a **clickable Table of
 Contents**, correct Telugu conjunct shaping, and **checkpoint/resume** — an
@@ -21,11 +31,11 @@ scanned PDF
   │  render 300 DPI (PyMuPDF) · deskew/denoise/crop · split 2-page spreads
   │  (digital PDFs: embedded text is used directly, OCR skipped)
   ▼
-Tesseract OCR (san+hin) ──► raw_ocr.txt            [checkpoint per page]
+Tesseract OCR (san+hin / hin / eng) ──► raw_ocr.txt [checkpoint per page]
   ▼
 local LLM OCR correction ─► corrected.txt         [checkpoint per page]
   ▼
-verse segmentation (danda । ॥, verse numbers, adhyaya/sarga headings)
+segmentation (Sanskrit verses, or Hindi/English chapters + paragraphs)
   ▼
 deterministic Devanagari → Telugu lipi            [checkpoint per verse]
   ▼
@@ -61,7 +71,7 @@ bash scripts/setup_mac.sh --pull-model   # core setup + Qwen2.5-32B + --check
 Or manually:
 
 ```bash
-brew install tesseract tesseract-lang     # OCR engine + san/hin packs
+brew install tesseract tesseract-lang     # OCR engine + san/hin/eng packs
 brew install --cask libreoffice           # DOCX -> PDF with Telugu shaping
 brew install ollama                       # or install Ollama.app
 ollama pull qwen2.5:32b-instruct-q4_K_M   # quality (~20 GB); fits 64 GB easily
@@ -82,160 +92,176 @@ pip install -r requirements-images.txt    # optional: local images (SDXL)
 pip install -e .                          # gives the `telugu-book` command
 ```
 
-Verify everything before a long run (fails fast with clear messages):
+After one-time setup, verify everything in the Web UI **Setup status**
+panel (below) before a long run.
 
-```bash
-telugu-book --check
-telugu-book --check --model qwen2.5:14b-instruct-q4_K_M
-```
+## Web interface + chatbot (the way to use it)
 
-## Web interface + chatbot (main way to use it)
+**Everything is done from the Web UI.** No command prompt is needed for
+processing a book: every processing option is in the browser, with basic
+options visible and the rest under **Advanced options**. The command line
+remains only as a developer alternative (see the end of this README).
 
-```bash
-source .venv/bin/activate
-telugu-book-web                 # or: telugu-book --web
-# open http://127.0.0.1:8765
-```
+Double-click **Start Telugu Book.command** in the project folder. It
+starts the local web server and opens <http://127.0.0.1:8765> in the
+browser. Leave that server window open while using the page; no typing
+in Terminal is needed.
 
-In the browser you can do everything:
+### Monitor from other devices (same Wi-Fi)
+
+The Web UI is also reachable from a phone, tablet or another computer on
+the **same Wi-Fi**, so jobs can be monitored and controlled without
+logging into the Mac. On the Mac, the **Access from other devices** card
+(and the launcher window) shows the address, for example
+`http://Sarats-MacBook-Pro.local:8765` or `http://192.168.1.20:8765`,
+plus a short **access code**. Open that address on the other device and
+enter the code once; it is remembered in a cookie. On the Mac itself no
+code is needed. **Regenerate access code** in that card invalidates the
+old code and cookies. If macOS asks whether to allow incoming
+connections, click **Allow**.
+
+Same Wi-Fi only: do **not** port-forward or otherwise expose this to the
+internet, and do not share the code outside your home network. Anyone
+with the code can control jobs and download outputs.
+
+In the browser:
 
 1. **Select PDF** — upload a local PDF, or paste a direct PDF URL or an
-   archive.org item link (e.g.
-   `https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up`;
-   the item's PDF is resolved and downloaded, and the linked leaf becomes
-   the suggested sample start page).
-2. Choose pages (sample first), local model (Qwen3 / Qwen2.5), images and
-   OCR correction, then **Process PDF**.
-3. **All progress is live in the UI**: upload/download MB and %, stage
-   timeline, overall %, per-page OCR, correction, segmentation, per-verse
-   generation, images, Word/PDF build, full log, failures, report stats,
-   processed-verse browser, and downloads (PDF, Word, report, texts).
-   Jobs persist under `web-data/`; interrupted jobs can be resumed from
-   checkpoints in the UI.
-4. **Chat with the processed file**: after processing, ask questions in
-   Telugu, Hindi, Sanskrit or English. The chatbot retrieves the relevant
-   processed verses/pages, answers with the local model only from that
-   file, and shows its sources.
+   archive.org item link (the item's PDF is resolved and downloaded, and
+   the linked leaf becomes the suggested sample start page).
+2. Enter title/subtitle/source note if wanted, choose **Source language**
+   (Sanskrit / Hindi / English), **Pages**, **Maximum verses/paragraphs**,
+   **Sample mode**, **Local model**, optional **Quality model**,
+   **Parallel workers**, images and OCR correction.
+3. Open **Advanced options** only if needed: output file name, book
+   introduction, correction/review/vision models, quality review,
+   thinking, OCR on/off, Force OCR, OCR languages, preprocessing, split
+   spreads, DPI, OCR-only, summary minimum words, show/hide Devanagari,
+   fonts, image frequency/every/model/size/style, local LLM
+   backend/URL/timeout/retries, and retry-failed. Model dropdowns list
+   models installed in Ollama; correction/review can be “Same as main
+   model”, vision can be “None (use Tesseract OCR)”, and quality can be
+   “None (flag only, no re-run)”.
+4. Click **Process PDF**. **All progress is live in the UI**:
+   upload/download, stage timeline, overall %, per-page OCR, correction,
+   segmentation, per-verse/paragraph generation, images, Word/PDF build,
+   full log, failures, report stats, processed verse/paragraph browser,
+   human review, and downloads (PDF, Word, report, quality flags, texts).
+5. **Setup status** in the UI checks Tesseract, OCR languages for the
+   selected source language, LibreOffice, the selected local LLM
+   backend/model, installed Ollama models, and image packages. Click
+   **Recheck** after changing model/backend/URL/language settings.
+6. To continue a job, select it under **Books / jobs**, adjust any
+   settings in the Resume/Process-more area (including its Advanced
+   options), then click **Resume** or **Process more pages**. Settings are
+   stored with the job. Source language and output file name are chosen
+   at creation and shown read-only afterwards so checkpoints, chat and
+   downloads are not orphaned. **Fresh restart** (in Resume Advanced
+   options) archives old checkpoints and redoes everything once.
+7. **Chat with the processed file**: after processing, ask questions in
+   Telugu, Hindi, Sanskrit or English. Answers use only that file and
+   show sources.
 
 The web server binds to `127.0.0.1` by default (this Mac only). The only
 outbound network use is downloading a PDF URL you paste.
+
+### Exact Web UI samples
+
+- **English sample:** Select PDF → choose the English PDF → Source
+  language **English** → Pages `1-5` (or tick **Sample mode**) → Local
+  model `gemma4:31b` → Parallel workers `4` → Advanced options → Output
+  file name `english-telugu-sample` → **Process PDF**. Approve the sample
+  translation, chapter headings, TOC and images before a full book.
+- **Hindi sample:** Select PDF → choose the Hindi PDF → Source language
+  **Hindi** → Pages `1-5` (or tick **Sample mode**) → Local model
+  `gemma4:31b` → Parallel workers `4` → Advanced options → Output file
+  name `hindi-telugu-sample` → **Process PDF**.
+- **Sanskrit chapter sample:** Select PDF → choose the Sanskrit PDF →
+  Source language **Sanskrit** → Pages `1-4` → Maximum verses/paragraphs
+  `28` → Local model `gemma4:31b` → Parallel workers `4` → Advanced
+  options → Correction model `qwen3:32b-q4_K_M`, tick **Force OCR** if the
+  digital text layer damages Devanagari, Output file name
+  `varuna-chapter1` → **Process PDF**.
 
 ## Sample-first workflow (do not skip)
 
 A local model is weaker than a cloud model at Sanskrit→Telugu
 pratipadartha/tatparyam, especially on difficult verses. Judge real local
-output on a few pages before committing to a full book.
-
-```bash
-# 1. OCR quality only — no LLM calls
-telugu-book book.pdf --pages 1-2 --ocr-only --output-dir output-sample
-
-# 2. Full sample book (pages 1-5): Word + PDF, images, clickable TOC
-telugu-book book.pdf --sample --output-dir output-sample
-
-#    Faster sample with the 14B model, no images:
-telugu-book book.pdf --sample --model qwen2.5:14b-instruct-q4_K_M \
-    --no-images --output-dir output-sample
-
-# 3. Only after approving the sample: full book (overnight-scale for
-#    ~1,000 verses at 32B; checkpointing makes it safe to interrupt)
-telugu-book book.pdf --output-dir output --output-name my-book
-```
+output on a few pages before committing to a full book. In the Web UI,
+tick **Sample mode** (pages 1–5 unless Pages is set) or set Pages and
+Maximum verses/paragraphs, process, inspect the PDF/Word, log, verses and
+images in the UI, and only then process more pages or the full book in
+the same job. For OCR quality only, tick **OCR only** in Advanced options.
 
 Check the sample visually: Telugu conjuncts shaped (no stray virama),
 per-verse order, pratipadartha/tatparyam/summary quality, images placed,
 TOC links clickable and landing on the right pages.
 
-No input PDF handy? Build a 2-verse layout sample (no OCR/LLM):
+## Resume, retry, progress (Web UI)
 
-```bash
-PYTHONPATH=src python3 scripts/make_sample_book.py output-sample
-```
-
-## Resume, retry, progress
-
-- Checkpoint after **every** page OCR, page correction, verse field and image,
-  written atomically under `output/.checkpoint-<name>/`.
-- Re-running the same command **resumes**: completed units are reused,
-  starting from the first incomplete one. `Ctrl+C` is safe at any time.
+- Checkpoint after **every** page OCR, page correction, verse field /
+  paragraph translation and image, written atomically in the job folder.
+- Select the job and click **Resume**: completed units are reused,
+  starting from the first incomplete one. **Process more pages** extends
+  the same job to a larger page selection and rebuilds Word/PDF/chat.
 - **Fingerprint guard:** if the source PDF, page range, DPI, preprocessing,
-  model or prompts change, affected checkpoints are ignored with a clear log
-  message instead of silently mixing old and new results. Changing only the
-  LLM model keeps good OCR and redoes correction/generation.
+  model or prompts change, affected checkpoints are ignored with a clear
+  log message instead of silently mixing old and new results. Changing
+  only the LLM model keeps good OCR and redoes correction/generation;
+  completed checkpoints from a previous main model are kept when switching
+  models for new/unfinished work in the UI.
 - Partial failures are logged, marked in the book, and skipped; the job
-  continues. `--retry-failed` reprocesses only failed units (plus unfinished).
-- Progress prints per page/verse (`page 12/97`, `verse 340 done`) and is
-  written to `output/run.log`. A `*.report.json` records verse counts,
-  unreadable verses, failures and summary-length violations honestly.
+  continues. **Retry failed** (Advanced options, on by default)
+  reprocesses only failed units plus unfinished work. **Fresh restart**
+  archives old checkpoints and redoes everything once.
+- Progress, failures, report stats and downloads are shown in the UI.
+  The run report records verse/paragraph counts, unreadable units,
+  failures and summary-length violations honestly.
 
 ## Parallel processing
 
-OCR correction and verse generation run with **8 parallel workers by
-default** (web UI selector or CLI `--workers N`). Effective concurrency
-is capped at 8 even if a larger value is requested: synthetic
-short-prompt benchmarks favoured 64, but real-book prompts made Ollama
-return HTTP 500 across workers at both 16 and 64. Completed checkpoints
-are reused exactly as before; identical pages/segments share one task,
-and logs report aggregate output tokens/sec across workers. If Ollama
-returns HTTP 5xx or becomes unreachable, the stage stops, queued work is
-cancelled, unfinished pages/verses are not marked failed, and Resume
-continues from checkpoints after Ollama is restarted.
+OCR correction and generation run with **8 parallel workers by default**
+(Web UI **Parallel workers** selector). Effective concurrency is capped
+at 8 even if a larger value is requested: synthetic short-prompt
+benchmarks favoured 64, but real-book prompts made Ollama return HTTP 500
+across workers at both 16 and 64. Completed checkpoints are reused;
+identical pages/segments share one task, and logs report aggregate output
+tokens/sec. If Ollama returns HTTP 5xx or becomes unreachable, the stage
+stops, unfinished work is not marked failed, and Resume continues from
+checkpoints after Ollama is restarted.
 
-Ollama must be restarted with the same parallelism, otherwise it queues
-the requests and there is little or no gain. On macOS with the Homebrew
-service:
+Ollama itself must allow matching parallelism, otherwise requests queue
+there. That is a one-time Ollama server setting outside the book Web UI
+(`OLLAMA_NUM_PARALLEL`, and `OLLAMA_MAX_LOADED_MODELS=2` when using
+separate correction/review models); it does not survive a reboot unless
+put in a launch agent. Parallelism does not remove any required stage or
+shorten pratipadartha/tatparyam/vivaranam.
 
-```bash
-launchctl setenv OLLAMA_NUM_PARALLEL 8
-launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
-brew services restart ollama
-```
+## Web UI options
 
-If Ollama was installed as the macOS app instead, set the same
-`launchctl` values, quit Ollama from the menu bar, and reopen it. The
-setting does not survive a reboot unless it is put in a launch agent.
+Basic options are always visible; everything else is under **Advanced
+options** for both new jobs and Resume/Process-more-pages. All settings
+are stored with the job and validated on the server.
 
-Benchmark before a large book, while no job is running. Use the
-realistic mode: it runs complete verse tasks (pratipadartha →
-tatparyam → vivaranam → bhavam) with the real prompts and context
-size. The default short-prompt mode measures decode speed only and can
-badly overstate real book throughput, because real prompts are much
-longer and every parallel slot carries a larger KV cache.
-
-```bash
-PYTHONPATH=src python3 scripts/benchmark_parallel.py --realistic \
-  --model qwen3:30b-a3b-instruct-2507-q4_K_M \
-  --workers 1,2,4,6,8 --requests-per-worker 1
-```
-
-Choose the worker count with the highest **verses/min** (and aggregate
-tokens/sec), not the largest number: too many workers can reduce
-throughput, exhaust memory, or make Ollama return HTTP 500. Do not raise
-the pipeline cap above 8 until this realistic benchmark and a real book
-run prove a higher setting stable. Parallelism does not remove any
-required stage or shorten pratipadartha/tatparyam/vivaranam.
-
-## Options
-
-| Option | Meaning |
+| Web UI control | Meaning |
 |---|---|
-| `--pages 1-2` / `--sample` | Page range / sample-first run (pages 1–5) |
-| `--output-dir`, `--output-name`, `--title` | Where and what the book is called |
-| `--model NAME` | Local LLM, swappable without code changes |
-| `--llm-backend ollama\|llamacpp` | Ollama (Metal) or llama.cpp server, localhost only |
-| `--workers N` | Requested parallel local-LLM workers (default 8; effective cap 8; set `OLLAMA_NUM_PARALLEL=8`) |
-| `--no-ocr` | Digital PDFs only |
-| `--no-ocr-correction` | Skip LLM OCR-correction pass |
-| `--images` / `--no-images` | Local image generation on/off |
-| `--image-frequency scene\|chapter\|verse` (default scene), `--image-every N` (default 12) | Image density |
-| `--image-model`, `--image-size`, `--image-style` | Local SD model/size/style phrase |
-| `--summary-min-words N` | Summary floor (always also longer than tatparyam) |
-| `--show-devanagari` / `--hide-devanagari` | Original Devanagari shown by default |
-| `--resume` / `--no-resume` | Checkpoint reuse on/off |
-| `--retry-failed` | Reprocess only failed units |
-| `--check` | Setup verification |
-| `--ocr-only` | OCR + save text, no LLM calls |
-| `--dpi`, `--ocr-langs`, `--split-spreads`, `--no-preprocess` | Scan handling |
+| Local file / URL, title, subtitle, source note | Source PDF and title-page details |
+| Source language | Sanskrit verse mode, or Hindi/English paragraph translation |
+| Pages, Sample mode, Maximum verses/paragraphs | Page selection and sample limits |
+| Local model, Quality model, Parallel workers | Main generation, auto-flag re-run model, concurrency |
+| Images, OCR correction | Cover/scene images and LLM OCR correction on/off |
+| Output file name, Introduction | Download file base name; optional custom introduction |
+| Correction / Review / Vision models | Separate correction, cross-check, or vision-OCR models |
+| Quality review, Model thinking | Draft-review-revise; slower reasoning mode |
+| OCR, Force OCR, OCR languages, preprocessing, split spreads, DPI, OCR only | Scan/digital-text handling |
+| Summary minimum words, Show Devanagari, fonts | Book content and typography |
+| Image frequency/every/model/size/style | Local image generation |
+| LLM backend/URL/timeout/retries | Local Ollama or llama.cpp server settings |
+| Retry failed, Fresh restart | Resume behaviour |
+
+Source language and output file name are set at job creation and shown
+read-only afterwards. The job's output folder is managed by the Web UI;
+use the download links in the UI for PDF/Word/report/text files.
 
 ## Quality gates (prompt version 14)
 
@@ -265,8 +291,8 @@ required stage or shorten pratipadartha/tatparyam/vivaranam.
   identical corrected pages/segments within a run. Logs report output
   tokens and tokens/sec for correction and verse generation when Ollama
   provides timing. Actual gain depends on how many OCR lines change and
-  must be judged on the sample. `--check` warns if the model may not fit
-  available memory.
+  must be judged on the sample. Setup status in the Web UI shows whether the selected local
+  model/backend is reachable.
 - Image generation needs the one-time SDXL download; if it fails for a verse,
   that image is skipped and the book continues. Cover/scene images use a
   traditional Indian miniature-style prompt, DPM++ Karras scheduler, 28 steps and
@@ -279,16 +305,33 @@ required stage or shorten pratipadartha/tatparyam/vivaranam.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-Covers transliteration, segmentation (chapters/verses/unreadable),
+Covers transliteration, segmentation (Sanskrit chapters/verses/unreadable
+and Hindi/English chapters/paragraphs), prose translation pipeline,
 fingerprint-guarded checkpoint/resume, summary-longer-than-tatparyam
 regeneration, page ranges, and DOCX TOC field/bookmarks/hyperlinks/layout order.
 
-Existing jobs can be extended from the web UI with **Process more pages**: enter another range such as `35-39` (or blank for the full book). The combined selection is processed in the same job, reusing checkpoints for already-processed pages/verses and rebuilding Word/PDF/chat for the combined book. The **Model for new/unfinished pages** dropdown beside it can switch model (for example to the faster MoE) for the new pages only: completed correction/verse checkpoints from the previous model are kept, not redone. The model dropdown in “Select PDF” applies to new jobs only. Both model dropdowns list only models installed in local Ollama (no hardcoded list, so newly pulled models appear without a code change); the new-job dropdown remembers your last choice and otherwise defaults to `qwen3:32b-q4_K_M` when installed, rather than whichever model was pulled most recently.
+Existing jobs can be extended from the Web UI with **Process more
+pages**: enter another range such as `35-39` (or blank for the full
+book). The combined selection is processed in the same job, reusing
+checkpoints and rebuilding Word/PDF/chat. All model dropdowns list only
+models installed in local Ollama (no hardcoded list, so newly pulled
+models appear without a code change); the new-job main-model dropdown
+remembers your last choice and otherwise defaults to
+`qwen3:32b-q4_K_M` when installed.
 
 
 Prompt version 15 adds optional local Sanskrit parser grounding: install `sanskrit-parser` (in requirements.txt) and long-token sandhi/compound split hints are supplied to pratipadartha, tatparyam and quality review as advisory hints. If unavailable, generation continues without hints.
 
 
-Human review workflow: in the web UI, open a processed verse, edit Devanagari/Telugu/pratipadartha/tatparyam/vivaranam/bhavam/note, tick Reviewed, Save review, then Resume to rebuild Word/PDF. Edits are stored in `output/review-overrides.json` and applied over draft checkpoints without overwriting them.
+Human review workflow: in the web UI, open a processed verse/paragraph, edit its fields (Devanagari/Telugu/pratipadartha/tatparyam/vivaranam/bhavam/note for Sanskrit; original paragraph/Telugu translation/note for Hindi/English), tick Reviewed, Save review, then Resume to rebuild Word/PDF. Edits are stored in `output/review-overrides.json` and applied over draft checkpoints without overwriting them.
 
-Auto-flag + selective re-run: after generation every verse is checked for mechanical quality flags (missing/placeholder fields, pratipadartha tautology/grammar label/mixed script, word-list or transliteration-copy tatparyam, copied/too-short vivaranam, too-long bhavam, damaged source). Flagged verses are listed in `output/quality-flags.json` and shown with ⚠ in Human review. With `--quality-model <denser-model>` (or the web “Quality model” dropdown), only flagged verses are regenerated once with that model and the version with fewer flags is kept; unflagged verses are not regenerated, source-damage flags are not re-run, and Resume does not repeat an attempted re-run. Example for a large book: fast MoE draft + dense quality model, e.g. `--model qwen3:30b-a3b-instruct-2507-q4_K_M --quality-model qwen3:32b-q4_K_M`. Flags cannot prove a meaning correct; remaining flagged verses are the human-review queue.
+Auto-flag + selective re-run: after generation every verse is checked for mechanical quality flags (missing/placeholder fields, pratipadartha tautology/grammar label/mixed script, word-list or transliteration-copy tatparyam, copied/too-short vivaranam, too-long bhavam, damaged source). Flagged verses are listed in `output/quality-flags.json` and shown with ⚠ in Human review. With a **Quality model** chosen in the Web UI, only flagged verses are regenerated once with that model and the version with fewer flags is kept; unflagged verses are not regenerated, source-damage flags are not re-run, and Resume does not repeat an attempted re-run. Example for a large book: fast MoE main model + dense quality model in the two dropdowns. Flags cannot prove a meaning correct; remaining flagged verses are the human-review queue.
+
+## Developer alternative: command line
+
+The CLI (`telugu-book`) remains for developers and automated tests only;
+it is not needed to use the tool. Every user-facing CLI processing option
+has a Web UI equivalent above. Server launch settings (host/port/data
+folder) and the CLI output folder are the only non-UI items: in the Web
+UI the job folder and downloads are managed for you, and Setup status
+replaces the CLI setup check.

@@ -2,9 +2,30 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+SOURCE_LANGUAGES = ("sanskrit", "hindi", "english")
+# Backward-compatible alias: the original tool was described as
+# Sanskrit/Hindi, but its verse/pratipadartha mode is the Sanskrit mode.
+SOURCE_LANGUAGE_ALIASES = {"sanskrit-hindi": "sanskrit"}
+DEFAULT_OCR_LANGS = {
+    "sanskrit": "san+hin",
+    "hindi": "hin",
+    "english": "eng",
+}
+
+
+def normalize_source_language(value: str | None) -> str:
+    language = (value or "sanskrit").strip().lower()
+    language = SOURCE_LANGUAGE_ALIASES.get(language, language)
+    if language not in SOURCE_LANGUAGES:
+        raise ValueError(
+            "--source-language must be sanskrit, hindi or english "
+            "(sanskrit-hindi is accepted as an alias for sanskrit)")
+    return language
 
 
 @dataclass
@@ -20,6 +41,9 @@ class Config:
     introduction: str | None = None
     pages: str | None = None  # e.g. "1-2" or "1-5,9"
     dpi: int = 300
+    # sanskrit = existing verse mode (pratipadartha/tatparyam/vivaranam);
+    # hindi/english = prose paragraph translation to Telugu.
+    source_language: str = "sanskrit"
 
     ocr: bool = True
     # Ignore a digital text layer and OCR the rendered page instead.
@@ -27,7 +51,9 @@ class Config:
     # dropped conjunct consonants (Varuna Upapurana), where OCR of the
     # printed page can be cleaner than the embedded text.
     force_ocr: bool = False
-    ocr_langs: str = "san+hin"
+    # None = default for the source language (san+hin / hin / eng).
+    # An explicit value is always respected.
+    ocr_langs: str | None = None
     ocr_correction: bool = True
     preprocess: bool = True
     split_spreads: str = "auto"  # auto | always | never
@@ -88,22 +114,71 @@ class Config:
     ocr_only: bool = False
     max_verses: int | None = None
 
+    def __post_init__(self) -> None:
+        self.source_language = normalize_source_language(self.source_language)
+        if not self.ocr_langs:
+            self.ocr_langs = DEFAULT_OCR_LANGS[self.source_language]
+
+    @property
+    def is_prose(self) -> bool:
+        """Hindi/English books are translated paragraph by paragraph."""
+        return self.source_language in {"hindi", "english"}
+
     def validate(self) -> None:
+        # Re-normalize in case a caller mutated the field after creation.
+        self.source_language = normalize_source_language(self.source_language)
+        if not self.ocr_langs:
+            self.ocr_langs = DEFAULT_OCR_LANGS[self.source_language]
         if self.split_spreads not in {"auto", "always", "never"}:
             raise ValueError("--split-spreads must be auto, always or never")
         if self.image_frequency not in {"scene", "chapter", "verse", "section"}:
             raise ValueError("--image-frequency must be scene, chapter or verse")
         if self.llm_backend not in {"ollama", "llamacpp"}:
             raise ValueError("--llm-backend must be ollama or llamacpp")
-        if self.dpi < 150:
-            raise ValueError("DPI below 150 is too low for Devanagari OCR; use 300")
-        if self.image_every < 1:
-            raise ValueError("--image-every must be >= 1")
+        if not 150 <= self.dpi <= 600:
+            raise ValueError("DPI must be between 150 and 600; use 300")
+        if not 1 <= self.image_every <= 100:
+            raise ValueError("--image-every must be between 1 and 100")
+        if not 256 <= self.image_size <= 2048:
+            raise ValueError("--image-size must be between 256 and 2048")
         if not 1 <= self.workers <= 64:
             raise ValueError("--workers must be between 1 and 64")
+        if self.summary_min_words is not None and not (
+                1 <= self.summary_min_words <= 10000):
+            raise ValueError("--summary-min-words must be between 1 and 10000")
+        if self.max_verses is not None and not 1 <= self.max_verses <= 100000:
+            raise ValueError("--max-verses must be between 1 and 100000")
+        if not 10 <= self.llm_timeout <= 7200:
+            raise ValueError("LLM timeout must be between 10 and 7200 seconds")
+        if not 0 <= self.llm_retries <= 10:
+            raise ValueError("LLM retries must be between 0 and 10")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",
+                            self.output_name or "") or ".." in self.output_name:
+            raise ValueError(
+                "Output name must use only letters, numbers, dot, dash or "
+                "underscore, with no path separators")
+        if self.ocr_langs and not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_]*(\+[A-Za-z][A-Za-z0-9_]*)*",
+                self.ocr_langs):
+            raise ValueError(
+                "OCR languages must look like san+hin, hin or eng")
+        for label, model in (
+                ("Model", self.llm_model),
+                ("Quality model", self.quality_model),
+                ("Correction model", self.correction_model),
+                ("Vision model", self.vision_model),
+                ("Review model", self.review_model)):
+            if model is not None and (
+                    not str(model).strip() or len(str(model)) > 200
+                    or any(ch.isspace() for ch in str(model))):
+                raise ValueError(f"{label} name is invalid")
+        if self.images and (not self.image_model.strip()
+                            or not self.image_style.strip()):
+            raise ValueError("Image model and image style cannot be blank")
         # Hard guarantee for this project: the LLM endpoint must be local.
-        host = urlparse(self.llm_url).hostname
-        if host not in LOCAL_HOSTS:
+        parsed_url = urlparse(self.llm_url)
+        host = parsed_url.hostname
+        if parsed_url.scheme not in {"http", "https"} or host not in LOCAL_HOSTS:
             raise ValueError(
                 f"Refusing non-local LLM URL {self.llm_url!r}. "
                 "This tool is fully local: use 127.0.0.1 / localhost only."

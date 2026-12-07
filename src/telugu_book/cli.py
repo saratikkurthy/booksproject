@@ -13,20 +13,34 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="telugu-book",
         description=(
-            "Fully local Sanskrit/Hindi scanned PDF -> Telugu book "
-            "(Telugu lipi, pratipadartha, tatparyam, longer summary, images; "
-            "DOCX + PDF with clickable TOC; checkpoint/resume). No cloud APIs."
+            "Fully local Sanskrit/Hindi/English PDF -> Telugu book. "
+            "Sanskrit: Telugu lipi, pratipadartha, tatparyam, longer "
+            "summary. Hindi/English: paragraph-wise Telugu translation. "
+            "Images; DOCX + PDF with clickable TOC; checkpoint/resume. "
+            "No cloud APIs."
         ),
     )
-    p.add_argument("input_pdf", nargs="?", type=Path, help="Scanned (or digital) Devanagari PDF")
+    p.add_argument("input_pdf", nargs="?", type=Path, help="Scanned (or digital) source PDF")
     p.add_argument("--web", action="store_true",
                    help="Start the local web interface + chatbot (all progress in browser)")
-    p.add_argument("--host", default="127.0.0.1", help="Web UI bind address")
+    p.add_argument("--host", default="0.0.0.0", help="Web UI bind address (LAN, access-code protected)")
     p.add_argument("--port", type=int, default=64765, help="Web UI port")
     p.add_argument("--web-data-dir", type=Path, default=Path("web-data"),
                    help="Web UI jobs/outputs folder")
     p.add_argument("--check", action="store_true",
-                   help="Verify packages, tesseract san+hin, fonts, LibreOffice, local model; fail fast")
+                   help="Verify packages, tesseract languages, fonts, LibreOffice, local model; fail fast")
+    p.add_argument("--source-language", default="sanskrit",
+                   choices=["sanskrit", "hindi", "english", "sanskrit-hindi"],
+                   help="Source book language: sanskrit = verse mode with "
+                        "pratipadartha/tatparyam/vivaranam (default; "
+                        "sanskrit-hindi is an alias); hindi/english = "
+                        "paragraph-wise Telugu translation")
+    p.add_argument("--english", dest="source_language",
+                   action="store_const", const="english",
+                   help="Alias for --source-language english")
+    p.add_argument("--hindi", dest="source_language",
+                   action="store_const", const="hindi",
+                   help="Alias for --source-language hindi")
     p.add_argument("--ocr-only", action="store_true",
                    help="OCR + save raw text only, no LLM calls (judge OCR quality first)")
     p.add_argument("--sample", action="store_true",
@@ -38,7 +52,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--subtitle", help="Cover/title-page subtitle")
     p.add_argument("--source-note", help="Source/manuscript note for title page and introduction")
     p.add_argument("--dpi", type=int, default=300)
-    p.add_argument("--ocr-langs", default="san+hin")
+    p.add_argument("--ocr-langs", default=None,
+                   help="Tesseract languages (default: san+hin for Sanskrit, "
+                        "hin for Hindi, eng for English)")
     p.add_argument("--no-ocr", dest="ocr", action="store_false",
                    help="Digital PDFs only: never OCR")
     p.add_argument("--force-ocr", action="store_true",
@@ -102,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--retry-failed", action="store_true",
                    help="Reprocess only previously failed pages/verses/images (plus unfinished)")
     p.add_argument("--max-verses", type=int, default=None,
-                   help="Stop after N verses (extra sample control)")
+                   help="Stop after N verses/paragraphs (extra sample control)")
     return p
 
 
@@ -123,6 +139,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         source_note=args.source_note,
         pages=pages,
         dpi=args.dpi,
+        source_language=args.source_language,
         ocr=args.ocr,
         force_ocr=args.force_ocr,
         ocr_langs=args.ocr_langs,

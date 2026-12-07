@@ -39,10 +39,17 @@ def _devanagari_count(text: str) -> int:
     return len(re.findall(r"[\u0900-\u097f]", text or ""))
 
 
-def _correction_guardrail(raw_text: str, corrected: str) -> str:
+def _source_letter_count(text: str, source_language: str) -> int:
+    if source_language == "english":
+        return len(re.findall(r"[A-Za-z]", text or ""))
+    return _devanagari_count(text)
+
+
+def _correction_guardrail(raw_text: str, corrected: str,
+                          source_language: str = "sanskrit") -> str:
     """Keep raw OCR if correction deletes text or invents unreadable gaps."""
-    raw_dev = _devanagari_count(raw_text)
-    corrected_dev = _devanagari_count(corrected)
+    raw_dev = _source_letter_count(raw_text, source_language)
+    corrected_dev = _source_letter_count(corrected, source_language)
     if raw_dev >= 100 and corrected_dev < raw_dev * 0.55:
         return raw_text
     if corrected.count(UNREADABLE) > max(2, raw_text.count(UNREADABLE) + 2):
@@ -88,7 +95,8 @@ def _apply_correction_edits(raw_text: str, data) -> str:
 
 
 def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
-                     log: Callable[[str], None] | None = None) -> str:
+                     log: Callable[[str], None] | None = None,
+                     source_language: str = "sanskrit") -> str:
     """Correct one page, chunking long pages at paragraph boundaries.
 
     The model returns only changed lines; unchanged lines are copied
@@ -104,19 +112,19 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             # full-page correction is more predictable for these pages.
             if log:
                 log("  dense page: using full-page OCR correction")
-            system, prompt = prompts.ocr_correction(raw_text)
+            system, prompt = prompts.ocr_correction(raw_text, source_language)
             corrected = generate_local(
                 llm, system, prompt,
                 temperature=0.1,
                 max_tokens=3000,
                 context_tokens=8192,
             )
-            return _correction_guardrail(raw_text, corrected)
+            return _correction_guardrail(raw_text, corrected, source_language)
         numbered = "\n".join(
             f"{index}|{line}"
             for index, line in enumerate(raw_text.split("\n"), 1)
         )
-        system, prompt = prompts.ocr_correction_edits(numbered)
+        system, prompt = prompts.ocr_correction_edits(numbered, source_language)
         try:
             response = generate_local(
                 llm, system, prompt,
@@ -128,7 +136,7 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             )
             corrected = _apply_correction_edits(
                 raw_text, parse_json_response(response))
-            return _correction_guardrail(raw_text, corrected)
+            return _correction_guardrail(raw_text, corrected, source_language)
         except LLMUnavailableError:
             # Ollama infrastructure failure is not malformed content:
             # do not make another doomed fallback call.
@@ -139,14 +147,14 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             if log:
                 log(f"  OCR line-edit correction unusable ({exc}); "
                     "falling back to full-page correction")
-            system, prompt = prompts.ocr_correction(raw_text)
+            system, prompt = prompts.ocr_correction(raw_text, source_language)
             corrected = generate_local(
                 llm, system, prompt,
                 temperature=0.1,
                 max_tokens=3000,
                 context_tokens=8192,
             )
-            return _correction_guardrail(raw_text, corrected)
+            return _correction_guardrail(raw_text, corrected, source_language)
     chunks, current = [], ""
     for para in raw_text.split("\n"):
         if len(current) + len(para) + 1 > max_chars and current:
@@ -156,8 +164,9 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             current = f"{current}\n{para}" if current else para
     if current:
         chunks.append(current)
-    return "\n".join(correct_ocr_page(llm, c, max_chars, log=log)
-                     for c in chunks)
+    return "\n".join(correct_ocr_page(
+        llm, c, max_chars, log=log, source_language=source_language)
+        for c in chunks)
 
 
 def _apply_verse_token_edits(text: str, data) -> str:
@@ -768,6 +777,109 @@ def generate_verse(
         review_verse_fields(review_llm or llm, verse, context=context, progress=progress)
         if checkpoint:
             checkpoint(verse)
+    verse.status = "done"
+    verse.error = ""
+    if checkpoint:
+        checkpoint(verse)
+
+
+def _clean_translation(text: str) -> str:
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:telugu)?\s*|\s*```$", "", text,
+                  flags=re.MULTILINE).strip()
+    text = re.sub(
+        r"^(?:తెలుగు అనువాదం|అనువాదం|Translation)\s*:\s*", "", text)
+    if len(text) >= 2 and text[0] in "\"“" and text[-1] in "\"”":
+        text = text[1:-1].strip()
+    return text
+
+
+def translate_paragraph(
+    llm,
+    verse: Verse,
+    context: str = "",
+    progress: Callable[[str], None] | None = None,
+    checkpoint: Callable[[Verse], None] | None = None,
+    quality_review: bool = True,
+    review_llm=None,
+    attempts: int = 3,
+) -> None:
+    """Translate one Hindi/English paragraph faithfully into Telugu.
+
+    No pratipadartha/tatparyam/vivaranam/bhavam fields are produced in
+    prose mode; the Telugu translation is the book body text.
+    """
+    source = verse.source_text or verse.devanagari
+    language = verse.source_language or "english"
+    if verse.translation and contains_telugu(verse.translation):
+        verse.telugu = verse.translation
+        verse.status = "done"
+        verse.error = ""
+        return
+    last: Exception | None = None
+    last_usable = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            feedback = ""
+            if attempt > 1:
+                feedback = (
+                    "IMPORTANT: the previous reply failed validation: "
+                    f"{last}. Return only the complete Telugu translation.")
+            system, prompt = prompts.translate_paragraph(
+                source, language, context=context,
+                retry_feedback=feedback)
+            text = _clean_translation(generate_local(
+                llm, system, prompt, temperature=0.15,
+                max_tokens=min(3000, max(500, len(source) * 2)),
+                context_tokens=8192))
+            if contains_telugu(text):
+                last_usable = text
+            if not contains_telugu(text) or word_count(text) < 2:
+                raise ValueError("translation is not usable Telugu")
+            if re.search(r"(?:ప్రతిపదార్థం|తాత్పర్యం|వివరణ|భావం)\s*:", text):
+                raise ValueError("translation includes a verse-field heading")
+            verse.translation = text
+            verse.telugu = text
+            break
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            last = exc
+            if progress and attempt < attempts:
+                progress(f"translation retry {attempt + 1}/{attempts}: {exc}")
+    else:
+        if last_usable:
+            verse.translation = last_usable
+            verse.telugu = last_usable
+        else:
+            raise GenerationError(
+                f"translation failed after {attempts} tries: {last}")
+    if checkpoint:
+        checkpoint(verse)
+    if quality_review:
+        if progress:
+            progress("translation quality review")
+        try:
+            system, prompt = prompts.review_translation(
+                source, verse.translation, language, context=context)
+            reviewed = _clean_translation(generate_local(
+                review_llm or llm, system, prompt, temperature=0.1,
+                max_tokens=min(3000, max(500, len(source) * 2)),
+                context_tokens=8192))
+            if contains_telugu(reviewed) and word_count(reviewed) >= 2:
+                verse.translation = reviewed
+                verse.telugu = reviewed
+            elif progress:
+                progress("translation review kept draft")
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            if progress:
+                progress(f"translation review kept draft: {exc}")
+    verse.pratipadartha = []
+    verse.tatparyam = ""
+    verse.summary = ""
+    verse.bhavam = ""
     verse.status = "done"
     verse.error = ""
     if checkpoint:

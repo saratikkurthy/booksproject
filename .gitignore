@@ -7,6 +7,4 @@ output/
 web-data/
 output-sample/
 .DS_Store
-varuna-*
-run.log
-quality-flags.*
+varuna*
