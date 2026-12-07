@@ -78,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Local model used only for OCR/page/verse correction; "
                         "main --model generates Telugu meanings. Example: "
                         "--model gemma4:26b --correction-model qwen3:32b-q4_K_M")
+    p.add_argument("--vision-model", default=None,
+                   help="Multimodal local model to transcribe page images "
+                        "instead of Tesseract, e.g. --vision-model gemma4:31b")
+    p.add_argument("--review-model", default=None,
+                   help="Different local model to cross-check/revise each "
+                        "verse draft, e.g. --review-model qwen3:32b-q4_K_M")
     p.add_argument("--think", action="store_true", default=False,
                    help="Enable model thinking/reasoning (slower, may improve meanings)")
     p.add_argument("--quality-model", default=None,
@@ -138,6 +144,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
         quality_model=args.quality_model,
         correction_model=args.correction_model,
         think=args.think,
+        vision_model=args.vision_model,
+        review_model=args.review_model,
         show_devanagari=args.show_devanagari,
         resume=args.resume,
         retry_failed=args.retry_failed,

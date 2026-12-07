@@ -180,6 +180,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     needs_llm = not config.ocr_only and (config.ocr_correction or True)
     quality_llm = None
     correction_llm = None
+    review_llm = None
     correction_model = config.correction_model or config.llm_model
     if needs_llm and llm is None:
         llm = LocalLLM(config.llm_backend, config.llm_model, config.llm_url,
@@ -205,17 +206,28 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             correction_llm = LocalLLM(
                 config.llm_backend, correction_model, config.llm_url,
                 timeout=config.llm_timeout, retries=config.llm_retries,
-                       think=config.think)
+                think=False)
             ok, detail = correction_llm.health()
             if not ok:
                 raise RuntimeError(
                     "Correction model is not available: " + detail)
             log(f"Correction model: {correction_model} "
                 "(OCR/page/verse correction only)")
+        if config.review_model and config.review_model != config.llm_model:
+            review_llm = LocalLLM(
+                config.llm_backend, config.review_model, config.llm_url,
+                timeout=config.llm_timeout, retries=config.llm_retries,
+                think=False)
+            ok, detail = review_llm.health()
+            if not ok:
+                raise RuntimeError("Review model is not available: " + detail)
+            log(f"Review model: {config.review_model} "
+                "(cross-checks each verse draft)")
     elif needs_llm:
         # Injected LLM (tests): reuse it for the selective re-run.
         quality_llm = llm
         correction_llm = llm
+        review_llm = llm
     if correction_llm is None:
         correction_llm = llm
     if config.effective_workers != config.workers:
@@ -229,6 +241,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     source_fp = fingerprint({
         "input_sha256": input_hash, "pages": pages, "dpi": config.dpi,
         "ocr": config.ocr, "force_ocr": config.force_ocr,
+        "vision_model": config.vision_model,
         "ocr_langs": config.ocr_langs,
         "preprocess": config.preprocess, "split": config.split_spreads,
         "preprocess_version": PREPROCESS_VERSION,
@@ -259,8 +272,36 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 parts = preprocess(image, config.split_spreads, config.preprocess)
                 if len(parts) > 1:
                     log("  two-page spread split into 2 pages")
-                text = "\n".join(ocr_image(part, config.ocr_langs) for part in parts)
-                if devanagari_count(text) < 500:
+                if config.vision_model:
+                    import base64 as _b64
+                    import io as _io
+                    vision_llm = LocalLLM(
+                        config.llm_backend, config.vision_model,
+                        config.llm_url, timeout=config.llm_timeout,
+                        retries=config.llm_retries, think=False)
+                    texts = []
+                    for part in parts:
+                        img = part.convert("RGB")
+                        if img.width > 1600:
+                            img = img.resize(
+                                (1600, int(img.height * 1600 / img.width)))
+                        buf = _io.BytesIO()
+                        img.save(buf, format="JPEG", quality=90)
+                        texts.append(vision_llm.generate(
+                            "You transcribe printed Devanagari pages exactly.",
+                            "Transcribe every line of this page exactly as "
+                            "printed, in Devanagari, preserving line breaks, "
+                            "verse numbers and punctuation. Do not translate, "
+                            "summarise, correct or add anything. Output only "
+                            "the transcription.",
+                            temperature=0.0, max_tokens=2500,
+                            images=[_b64.b64encode(buf.getvalue()).decode()]))
+                    text = "\n".join(texts)
+                    log(f"  vision OCR ({config.vision_model}): "
+                        f"{len(text)} chars")
+                else:
+                    text = "\n".join(ocr_image(part, config.ocr_langs) for part in parts)
+                if not config.vision_model and devanagari_count(text) < 500:
                     # A dense printed page should yield far more. Retry with
                     # untouched halves and other page-segmentation modes,
                     # keeping whichever reads the most Devanagari.
@@ -566,10 +607,20 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                          f"{chapter.subtitle_devanagari}".strip())
         if verse.speaker_devanagari:
             parts.append(f"Speaker: {verse.speaker_devanagari}")
-        if pos > 0:
-            parts.append(f"Previous verse: {readable[pos - 1].devanagari}")
-        if pos + 1 < len(readable):
-            parts.append(f"Next verse: {readable[pos + 1].devanagari}")
+        # Wider story window (5 before / 5 after, same chapter) so the
+        # model can track speaker, subject and object across the passage
+        # instead of guessing from one isolated verse.
+        window = []
+        for other in readable[max(0, pos - 5):pos + 6]:
+            if other.chapter_index != verse.chapter_index:
+                continue
+            marker = ">>>" if other is verse else "   "
+            speaker = (f" [{other.speaker_devanagari}]"
+                       if other.speaker_devanagari else "")
+            window.append(f"{marker} {other.chapter_index}."
+                          f"{other.number}{speaker} {other.devanagari}")
+        if window:
+            parts.append("Passage (>>> = this verse):\n" + "\n".join(window))
         context_by_id[verse.id] = "\n".join(parts)
 
     # ---- Stage 6-8: pratipadartha / tatparyam / vivaranam / bhavam ------
@@ -590,6 +641,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
             "summary_min_words": config.summary_min_words,
             "quality_review": config.quality_review, "think": config.think,
+            "review_model": config.review_model,
             "context": context_by_id.get(verse.id, ""),
         })
         verse.generation_fingerprint = gen_fp
@@ -598,6 +650,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
             "summary_min_words": config.summary_min_words,
             "quality_review": config.quality_review, "think": config.think,
+            "review_model": config.review_model,
             "context": context_by_id.get(verse.id, ""),
         }) for model in previous_models + (
             [config.quality_model]
@@ -717,6 +770,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         f"({len(v.devanagari)} source chars)"),
                     context=context_by_id.get(verse.id, ""),
                     quality_review=config.quality_review,
+                    review_llm=review_llm,
                 )
                 # New/unfinished fields were just generated with the current
                 # model, so the checkpoint fingerprint becomes the current
@@ -887,6 +941,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         "prompt_version": PROMPT_VERSION,
                         "summary_min_words": config.summary_min_words,
                         "quality_review": config.quality_review, "think": config.think,
+            "review_model": config.review_model,
                         "context": context_by_id.get(leader.id, ""),
                     })
                     for verse in group:

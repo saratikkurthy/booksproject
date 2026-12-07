@@ -229,15 +229,23 @@ class CheckpointTests(unittest.TestCase):
                 verse.status = "done"
                 pos = readable.index(verse)
                 context_parts = [f"Chapter: {_chapters[0].title_devanagari}"]
-                if pos > 0:
-                    context_parts.append(f"Previous verse: {readable[pos-1].devanagari}")
-                if pos + 1 < len(readable):
-                    context_parts.append(f"Next verse: {readable[pos+1].devanagari}")
+                window = []
+                for other in readable[max(0, pos - 5):pos + 6]:
+                    if other.chapter_index != verse.chapter_index:
+                        continue
+                    marker = ">>>" if other is verse else "   "
+                    speaker = (f" [{other.speaker_devanagari}]"
+                               if other.speaker_devanagari else "")
+                    window.append(f"{marker} {other.chapter_index}."
+                                  f"{other.number}{speaker} {other.devanagari}")
+                if window:
+                    context_parts.append(
+                        "Passage (>>> = this verse):\n" + "\n".join(window))
                 verse.generation_fingerprint = fingerprint({
                     "verse": verse.devanagari, "model": old_model,
                     "backend": "ollama", "prompt_version": PROMPT_VERSION,
                     "summary_min_words": None,
-                    "quality_review": True, "think": False,
+                    "quality_review": True, "think": False, "review_model": None,
                     "context": "\n".join(context_parts),
                 })
                 store.write_json(verse.to_dict(), "verses", f"{verse.id}.json")

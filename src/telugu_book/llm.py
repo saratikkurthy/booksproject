@@ -271,10 +271,14 @@ class LocalLLM:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         context_tokens: int = 8192,
+        images: list[str] | None = None,
     ) -> str:
+        user_message: dict = {"role": "user", "content": prompt}
+        if images:
+            user_message["images"] = images
         messages = [
             {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
+            user_message,
         ]
         if self.backend == "ollama":
             payload: dict = {

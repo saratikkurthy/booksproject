@@ -738,6 +738,7 @@ def generate_verse(
     progress: Callable[[str], None] | None = None,
     context: str = "",
     quality_review: bool = True,
+    review_llm=None,
 ) -> None:
     """Fill missing fields, checkpointing after each completed field."""
     if progress:
@@ -764,7 +765,7 @@ def generate_verse(
     if quality_review:
         if progress:
             progress("quality review")
-        review_verse_fields(llm, verse, context=context, progress=progress)
+        review_verse_fields(review_llm or llm, verse, context=context, progress=progress)
         if checkpoint:
             checkpoint(verse)
     verse.status = "done"

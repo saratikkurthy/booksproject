@@ -74,6 +74,11 @@ class Config:
     # a faster/more fluent Telugu model generates meanings.
     correction_model: str | None = None
     think: bool = False
+    # Multimodal local model used to transcribe page images instead of
+    # Tesseract (vision OCR). None = Tesseract.
+    vision_model: str | None = None
+    # Different local model for draft-review-revise cross-check.
+    review_model: str | None = None
     show_devanagari: bool = True
     telugu_font: str = "Noto Serif Telugu"
     devanagari_font: str = "Noto Serif Devanagari"
