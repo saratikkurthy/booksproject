@@ -59,6 +59,7 @@ from .prompts import (
 from .quality import needs_rerun, quality_flags
 from .segmentation import segment_pages
 from .transliteration import contains_telugu, devanagari_to_telugu, word_count
+from .website import detect_source_language, extract_readable, fetch_website, segment_website
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -222,7 +223,12 @@ def _log_llm_stats(log, label: str, before: dict | None, llm) -> None:
 def run_pipeline(config: Config, llm=None, image_generator=None,
                  progress_callback=None) -> dict:
     config.validate()
-    if not config.input_pdf or not config.input_pdf.exists():
+    if config.is_website:
+        if config.input_website and not config.input_website.exists() \
+                and not config.website_url:
+            raise FileNotFoundError(
+                f"Website extraction not found: {config.input_website}")
+    elif not config.input_pdf or not config.input_pdf.exists():
         raise FileNotFoundError(f"Input PDF not found: {config.input_pdf}")
     config.output_dir.mkdir(parents=True, exist_ok=True)
     log = RunLog(config.output_dir / "run.log", progress_callback)
@@ -246,11 +252,59 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         log.close()
 
 
+def _load_website(config, log) -> dict:
+    """Extracted website blocks: reuse the saved extraction on Resume,
+    fetch (SSRF-guarded) only when it is missing."""
+    if config.input_website and config.input_website.exists():
+        data = json.loads(config.input_website.read_text(encoding="utf-8"))
+        log(f"Website extraction checkpoint reused: {data.get('title')!r} "
+            f"({len(data.get('blocks', []))} block(s))")
+        return data
+    if not config.website_url:
+        raise FileNotFoundError(
+            f"Website extraction not found: {config.input_website}")
+    log(f"Fetching website: {config.website_url}")
+    fetched = fetch_website(config.website_url)
+    data = extract_readable(fetched["html"], fetched["final_url"])
+    data.update({"url": fetched["url"], "final_url": fetched["final_url"]})
+    if config.input_website:
+        config.input_website.parent.mkdir(parents=True, exist_ok=True)
+        config.input_website.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    log(f"Website fetched: {data['title']!r}, "
+        f"{len(data['blocks'])} readable block(s), "
+        f"{len(data['text'])} chars")
+    return data
+
+
 def _run(config, checkpoint, log, llm, image_generator) -> dict:
-    total_pages = pdf_page_count(config.input_pdf)
-    pages = parse_page_range(config.pages, total_pages)
-    log(f"Input: {config.input_pdf} ({total_pages} pages); processing pages {pages[0]}-{pages[-1]}"
-        if len(pages) > 1 else f"Input: {config.input_pdf}; processing page {pages[0]}")
+    website = _load_website(config, log) if config.is_website else None
+    if website is not None:
+        total_pages = 1
+        pages = [1]
+        if not config.title and website.get("title"):
+            config.title = website["title"]
+        url = config.website_url or website.get("final_url") or ""
+        if url and url not in (config.source_note or ""):
+            config.source_note = (
+                f"{config.source_note} " if config.source_note else ""
+            ) + f"Source website: {url}"
+        if config.source_language == "auto":
+            config.source_language = detect_source_language(
+                website.get("text", ""))
+            log(f"Source language auto-detected: {config.source_language} "
+                "(Devanagari page = Hindi prose, otherwise English prose; "
+                "choose Sanskrit for verse mode)")
+        log(f"Input: website {url} ({website.get('title')!r}); "
+            "headings = chapters, paragraphs = "
+            + ("verses (Sanskrit mode)" if not config.is_prose
+               else "paragraphs"))
+    else:
+        total_pages = pdf_page_count(config.input_pdf)
+        pages = parse_page_range(config.pages, total_pages)
+        log(f"Input: {config.input_pdf} ({total_pages} pages); processing pages {pages[0]}-{pages[-1]}"
+            if len(pages) > 1 else f"Input: {config.input_pdf}; processing page {pages[0]}")
 
     log(f"Source language: {config.source_language}"
         + (" (paragraph-wise Telugu translation)" if config.is_prose
@@ -313,306 +367,331 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             f"workers instead of requested {config.workers}; real-book "
             "prompts made Ollama return HTTP 500 at 16/64 workers. Set "
             "OLLAMA_NUM_PARALLEL=8.")
-
-    # ---- Stage 1+2: render / digital text / OCR, checkpoint per page ----
-    input_hash = sha256_file(config.input_pdf)
-    source_fp_data = {
-        "input_sha256": input_hash, "pages": pages, "dpi": config.dpi,
-        "ocr": config.ocr, "force_ocr": config.force_ocr,
-        "vision_model": config.vision_model,
-        "ocr_langs": config.ocr_langs,
-        "preprocess": config.preprocess, "split": config.split_spreads,
-        "preprocess_version": PREPROCESS_VERSION,
-    }
-    if config.is_prose:
-        # Sanskrit keeps its legacy fingerprint so existing checkpoints
-        # are not invalidated; prose modes can never collide with it or
-        # with each other.
-        source_fp_data["source_language"] = config.source_language
-    source_fp = fingerprint(source_fp_data)
-    raw_pages: list[tuple[int, str]] = []
-    for i, page_no in enumerate(pages, 1):
-        name = f"page-{page_no:04d}.raw"
-        cached = checkpoint.read_guarded_text(name, source_fp) if config.resume else None
-        if cached is not None and not (config.retry_failed and checkpoint.is_failed(name)):
-            log(f"page {i}/{len(pages)} (PDF page {page_no}): OCR checkpoint reused")
-            raw_pages.append((page_no, cached))
-            continue
-        log(f"page {i}/{len(pages)} (PDF page {page_no}): rendering/OCR")
-        try:
-            text = "" if config.force_ocr else _digital_text(config, page_no)
-            if text:
-                log(f"  digital text layer found ({len(text)} chars); OCR skipped")
-            elif not config.ocr:
-                text = UNREADABLE
-            else:
-                image = render_page(config.input_pdf, page_no, config.dpi)
-                gray = image.convert("L")
-                histogram = gray.histogram()
-                ink = sum(histogram[:180]) / max(1, image.width * image.height)
-                log(f"  rendered page {page_no}: {image.width}x{image.height}px, "
-                    f"ink coverage {ink * 100:.2f}%")
-                parts = preprocess(image, config.split_spreads, config.preprocess)
-                if len(parts) > 1:
-                    log("  two-page spread split into 2 pages")
-                if config.vision_model:
-                    import base64 as _b64
-                    import io as _io
-                    vision_llm = LocalLLM(
-                        config.llm_backend, config.vision_model,
-                        config.llm_url, timeout=config.llm_timeout,
-                        retries=config.llm_retries, think=False)
-                    texts = []
-                    for part in parts:
-                        img = part.convert("RGB")
-                        if img.width > 1600:
-                            img = img.resize(
-                                (1600, int(img.height * 1600 / img.width)))
-                        buf = _io.BytesIO()
-                        img.save(buf, format="JPEG", quality=90)
-                        _lang_name = {"english": "English",
-                                      "hindi": "Hindi Devanagari"}.get(
-                                          config.source_language,
-                                          "Devanagari")
-                        texts.append(vision_llm.generate(
-                            f"You transcribe printed {_lang_name} pages exactly.",
-                            "Transcribe every line of this page exactly as "
-                            f"printed, in {_lang_name}, preserving line breaks, "
-                            "numbers and punctuation. Do not translate, "
-                            "summarise, correct or add anything. Output only "
-                            "the transcription.",
-                            temperature=0.0, max_tokens=2500,
-                            images=[_b64.b64encode(buf.getvalue()).decode()]))
-                    text = "\n".join(texts)
-                    log(f"  vision OCR ({config.vision_model}): "
-                        f"{len(text)} chars")
-                else:
-                    text = "\n".join(ocr_image(part, config.ocr_langs) for part in parts)
-                if (not config.vision_model
-                        and _source_letter_count(
-                            text, config.source_language) < 500):
-                    # A dense printed page should yield far more. Retry with
-                    # untouched halves and other page-segmentation modes,
-                    # keeping whichever reads the most source letters.
-                    log(f"  OCR yielded only "
-                        f"{_source_letter_count(text, config.source_language)} "
-                        "source letters; trying OCR fallback variants")
-                    raw_parts = preprocess(image, config.split_spreads, False)
-                    from PIL import Image as PILImage
-
-                    def transformed(source, operation):
-                        return [part.transpose(operation) for part in source]
-
-                    if config.source_language == "english":
-                        variants = [
-                            ("raw halves, psm 6", raw_parts,
-                             config.ocr_langs, 6),
-                            ("raw halves, psm 4", raw_parts,
-                             config.ocr_langs, 4),
-                            ("preprocessed, psm 4", parts,
-                             config.ocr_langs, 4),
-                            ("whole page, psm 4",
-                             preprocess(image, "never", False),
-                             config.ocr_langs, 4),
-                        ]
-                    else:
-                        variants = [
-                            ("mirrored halves, psm 6",
-                             transformed(parts, PILImage.FLIP_LEFT_RIGHT),
-                             config.ocr_langs, 6),
-                            ("rotated 180 halves, psm 6",
-                             transformed(parts, PILImage.ROTATE_180),
-                             config.ocr_langs, 6),
-                            ("flipped vertical halves, psm 6",
-                             transformed(parts, PILImage.FLIP_TOP_BOTTOM),
-                             config.ocr_langs, 6),
-                            ("raw halves, psm 6", raw_parts,
-                             config.ocr_langs, 6),
-                            ("raw halves, psm 4", raw_parts,
-                             config.ocr_langs, 4),
-                            ("preprocessed, psm 4", parts,
-                             config.ocr_langs, 4),
-                            ("raw halves, hin, psm 6", raw_parts, "hin", 6),
-                            ("whole page, psm 4",
-                             preprocess(image, "never", False),
-                             config.ocr_langs, 4),
-                        ]
-                    for label, variant_parts, langs, psm in variants:
-                        try:
-                            candidate = "\n".join(
-                                ocr_image(part, langs, psm=psm)
-                                for part in variant_parts)
-                        except Exception as exc:
-                            log(f"    {label}: failed ({exc})")
-                            continue
-                        log(f"    {label}: "
-                            f"{_source_letter_count(candidate, config.source_language)} "
-                            "source letters")
-                        if (_source_letter_count(candidate, config.source_language)
-                                > _source_letter_count(
-                                    text, config.source_language)):
-                            text = candidate
-            log(f"  raw OCR page {page_no}: {len(text)} chars")
-            checkpoint.write_guarded_text(name, text, source_fp, {"page": page_no})
-            checkpoint.clear_failed(name)
-        except Exception as exc:
-            log(f"  FAILED page {page_no}: {exc} (marked unreadable, continuing)")
-            checkpoint.mark_failed(name, "ocr", str(exc))
-            text = UNREADABLE
-        raw_pages.append((page_no, text))
-
-    checkpoint.write_text(
-        "\n\n".join(f"--- page {n} ---\n{t}" for n, t in raw_pages),
-        "raw_ocr.txt",
-    )
-    # Also copy raw OCR next to the outputs for easy inspection.
-    (config.output_dir / f"{config.output_name}.raw-ocr.txt").write_text(
-        "\n\n".join(f"--- page {n} ---\n{t}" for n, t in raw_pages), encoding="utf-8"
-    )
-    if config.ocr_only:
-        log("OCR-only mode: raw OCR saved. Judge OCR quality before the full run.")
-        return {"ocr_only": True, "pages": len(pages),
-                "raw_ocr": str(config.output_dir / f"{config.output_name}.raw-ocr.txt")}
-
-    # ---- Stage 3: local-LLM OCR correction, checkpoint per page ----------
     previous_models = (
         [m for m in config.previous_llm_models if m and m != config.llm_model]
         if config.keep_completed_on_model_change else [])
-    if previous_models:
-        log(f"Model for new/unfinished work: {config.llm_model}; completed "
-            f"checkpoints from {', '.join(previous_models)} will be kept")
-    corrected_by_index: dict[int, str] = {}
-    correction_cache: dict[str, str] = {}
-    pending_corrections: dict[str, list[dict]] = {}
-    for i, (page_no, raw) in enumerate(raw_pages, 1):
-        name = f"page-{page_no:04d}.corrected"
-        # A typeset digital text layer is already the printed reading.
-        # The Varuna benchmark showed LLM "correction" corrupting it
-        # (शौनकाद्या -> शौनकाद्, स्नात्वा -> स्तात्वा, अव्ययाय -> वयस्याय),
-        # so digital pages bypass correction and are preserved exactly;
-        # segmentation only rejoins split conjuncts and drops headers.
-        is_digital = (not config.force_ocr
-                      and bool(_digital_text(config, page_no)))
-        correction_on = config.ocr_correction and not is_digital
 
-        def correction_fp(model, prompt_version=PROMPT_VERSION):
-            data = {
-                "raw_sha256": fingerprint(raw), "correction": correction_on,
-                "digital": is_digital,
-                "model": model if correction_on else None,
-                "prompt_version": prompt_version,
-            }
-            if config.is_prose:
-                data["source_language"] = config.source_language
-            return fingerprint(data)
+    if website is not None:
+        # Clean digital text: no OCR and no LLM correction (same rule as
+        # a typeset PDF text layer). Raw/corrected files still written
+        # so downloads/chat/review behave exactly like a PDF job.
+        extracted = website.get("text", "")
+        if not extracted.strip():
+            raise ValueError(
+                "No readable text found on that web page. It may need "
+                "JavaScript/login, or the URL may not be an article page.")
+        raw_pages = [(1, extracted)]
+        (config.output_dir / f"{config.output_name}.raw-ocr.txt").write_text(
+            extracted, encoding="utf-8")
+        (config.output_dir / f"{config.output_name}.extracted.txt").write_text(
+            extracted, encoding="utf-8")
+        if config.ocr_only:
+            log("OCR-only mode: extracted website text saved.")
+            return {"ocr_only": True, "pages": 1,
+                    "raw_ocr": str(config.output_dir
+                                   / f"{config.output_name}.raw-ocr.txt")}
+        corrected_by_index = {1: extracted}
+        log("Website text preserved exactly; OCR/correction skipped")
+    else:
+        # ---- Stage 1+2: render / digital text / OCR, checkpoint per page ----
+        input_hash = sha256_file(config.input_pdf)
+        source_fp_data = {
+            "input_sha256": input_hash, "pages": pages, "dpi": config.dpi,
+            "ocr": config.ocr, "force_ocr": config.force_ocr,
+            "vision_model": config.vision_model,
+            "ocr_langs": config.ocr_langs,
+            "preprocess": config.preprocess, "split": config.split_spreads,
+            "preprocess_version": PREPROCESS_VERSION,
+        }
+        if config.is_prose:
+            # Sanskrit keeps its legacy fingerprint so existing checkpoints
+            # are not invalidated; prose modes can never collide with it or
+            # with each other.
+            source_fp_data["source_language"] = config.source_language
+        source_fp = fingerprint(source_fp_data)
+        raw_pages: list[tuple[int, str]] = []
+        for i, page_no in enumerate(pages, 1):
+            name = f"page-{page_no:04d}.raw"
+            cached = checkpoint.read_guarded_text(name, source_fp) if config.resume else None
+            if cached is not None and not (config.retry_failed and checkpoint.is_failed(name)):
+                log(f"page {i}/{len(pages)} (PDF page {page_no}): OCR checkpoint reused")
+                raw_pages.append((page_no, cached))
+                continue
+            log(f"page {i}/{len(pages)} (PDF page {page_no}): rendering/OCR")
+            try:
+                text = "" if config.force_ocr else _digital_text(config, page_no)
+                if text:
+                    log(f"  digital text layer found ({len(text)} chars); OCR skipped")
+                elif not config.ocr:
+                    text = UNREADABLE
+                else:
+                    image = render_page(config.input_pdf, page_no, config.dpi)
+                    gray = image.convert("L")
+                    histogram = gray.histogram()
+                    ink = sum(histogram[:180]) / max(1, image.width * image.height)
+                    log(f"  rendered page {page_no}: {image.width}x{image.height}px, "
+                        f"ink coverage {ink * 100:.2f}%")
+                    parts = preprocess(image, config.split_spreads, config.preprocess)
+                    if len(parts) > 1:
+                        log("  two-page spread split into 2 pages")
+                    if config.vision_model:
+                        import base64 as _b64
+                        import io as _io
+                        vision_llm = LocalLLM(
+                            config.llm_backend, config.vision_model,
+                            config.llm_url, timeout=config.llm_timeout,
+                            retries=config.llm_retries, think=False)
+                        texts = []
+                        for part in parts:
+                            img = part.convert("RGB")
+                            if img.width > 1600:
+                                img = img.resize(
+                                    (1600, int(img.height * 1600 / img.width)))
+                            buf = _io.BytesIO()
+                            img.save(buf, format="JPEG", quality=90)
+                            _lang_name = {"english": "English",
+                                          "hindi": "Hindi Devanagari"}.get(
+                                              config.source_language,
+                                              "Devanagari")
+                            texts.append(vision_llm.generate(
+                                f"You transcribe printed {_lang_name} pages exactly.",
+                                "Transcribe every line of this page exactly as "
+                                f"printed, in {_lang_name}, preserving line breaks, "
+                                "numbers and punctuation. Do not translate, "
+                                "summarise, correct or add anything. Output only "
+                                "the transcription.",
+                                temperature=0.0, max_tokens=2500,
+                                images=[_b64.b64encode(buf.getvalue()).decode()]))
+                        text = "\n".join(texts)
+                        log(f"  vision OCR ({config.vision_model}): "
+                            f"{len(text)} chars")
+                    else:
+                        text = "\n".join(ocr_image(part, config.ocr_langs) for part in parts)
+                    if (not config.vision_model
+                            and _source_letter_count(
+                                text, config.source_language) < 500):
+                        # A dense printed page should yield far more. Retry with
+                        # untouched halves and other page-segmentation modes,
+                        # keeping whichever reads the most source letters.
+                        log(f"  OCR yielded only "
+                            f"{_source_letter_count(text, config.source_language)} "
+                            "source letters; trying OCR fallback variants")
+                        raw_parts = preprocess(image, config.split_spreads, False)
+                        from PIL import Image as PILImage
 
-        fp = correction_fp(correction_model)
-        candidate_fps = [fp] + [correction_fp(model)
-                                for model in previous_models] + [
-            correction_fp(model, LEGACY_PROMPT_VERSION)
-            for model in [correction_model] + previous_models]
-        cached, matched_fp = (
-            checkpoint.read_guarded_text_any(name, candidate_fps)
-            if config.resume else (None, None))
-        if cached is not None and not (config.retry_failed and checkpoint.is_failed(name)):
-            kept = " (completed with previous model; kept)" \
-                if matched_fp != fp else ""
-            log(f"page {i}/{len(raw_pages)}: correction checkpoint reused{kept}")
-            correction_cache[fp] = cached
-            corrected_by_index[i] = cached
-            continue
-        if fp in correction_cache and not (
-                config.retry_failed and checkpoint.is_failed(name)):
-            corrected = correction_cache[fp]
-            log(f"page {i}/{len(raw_pages)}: identical page correction reused")
+                        def transformed(source, operation):
+                            return [part.transpose(operation) for part in source]
+
+                        if config.source_language == "english":
+                            variants = [
+                                ("raw halves, psm 6", raw_parts,
+                                 config.ocr_langs, 6),
+                                ("raw halves, psm 4", raw_parts,
+                                 config.ocr_langs, 4),
+                                ("preprocessed, psm 4", parts,
+                                 config.ocr_langs, 4),
+                                ("whole page, psm 4",
+                                 preprocess(image, "never", False),
+                                 config.ocr_langs, 4),
+                            ]
+                        else:
+                            variants = [
+                                ("mirrored halves, psm 6",
+                                 transformed(parts, PILImage.FLIP_LEFT_RIGHT),
+                                 config.ocr_langs, 6),
+                                ("rotated 180 halves, psm 6",
+                                 transformed(parts, PILImage.ROTATE_180),
+                                 config.ocr_langs, 6),
+                                ("flipped vertical halves, psm 6",
+                                 transformed(parts, PILImage.FLIP_TOP_BOTTOM),
+                                 config.ocr_langs, 6),
+                                ("raw halves, psm 6", raw_parts,
+                                 config.ocr_langs, 6),
+                                ("raw halves, psm 4", raw_parts,
+                                 config.ocr_langs, 4),
+                                ("preprocessed, psm 4", parts,
+                                 config.ocr_langs, 4),
+                                ("raw halves, hin, psm 6", raw_parts, "hin", 6),
+                                ("whole page, psm 4",
+                                 preprocess(image, "never", False),
+                                 config.ocr_langs, 4),
+                            ]
+                        for label, variant_parts, langs, psm in variants:
+                            try:
+                                candidate = "\n".join(
+                                    ocr_image(part, langs, psm=psm)
+                                    for part in variant_parts)
+                            except Exception as exc:
+                                log(f"    {label}: failed ({exc})")
+                                continue
+                            log(f"    {label}: "
+                                f"{_source_letter_count(candidate, config.source_language)} "
+                                "source letters")
+                            if (_source_letter_count(candidate, config.source_language)
+                                    > _source_letter_count(
+                                        text, config.source_language)):
+                                text = candidate
+                log(f"  raw OCR page {page_no}: {len(text)} chars")
+                checkpoint.write_guarded_text(name, text, source_fp, {"page": page_no})
+                checkpoint.clear_failed(name)
+            except Exception as exc:
+                log(f"  FAILED page {page_no}: {exc} (marked unreadable, continuing)")
+                checkpoint.mark_failed(name, "ocr", str(exc))
+                text = UNREADABLE
+            raw_pages.append((page_no, text))
+
+        checkpoint.write_text(
+            "\n\n".join(f"--- page {n} ---\n{t}" for n, t in raw_pages),
+            "raw_ocr.txt",
+        )
+        # Also copy raw OCR next to the outputs for easy inspection.
+        (config.output_dir / f"{config.output_name}.raw-ocr.txt").write_text(
+            "\n\n".join(f"--- page {n} ---\n{t}" for n, t in raw_pages), encoding="utf-8"
+        )
+        if config.ocr_only:
+            log("OCR-only mode: raw OCR saved. Judge OCR quality before the full run.")
+            return {"ocr_only": True, "pages": len(pages),
+                    "raw_ocr": str(config.output_dir / f"{config.output_name}.raw-ocr.txt")}
+
+        # ---- Stage 3: local-LLM OCR correction, checkpoint per page ----------
+        previous_models = (
+            [m for m in config.previous_llm_models if m and m != config.llm_model]
+            if config.keep_completed_on_model_change else [])
+        if previous_models:
+            log(f"Model for new/unfinished work: {config.llm_model}; completed "
+                f"checkpoints from {', '.join(previous_models)} will be kept")
+        corrected_by_index: dict[int, str] = {}
+        correction_cache: dict[str, str] = {}
+        pending_corrections: dict[str, list[dict]] = {}
+        for i, (page_no, raw) in enumerate(raw_pages, 1):
+            name = f"page-{page_no:04d}.corrected"
+            # A typeset digital text layer is already the printed reading.
+            # The Varuna benchmark showed LLM "correction" corrupting it
+            # (शौनकाद्या -> शौनकाद्, स्नात्वा -> स्तात्वा, अव्ययाय -> वयस्याय),
+            # so digital pages bypass correction and are preserved exactly;
+            # segmentation only rejoins split conjuncts and drops headers.
+            is_digital = (not config.force_ocr
+                          and bool(_digital_text(config, page_no)))
+            correction_on = config.ocr_correction and not is_digital
+
+            def correction_fp(model, prompt_version=PROMPT_VERSION):
+                data = {
+                    "raw_sha256": fingerprint(raw), "correction": correction_on,
+                    "digital": is_digital,
+                    "model": model if correction_on else None,
+                    "prompt_version": prompt_version,
+                }
+                if config.is_prose:
+                    data["source_language"] = config.source_language
+                return fingerprint(data)
+
+            fp = correction_fp(correction_model)
+            candidate_fps = [fp] + [correction_fp(model)
+                                    for model in previous_models] + [
+                correction_fp(model, LEGACY_PROMPT_VERSION)
+                for model in [correction_model] + previous_models]
+            cached, matched_fp = (
+                checkpoint.read_guarded_text_any(name, candidate_fps)
+                if config.resume else (None, None))
+            if cached is not None and not (config.retry_failed and checkpoint.is_failed(name)):
+                kept = " (completed with previous model; kept)" \
+                    if matched_fp != fp else ""
+                log(f"page {i}/{len(raw_pages)}: correction checkpoint reused{kept}")
+                correction_cache[fp] = cached
+                corrected_by_index[i] = cached
+                continue
+            if fp in correction_cache and not (
+                    config.retry_failed and checkpoint.is_failed(name)):
+                corrected = correction_cache[fp]
+                log(f"page {i}/{len(raw_pages)}: identical page correction reused")
+                checkpoint.write_guarded_text(name, corrected, fp, {"page": page_no})
+                corrected_by_index[i] = corrected
+                continue
+            source_letters = _source_letter_count(raw, config.source_language)
+            unreadable_threshold = 20 if config.is_prose else 100
+            if source_letters < unreadable_threshold and not is_digital:
+                log(f"  page {page_no}: only {source_letters} source letters "
+                    "in raw OCR; marking page unreadable")
+                corrected = UNREADABLE
+            elif not correction_on or raw.strip() == UNREADABLE:
+                if is_digital:
+                    log(f"  page {page_no}: digital text preserved exactly; "
+                        "LLM correction skipped")
+                corrected = raw
+            else:
+                # Group identical pages so parallel workers never generate the
+                # same correction twice.
+                pending_corrections.setdefault(fp, []).append({
+                    "index": i, "page_no": page_no, "raw": raw, "name": name,
+                })
+                continue
+            log(f"  corrected page {page_no}: {len(raw)} raw chars -> "
+                f"{len(corrected)} corrected chars, "
+                f"{corrected.count(UNREADABLE)} unreadable marker(s)")
+            log(f"page {i}/{len(raw_pages)}: correction complete")
+            correction_cache[fp] = corrected
             checkpoint.write_guarded_text(name, corrected, fp, {"page": page_no})
             corrected_by_index[i] = corrected
-            continue
-        source_letters = _source_letter_count(raw, config.source_language)
-        unreadable_threshold = 20 if config.is_prose else 100
-        if source_letters < unreadable_threshold and not is_digital:
-            log(f"  page {page_no}: only {source_letters} source letters "
-                "in raw OCR; marking page unreadable")
-            corrected = UNREADABLE
-        elif not correction_on or raw.strip() == UNREADABLE:
-            if is_digital:
-                log(f"  page {page_no}: digital text preserved exactly; "
-                    "LLM correction skipped")
-            corrected = raw
-        else:
-            # Group identical pages so parallel workers never generate the
-            # same correction twice.
-            pending_corrections.setdefault(fp, []).append({
-                "index": i, "page_no": page_no, "raw": raw, "name": name,
-            })
-            continue
-        log(f"  corrected page {page_no}: {len(raw)} raw chars -> "
-            f"{len(corrected)} corrected chars, "
-            f"{corrected.count(UNREADABLE)} unreadable marker(s)")
-        log(f"page {i}/{len(raw_pages)}: correction complete")
-        correction_cache[fp] = corrected
-        checkpoint.write_guarded_text(name, corrected, fp, {"page": page_no})
-        corrected_by_index[i] = corrected
 
-    if pending_corrections:
-        log(f"Parallel OCR correction: {len(pending_corrections)} page(s) "
-            f"with {config.effective_workers} worker(s). Ollama must be started with "
-            f"OLLAMA_NUM_PARALLEL={config.effective_workers} for true parallelism.")
-        correction_started = time.monotonic()
-        correction_stats_before = _llm_total_snapshot(llm)
-        correction_stop = threading.Event()
+        if pending_corrections:
+            log(f"Parallel OCR correction: {len(pending_corrections)} page(s) "
+                f"with {config.effective_workers} worker(s). Ollama must be started with "
+                f"OLLAMA_NUM_PARALLEL={config.effective_workers} for true parallelism.")
+            correction_started = time.monotonic()
+            correction_stats_before = _llm_total_snapshot(llm)
+            correction_stop = threading.Event()
 
-        def correct_group(fp: str, entries: list[dict]) -> None:
-            if correction_stop.is_set():
-                return
-            leader = entries[0]
-            raw = leader["raw"]
-            log(f"page {leader['index']}/{len(raw_pages)}: "
-                "OCR correction (local LLM)")
-            stats_before = _llm_stats_snapshot(correction_llm)
-            error: Exception | None = None
-            try:
-                corrected = correct_ocr_page(
-                    correction_llm, raw, log=log,
-                    source_language=config.source_language)
-                _log_llm_stats(log, "OCR correction", stats_before, correction_llm)
-            except LLMUnavailableError as exc:
-                correction_stop.set()
-                log(f"  STOPPING OCR correction: {exc} Page "
-                    f"{leader['page_no']} was not marked failed and no raw-OCR "
-                    "fallback checkpoint was written; restart Ollama, then Resume.")
-                raise
-            except Exception as exc:
-                error = exc
-                corrected = raw
-            for entry in entries:
-                page_no = entry["page_no"]
-                if error is not None:
-                    log(f"  FAILED correction page {page_no}: {error} "
-                        "(using raw OCR, marked)")
-                    checkpoint.mark_failed(
-                        entry["name"], "ocr-correction", str(error))
-                else:
-                    checkpoint.clear_failed(entry["name"])
-                log(f"  corrected page {page_no}: {len(raw)} raw chars -> "
-                    f"{len(corrected)} corrected chars, "
-                    f"{corrected.count(UNREADABLE)} unreadable marker(s)")
-                checkpoint.write_guarded_text(
-                    entry["name"], corrected, fp, {"page": page_no})
-                corrected_by_index[entry["index"]] = corrected
-                log(f"page {entry['index']}/{len(raw_pages)}: "
-                    "correction complete")
+            def correct_group(fp: str, entries: list[dict]) -> None:
+                if correction_stop.is_set():
+                    return
+                leader = entries[0]
+                raw = leader["raw"]
+                log(f"page {leader['index']}/{len(raw_pages)}: "
+                    "OCR correction (local LLM)")
+                stats_before = _llm_stats_snapshot(correction_llm)
+                error: Exception | None = None
+                try:
+                    corrected = correct_ocr_page(
+                        correction_llm, raw, log=log,
+                        source_language=config.source_language)
+                    _log_llm_stats(log, "OCR correction", stats_before, correction_llm)
+                except LLMUnavailableError as exc:
+                    correction_stop.set()
+                    log(f"  STOPPING OCR correction: {exc} Page "
+                        f"{leader['page_no']} was not marked failed and no raw-OCR "
+                        "fallback checkpoint was written; restart Ollama, then Resume.")
+                    raise
+                except Exception as exc:
+                    error = exc
+                    corrected = raw
+                for entry in entries:
+                    page_no = entry["page_no"]
+                    if error is not None:
+                        log(f"  FAILED correction page {page_no}: {error} "
+                            "(using raw OCR, marked)")
+                        checkpoint.mark_failed(
+                            entry["name"], "ocr-correction", str(error))
+                    else:
+                        checkpoint.clear_failed(entry["name"])
+                    log(f"  corrected page {page_no}: {len(raw)} raw chars -> "
+                        f"{len(corrected)} corrected chars, "
+                        f"{corrected.count(UNREADABLE)} unreadable marker(s)")
+                    checkpoint.write_guarded_text(
+                        entry["name"], corrected, fp, {"page": page_no})
+                    corrected_by_index[entry["index"]] = corrected
+                    log(f"page {entry['index']}/{len(raw_pages)}: "
+                        "correction complete")
 
-        with ThreadPoolExecutor(max_workers=config.effective_workers) as executor:
-            futures = [
-                executor.submit(correct_group, fp, entries)
-                for fp, entries in pending_corrections.items()
-            ]
-            _wait_with_heartbeat(log, "OCR correction", futures,
-                                 correction_started)
-        _log_aggregate_stats(
-            log, "OCR correction", correction_stats_before, llm,
-            correction_started, config.effective_workers)
+            with ThreadPoolExecutor(max_workers=config.effective_workers) as executor:
+                futures = [
+                    executor.submit(correct_group, fp, entries)
+                    for fp, entries in pending_corrections.items()
+                ]
+                _wait_with_heartbeat(log, "OCR correction", futures,
+                                     correction_started)
+            _log_aggregate_stats(
+                log, "OCR correction", correction_stats_before, llm,
+                correction_started, config.effective_workers)
 
     corrected_pages = [
         (page_no, corrected_by_index[i])
@@ -624,7 +703,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     )
 
     # ---- Stage 4+5: segmentation + deterministic transliteration ---------
-    chapters, verses = segment_pages(corrected_pages, config.source_language)
+    if website is not None:
+        chapters, verses = segment_website(
+            website.get("blocks", []), website.get("title", ""),
+            config.source_language)
+    else:
+        chapters, verses = segment_pages(corrected_pages, config.source_language)
     if config.max_verses:
         verses = verses[:config.max_verses]
     # A page range / verse cap can include the next chapter heading while
@@ -648,7 +732,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # Verse-level OCR correction: page correction often leaves single
     # character errors that then corrupt every meaning. Correct each
     # short verse separately, checkpointed by fingerprint.
-    if config.ocr_correction and not config.ocr_only and not config.is_prose:
+    if (config.ocr_correction and not config.ocr_only and not config.is_prose
+            and website is None):
         pending_verse_correction: dict[str, list[Verse]] = {}
         readable_for_context = [v for v in verses if not v.is_unreadable]
         correction_context: dict[str, str] = {}
@@ -1305,7 +1390,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             done_texts = [v.tatparyam for v in verses if v.tatparyam]
         partial_scope = bool(config.max_verses or len(pages) < total_pages)
         intro_scope = (
-            f"selected portion/sample only: {len(pages)} PDF page(s)"
+            f"selected portion/sample only: "
+            + ("website" if website is not None
+               else f"{len(pages)} PDF page(s)")
             + (f", first {config.max_verses} {unit}s" if config.max_verses else "")
             if partial_scope else "full book")
         intro_data = {
@@ -1523,6 +1610,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": pages,
+        "source_type": "website" if website is not None else "pdf",
+        "website_url": (config.website_url or website.get("final_url"))
+                       if website is not None else None,
         "chapters": len(chapters),
         "verses_found": len(verses),
         "paragraphs_found": len(verses) if config.is_prose else 0,

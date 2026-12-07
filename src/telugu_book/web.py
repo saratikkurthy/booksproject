@@ -4,8 +4,9 @@ Stdlib only (no Flask/FastAPI dependency): a ThreadingHTTPServer bound to
 0.0.0.0 by default so other devices on the same Wi-Fi can monitor jobs,
 protected by a persistent access code (localhost needs no code). The browser UI is the control room for everything:
 
-- select a PDF from local files (upload) or by URL (direct PDF link or an
-  archive.org item link, resolved to its PDF through the Archive metadata)
+- select a PDF from local files (upload), by PDF URL (direct PDF link or
+  an archive.org item link), or by Website URL (public page fetched with
+  an SSRF guard; readable headings/paragraphs extracted)
 - watch all progress live: upload/download bytes, OCR page by page, LLM
   correction, segmentation, per-verse pratipadartha/tatparyam/summary,
   images, DOCX/PDF build, full log, report, failures
@@ -14,7 +15,7 @@ protected by a persistent access code (localhost needs no code). The browser UI 
   in retrieved verses/pages, with sources shown
 
 The LLM stays local (Ollama/llama.cpp on localhost). The only outbound
-network use is downloading a PDF URL the user explicitly pasted.
+network use is downloading a PDF/website URL the user explicitly pasted.
 """
 from __future__ import annotations
 
@@ -41,6 +42,7 @@ from pathlib import Path
 from .config import Config, normalize_source_language
 from .llm import LocalLLM, generate_local
 from .pipeline import run_pipeline
+from .website import assert_public_url, extract_readable, fetch_website
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -149,20 +151,7 @@ def choose_archive_pdf(files: list[dict]) -> dict | None:
 
 
 def _assert_public_url(url: str) -> None:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("URL must start with http:// or https://")
-    host = parsed.hostname.lower()
-    if host in {"localhost"} or host.endswith(".local"):
-        raise ValueError("Refusing to download from a local address")
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as exc:
-        raise ValueError(f"Cannot resolve host {host}: {exc}") from exc
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            raise ValueError("Refusing to download from a private/local address")
+    assert_public_url(url)
 
 
 def resolve_pdf_url(url: str, opener=None) -> dict:
@@ -698,7 +687,9 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
     # image fields, ranges) exactly as the pipeline will apply it.
     Config(
         output_name=options["output_name"],
-        source_language=options["source_language"],
+        # Auto resolves after website extraction; validate as Sanskrit.
+        source_language=("sanskrit" if options["source_language"] == "auto"
+                         else options["source_language"]),
         ocr_langs=options["ocr_langs"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
@@ -727,8 +718,11 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
 def _config_from_options(job: dict, job_dir: Path) -> Config:
     """Build the pipeline Config from a job's stored web options."""
     options = _options_from({}, existing=job.get("options") or {})
+    is_website = job.get("source_type") == "website"
     return Config(
-        input_pdf=job_dir / "input.pdf",
+        input_pdf=None if is_website else job_dir / "input.pdf",
+        input_website=(job_dir / "website.json") if is_website else None,
+        website_url=job.get("source_url") if is_website else None,
         output_dir=job_dir / "output",
         output_name=options["output_name"],
         title=options["title"] or job.get("title"),
@@ -855,7 +849,9 @@ class JobManager:
             ("Quality flags", "quality-flags.json"),
             ("Corrected text", f"{name}.corrected.txt"),
             ("Raw OCR text", f"{name}.raw-ocr.txt"),
+            ("Extracted website text", f"{name}.extracted.txt"),
             ("Source PDF", "../input.pdf"),
+            ("Source website (HTML)", "../source.html"),
         ]
         downloads = []
         for label, name in candidates:
@@ -916,7 +912,7 @@ class JobManager:
         job = {
             "id": job_id,
             "title": options.get("title") or source.get("title") or "Telugu Book",
-            "source_type": source["type"],          # upload | url
+            "source_type": source["type"],          # upload | url | website
             "source_name": source.get("name", ""),
             "source_url": source.get("url", ""),
             "resolved_url": source.get("resolved_url", ""),
@@ -1024,6 +1020,10 @@ class JobManager:
                   options: dict | None = None) -> None:
         if job["status"] in {"queued", "running", "downloading"}:
             raise ValueError("Job is already running")
+        if job.get("source_type") == "website":
+            raise ValueError(
+                "Website jobs have no pages; use Resume with a larger "
+                "Maximum paragraphs to process more of the page")
         existing = job["options"].get("pages")
         if not existing:
             raise ValueError("This job already covers the full book")
@@ -1053,7 +1053,40 @@ class JobManager:
         input_pdf = job_dir / "input.pdf"
         try:
             with self._run_lock:
-                if uploaded_bytes is not None:
+                if job.get("source_type") == "website":
+                    job["status"] = "downloading"
+                    extraction_path = job_dir / "website.json"
+                    if extraction_path.exists():
+                        self.emit(job, "progress",
+                                  "Website extraction reused from "
+                                  "checkpoint (page not fetched again)",
+                                  stage="download", progress=8)
+                    else:
+                        self.emit(job, "progress",
+                                  f"Fetching website {job['source_url']}",
+                                  stage="download", progress=2)
+                        fetched = fetch_website(job["source_url"])
+                        (job_dir / "source.html").write_text(
+                            fetched["html"], encoding="utf-8")
+                        data = extract_readable(
+                            fetched["html"], fetched["final_url"])
+                        data.update({"url": fetched["url"],
+                                     "final_url": fetched["final_url"]})
+                        extraction_path.write_text(
+                            json.dumps(data, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+                        job["resolved_url"] = fetched["final_url"]
+                        if not job["options"].get("title") and data["title"]:
+                            job["title"] = data["title"]
+                        if not job["options"].get("source_note"):
+                            job["options"]["source_note"] = (
+                                f"Source website: {fetched['final_url']}")
+                        self.emit(
+                            job, "progress",
+                            f"Website fetched: {data['title']!r}, "
+                            f"{len(data['blocks'])} readable block(s)",
+                            stage="download", progress=9)
+                elif uploaded_bytes is not None:
                     job["status"] = "running"
                     self.emit(job, "progress",
                               f"Saving uploaded PDF ({len(uploaded_bytes)} bytes)",
@@ -1086,7 +1119,10 @@ class JobManager:
                                   downloaded=done, total=total)
 
                     download_pdf(resolved["download_url"], input_pdf, on_progress)
-                self.emit(job, "progress", "PDF ready; starting processing",
+                self.emit(job, "progress",
+                          "Website text ready; starting processing"
+                          if job.get("source_type") == "website"
+                          else "PDF ready; starting processing",
                           stage="ocr", progress=10)
                 job["status"] = "running"
                 options = _options_from(
@@ -1581,8 +1617,8 @@ class WebApp:
                     self.send_json({"error": "File not available"}, 404)
                     return
                 job_dir = manager.job_dir(job["id"])
-                path = job_dir / "input.pdf" if name == "input.pdf" \
-                    else job_dir / "output" / name
+                path = (job_dir / name if name in {"input.pdf", "source.html"}
+                        else job_dir / "output" / name)
                 body = path.read_bytes()
                 self.send_response(200)
                 self.send_header(
@@ -1692,6 +1728,11 @@ class WebApp:
                     if not data.startswith(b"%PDF-"):
                         raise ValueError("Selected file is not a PDF")
                     options = _options_from(fields)
+                    if options["source_language"] == "auto":
+                        raise ValueError(
+                            "Source language Auto is for Website URL "
+                            "sources; choose Sanskrit, Hindi or English "
+                            "for a PDF")
                     job = manager.create_job(options, {
                         "type": "upload", "name": _safe_filename(filename),
                         "title": Path(filename).stem})
@@ -1702,11 +1743,28 @@ class WebApp:
                 else:
                     payload = json.loads(body or b"{}")
                     url = (payload.get("url") or "").strip()
+                    source_type = (payload.get("source_type") or "url")
+                    if source_type not in {"url", "website"}:
+                        raise ValueError("Unknown source type")
                     if not url:
-                        raise ValueError("Paste a PDF or archive.org URL first")
+                        raise ValueError(
+                            "Paste a website URL first"
+                            if source_type == "website" else
+                            "Paste a PDF or archive.org URL first")
+                    assert_public_url(url)
                     options = _options_from(payload)
+                    if source_type == "website":
+                        # Pages do not apply; sample = first paragraphs.
+                        options["pages"] = None
+                        if options["sample"] and not options["max_verses"]:
+                            options["max_verses"] = 12
+                    elif options["source_language"] == "auto":
+                        raise ValueError(
+                            "Source language Auto is for Website URL "
+                            "sources; choose Sanskrit, Hindi or English "
+                            "for a PDF")
                     job = manager.create_job(options, {
-                        "type": "url", "url": url, "name": url,
+                        "type": source_type, "url": url, "name": url,
                         "title": options.get("title") or "Telugu Book"})
                     manager.emit(job, "progress", f"URL received: {url}",
                                  stage="download", progress=1)
@@ -2001,23 +2059,28 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
  <div class="card"><h2>Recent jobs</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
- <div class="card"><div class="stephead" style="margin-top:0"><span class="step">1</span>Select PDF</div>
-  <div class="tabs"><button id="tabLocal" class="active">Local file</button>
-  <button id="tabUrl">URL / archive.org</button></div>
+ <div class="card"><div class="stephead" style="margin-top:0"><span class="step">1</span>Select source</div>
+  <div class="tabs"><button id="tabLocal" class="active">PDF file</button>
+  <button id="tabUrl">PDF URL</button>
+  <button id="tabWebsite">Website URL</button></div>
   <div id="localPane"><label>PDF from this computer</label>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
   <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
+  <div id="websitePane" hidden><label>Public website / article URL</label>
+   <input id="websiteUrl" placeholder="https://example.com/article">
+   <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Devanagari page → Hindi, otherwise English), Hindi/English, or Sanskrit for verse mode. Pages are ignored; use Maximum paragraphs / Sample mode.</p></div>
 <div class="stephead"><span class="step">2</span>Book details</div><label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
   <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
   <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
   <div class="stephead"><span class="step">3</span>Language &amp; settings</div><label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
    <option value="sanskrit" selected>Sanskrit — verses, pratipadartha, tatparyam, vivaranam</option>
+   <option value="auto">Auto — website only (Devanagari → Hindi, else English)</option>
    <option value="hindi">Hindi — paragraph-wise Telugu translation</option>
    <option value="english">English — paragraph-wise Telugu translation</option></select>
   <div class="row"><div><label>Pages</label><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
   <div><label>Maximum verses / paragraphs</label><input id="maxVerses" data-scope="new" data-option="max_verses" type="number" min="1" max="100000" placeholder="blank = no limit"></div></div>
-  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> Sample mode — pages 1–5 if no pages chosen</label>
+  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> Sample mode — pages 1–5 (PDF) or first 12 paragraphs (website)</label>
   <label>Local model (new jobs only)</label><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
   <label>Quality model for auto-flagged verses only (optional)</label><select id="qualityModel" data-scope="new" data-option="quality_model" data-model-role="quality_model" data-blank="None (flag only, no re-run)"></select>
   <label>Parallel workers</label><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
@@ -2063,7 +2126,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label class="check"><input id="RetryFailed" data-scope="new" data-option="retry_failed" type="checkbox" checked> Retry failed pages/verses/images</label>
   </details>
   <p class="muted">Tip: sample a few pages first, check the result, then run the full book.</p>
-    <button id="process" style="width:100%">Process PDF</button>
+    <button id="process" style="width:100%">Process</button>
   <div id="uploadProgress" class="muted" style="margin-top:8px"></div>
  </div>
 </section>
@@ -2158,7 +2221,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 </section>
 <section class="view narrow" id="view-chat" data-view="chat" hidden>
  <div class="panel" id="panel-chat"><div class="card"><div class="muted selectedJobLabel" style="margin-bottom:10px">No job selected</div>
- <div id="chat"><div class="msg assistant">Process a PDF first. Then ask me about its verses/paragraphs, meanings, chapters or pages. Answers use only the processed file and show sources.</div></div>
+ <div id="chat"><div class="msg assistant">Process a PDF or website first. Then ask me about its verses/paragraphs, meanings, chapters or pages. Answers use only the processed file and show sources.</div></div>
  <label>Your question</label>
  <textarea id="question" rows="3" placeholder="ఈ శ్లోకం తాత్పర్యం ఏమిటి? / What does chapter 3 verse 5 mean?"></textarea>
  <button id="ask" style="width:100%;margin-top:10px" disabled>Ask chatbot</button>
@@ -2181,10 +2244,10 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
-  <li>Open <b>New Book</b> and select a PDF from this computer, or paste a PDF / archive.org URL.</li>
-  <li>Choose <b>Source language</b>: Sanskrit (verses with pratipadartha, tatparyam, vivaranam), Hindi or English (paragraph-wise Telugu translation).</li>
-  <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode. Blank Pages means the full book.</li>
-  <li>Check model and workers, then click <b>Process PDF</b>.</li>
+  <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, or paste a <b>Website URL</b> (public article page).</li>
+  <li>Choose <b>Source language</b>: Sanskrit (verses with pratipadartha, tatparyam, vivaranam), Hindi or English (paragraph-wise Telugu translation), or Auto for a website.</li>
+  <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs). Blank Pages means the full book.</li>
+  <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
   <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
   <li>Get the finished PDF/Word from <b>Downloads</b>, and ask questions about the processed file in <b>Chat</b>.</li></ol></div>
@@ -2207,7 +2270,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 const $=id=>document.getElementById(id);
 const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
 const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'Books / Jobs',log:'Live Log',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Hindi · English → Telugu book',new:'Select a PDF, choose language and settings, then Process PDF',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEW_SUBS={dashboard:'Sanskrit · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
@@ -2225,7 +2288,7 @@ const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span cl
 return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
 <div class="jobhead"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>${badge(j.status)}</div>
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
-<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip('pages '+(o.pages||'full book'))}${chip('workers '+(o.workers||4))}${chip(model,'model',model)}</div></div>`}
+<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'website':'pages '+(o.pages||'full book'))}${chip('workers '+(o.workers||4))}${chip(model,'model',model)}</div></div>`}
 function renderDashboard(){const running=jobs.filter(j=>['queued','running','downloading'].includes(j.status)).length;
 $('dashTotal').textContent=jobs.length;$('dashRunning').textContent=running;
 $('dashDone').textContent=jobs.filter(j=>j.status==='done').length;
@@ -2242,15 +2305,16 @@ function ensureOption(el,value){if(value&&![...el.options].some(o=>o.value===Str
 function setOptions(scope,values){const o={...DEFAULT_OPTIONS,...(values||{})};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{const v=o[el.dataset.option];if(el.type==='checkbox')el.checked=!!v;else{ensureOption(el,v??'');el.value=v??''}});return o}
 let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
-$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');
-function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';
-$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url')}
+$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');
+function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';
+$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');
+if(m==='website'&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
 async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs});const r=await fetch('/api/health?'+q);const d=await r.json();
 $('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}</div>`).join('')}
 $('refreshHealth').onclick=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
-$('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',hindi:'hin',english:'eng'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
+$('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',hindi:'hin',english:'eng',auto:'automatic'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
 function jobMatches(j){const st=j.status;
 if(jobFilter==='running'&&!['queued','running','downloading'].includes(st))return false;
 if(jobFilter==='done'&&st!=='done')return false;
@@ -2311,8 +2375,8 @@ window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorA
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
 $('process').onclick=()=>{const o=options();$('process').disabled=true;
-if(mode==='url'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({...o,url:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
+if(mode==='url'||mode==='website'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({...o,source_type:mode==='website'?'website':'url',url:mode==='website'?$('websiteUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
 if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);showView('log')}).catch(e=>alert(e.message)).finally(()=>$('process').disabled=false);return}
 const file=$('pdfFile').files[0];if(!file){alert('Choose a local PDF first');$('process').disabled=false;return}
 const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));

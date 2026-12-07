@@ -8,6 +8,9 @@ from urllib.parse import urlparse
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 SOURCE_LANGUAGES = ("sanskrit", "hindi", "english")
+# "auto" is only for website sources: Devanagari page -> Hindi prose,
+# otherwise English prose; resolved in the pipeline after extraction.
+SOURCE_LANGUAGE_CHOICES = SOURCE_LANGUAGES + ("auto",)
 # Backward-compatible alias: the original tool was described as
 # Sanskrit/Hindi, but its verse/pratipadartha mode is the Sanskrit mode.
 SOURCE_LANGUAGE_ALIASES = {"sanskrit-hindi": "sanskrit"}
@@ -21,10 +24,10 @@ DEFAULT_OCR_LANGS = {
 def normalize_source_language(value: str | None) -> str:
     language = (value or "sanskrit").strip().lower()
     language = SOURCE_LANGUAGE_ALIASES.get(language, language)
-    if language not in SOURCE_LANGUAGES:
+    if language not in SOURCE_LANGUAGE_CHOICES:
         raise ValueError(
-            "--source-language must be sanskrit, hindi or english "
-            "(sanskrit-hindi is accepted as an alias for sanskrit)")
+            "--source-language must be sanskrit, hindi, english or auto "
+            "(website only; sanskrit-hindi is an alias for sanskrit)")
     return language
 
 
@@ -33,6 +36,11 @@ class Config:
     """All runtime options. Defaults target an M2 Max / 64 GB Mac."""
 
     input_pdf: Path | None = None
+    # Website source: extracted readable blocks JSON (see website.py)
+    # plus the page URL for the source note/report. Mutually exclusive
+    # with input_pdf in practice; website wins when both are set.
+    input_website: Path | None = None
+    website_url: str | None = None
     output_dir: Path = Path("output")
     output_name: str = "telugu-book"
     title: str | None = None
@@ -133,7 +141,12 @@ class Config:
         self.quality_review = self.review_mode != "none"
         self.source_language = normalize_source_language(self.source_language)
         if not self.ocr_langs:
-            self.ocr_langs = DEFAULT_OCR_LANGS[self.source_language]
+            self.ocr_langs = DEFAULT_OCR_LANGS.get(
+                self.source_language, "san+hin")
+
+    @property
+    def is_website(self) -> bool:
+        return bool(self.input_website or self.website_url)
 
     @property
     def is_prose(self) -> bool:
@@ -149,7 +162,12 @@ class Config:
         self.quality_review = self.review_mode != "none"
         self.source_language = normalize_source_language(self.source_language)
         if not self.ocr_langs:
-            self.ocr_langs = DEFAULT_OCR_LANGS[self.source_language]
+            self.ocr_langs = DEFAULT_OCR_LANGS.get(
+                self.source_language, "san+hin")
+        if self.source_language == "auto" and not self.is_website:
+            raise ValueError(
+                "Source language Auto is for Website URL sources; "
+                "choose Sanskrit, Hindi or English for a PDF")
         if self.generation_mode not in {"single", "multi"}:
             raise ValueError("--generation-mode must be single or multi")
         if self.review_mode not in {"flagged", "full", "none"}:
@@ -226,13 +244,17 @@ class Config:
     def book_title(self) -> str:
         if self.title:
             return self.title
-        if self.input_pdf:
+        if self.input_pdf and not self.is_website:
             return self.input_pdf.stem.replace("_", " ").replace("-", " ").strip()
+        if self.website_url:
+            from urllib.parse import urlparse as _parse
+            return _parse(self.website_url).hostname or "Website"
         return "Telugu Book"
 
     def fingerprint_dict(self) -> dict:
         data = asdict(self)
         data.pop("input_pdf", None)
+        data.pop("input_website", None)
         data.pop("output_dir", None)
         data.pop("title", None)
         return data

@@ -126,11 +126,15 @@ with the code can control jobs and download outputs.
 
 In the browser:
 
-1. **Select PDF** — upload a local PDF, or paste a direct PDF URL or an
-   archive.org item link (the item's PDF is resolved and downloaded, and
-   the linked leaf becomes the suggested sample start page).
+1. **Select source** — **PDF file** (upload), **PDF URL** (direct PDF
+   link or archive.org item link; the item's PDF is resolved and
+   downloaded), or **Website URL** (a public article page: headings
+   become chapters, paragraphs become Telugu paragraphs; navigation,
+   scripts and footers are stripped).
 2. Enter title/subtitle/source note if wanted, choose **Source language**
-   (Sanskrit / Hindi / English), **Pages**, **Maximum verses/paragraphs**,
+   (Sanskrit / Hindi / English; **Auto** for a website — Devanagari page
+   becomes Hindi prose, otherwise English; Sanskrit gives verse mode),
+   **Pages** (PDF only), **Maximum verses/paragraphs**,
    **Sample mode**, **Local model**, optional **Quality model**,
    **Parallel workers**, images and OCR correction.
 3. Open **Advanced options** only if needed: output file name, book
@@ -144,7 +148,7 @@ In the browser:
    models installed in Ollama; correction/review can be “Same as main
    model”, vision can be “None (use Tesseract OCR)”, and quality can be
    “None (flag only, no re-run)”.
-4. Click **Process PDF**. **All progress is live in the UI**:
+4. Click **Process**. **All progress is live in the UI**:
    upload/download, stage timeline, overall %, per-page OCR, correction,
    segmentation, per-verse/paragraph generation, images, Word/PDF build,
    full log, failures, report stats, processed verse/paragraph browser,
@@ -164,26 +168,37 @@ In the browser:
    Telugu, Hindi, Sanskrit or English. Answers use only that file and
    show sources.
 
-The web server binds to `127.0.0.1` by default (this Mac only). The only
-outbound network use is downloading a PDF URL you paste.
+The only outbound network use is downloading a PDF/website URL you
+paste. Website fetching refuses private/local addresses (including
+redirect targets), embedded credentials and pages over 5 MB; the page
+is fetched once and the extraction is checkpointed, so Resume does not
+fetch it again. Pages that need JavaScript or login may extract little
+or no text. For a website, **Sample mode** means the first 12
+paragraphs and Pages is ignored; to process more of the page later,
+Resume the same job with a larger Maximum paragraphs.
 
 ### Exact Web UI samples
 
+- **Website sample:** New Book → **Website URL** tab → paste the article
+  URL → Source language **Auto** → tick **Sample mode** (first 12
+  paragraphs) → Local model `gemma4:31b` → Parallel workers `4` →
+  **Process**. Approve the sample, then Resume the same job with
+  Maximum paragraphs blank for the whole page.
 - **English sample:** Select PDF → choose the English PDF → Source
   language **English** → Pages `1-5` (or tick **Sample mode**) → Local
   model `gemma4:31b` → Parallel workers `4` → Advanced options → Output
-  file name `english-telugu-sample` → **Process PDF**. Approve the sample
+  file name `english-telugu-sample` → **Process**. Approve the sample
   translation, chapter headings, TOC and images before a full book.
 - **Hindi sample:** Select PDF → choose the Hindi PDF → Source language
   **Hindi** → Pages `1-5` (or tick **Sample mode**) → Local model
   `gemma4:31b` → Parallel workers `4` → Advanced options → Output file
-  name `hindi-telugu-sample` → **Process PDF**.
+  name `hindi-telugu-sample` → **Process**.
 - **Sanskrit chapter sample:** Select PDF → choose the Sanskrit PDF →
   Source language **Sanskrit** → Pages `1-4` → Maximum verses/paragraphs
   `28` → Local model `gemma4:31b` → Parallel workers `4` → Advanced
   options → Correction model `qwen3:32b-q4_K_M`, tick **Force OCR** if the
   digital text layer damages Devanagari, Output file name
-  `varuna-chapter1` → **Process PDF**.
+  `varuna-chapter1` → **Process**.
 
 ## Sample-first workflow (do not skip)
 
