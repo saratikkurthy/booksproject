@@ -1,55 +1,270 @@
 """Separate prompts per task. Kept in one place so they can be tuned and
-versioned (PROMPT_VERSION) without touching pipeline code."""
+versioned (PROMPT_VERSION) without touching pipeline code.
+
+Prompt version 5 follows the Muse Varuna Purana book pattern: original
+Devanagari and Telugu lipi, pratipadartha, tatparyam, context-aware
+vivaranam, short bhavam, and an honesty note only for doubtful readings.
+
+Prompt version 16 adds bundled offline glossary hints (common function
+words/pronouns/verbs) to pratipadartha, tatparyam and review prompts.
+
+Prompt version 17 adds single-call verse generation: one JSON reply with
+pratipadartha + tatparyam + vivaranam + bhavam + note, with the verse,
+context and hints sent once instead of repeated in five calls.
+
+Prompt version 11 adds measurable quality gates: verse correction returns
+token edits only (unchanged words cannot regress), pratipadartha entries
+carry source-token indexes so coverage can be verified, and tatparyam /
+vivaranam prompts explicitly preserve speaker, syntax and context limits.
+"""
+from __future__ import annotations
+
+import re
 
 SYSTEM = (
-    "You are a careful Sanskrit/Hindi to Telugu scholar preparing a draft "
-    "Telugu book. Be faithful to the source verse. Never invent verses, "
-    "never borrow text from another edition, and say so plainly when the "
-    "source is not readable."
+    "Faithful Sanskrit/Hindi-to-Telugu scholar. Never invent or borrow "
+    "text; mark unreadable source plainly."
 )
 
+_LANGUAGE_NAMES = {
+    "sanskrit": "Sanskrit/Hindi Devanagari",
+    "hindi": "Hindi Devanagari",
+    "english": "English",
+}
 
-def ocr_correction(raw_page_text: str) -> tuple[str, str]:
-    return SYSTEM, f"""Correct OCR errors in this Devanagari page text.
+
+def _system_for(source_language: str) -> str:
+    if source_language == "english":
+        return ("Faithful English-to-Telugu translator. Never invent or "
+                "borrow text; mark unreadable source plainly.")
+    if source_language == "hindi":
+        return ("Faithful Hindi-to-Telugu translator. Never invent or "
+                "borrow text; mark unreadable source plainly.")
+    return SYSTEM
+
+
+def ocr_correction_edits(numbered_lines: str,
+                         source_language: str = "sanskrit") -> tuple[str, str]:
+    """Ask for line edits only, so unchanged OCR is not regenerated."""
+    language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
+    return _system_for(source_language), f"""Correct OCR errors in these numbered {language} lines.
 
 Rules:
 - Fix broken conjuncts, wrong characters and obvious OCR mistakes only.
-- Preserve every line, line breaks, danda marks (। ॥), verse numbers and headings.
-- Do not translate, summarise, shorten, add, remove or reorder text.
-- Keep imperfect Devanagari as-is rather than deleting it. Use exactly
+- Return ONLY JSON: {{"edits": [[line_number, "complete corrected line"]]}}
+- Include only changed lines; omit unchanged lines.
+- Do not translate, summarise, shorten, add, remove, merge, split or
+  reorder lines. Preserve punctuation, numbers and headings.
+- Keep imperfect text as-is rather than deleting it. Use exactly
   [verse text not readable in source] ONLY for a line with no readable
-  Devanagari words at all.
-- Output only the corrected Devanagari text, nothing else.
+  words at all.
+- Preserve a doubtful printed reading exactly; do not silently emend it.
+- Remove running headers, footers and printed page numbers only.
+- If nothing needs correction, return {{"edits": []}}.
+
+Lines:
+{numbered_lines}"""
+
+
+def ocr_correction(raw_page_text: str,
+                   source_language: str = "sanskrit") -> tuple[str, str]:
+    """Full-page correction fallback if line-edit JSON is unusable."""
+    language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
+    return _system_for(source_language), f"""Correct OCR errors in this {language} page text.
+
+Rules:
+- Fix broken conjuncts, wrong characters and obvious OCR mistakes only.
+- Preserve every line, line breaks, punctuation, numbers and headings.
+- Do not translate, summarise, shorten, add, remove or reorder text.
+- Keep imperfect text as-is rather than deleting it. Use exactly
+  [verse text not readable in source] ONLY for a line with no readable
+  words at all.
+- Preserve a doubtful printed reading exactly; do not silently emend it.
+- Remove running headers, footers and printed page numbers only.
+- Output only the corrected text, nothing else.
 
 OCR text:
 {raw_page_text}"""
 
 
-def pratipadartha(verse_devanagari: str, verse_telugu: str) -> tuple[str, str]:
+def source_tokens(text: str) -> list[str]:
+    """Whitespace tokens containing a Devanagari letter, punctuation trimmed.
+
+    Shared by the pratipadartha prompt and its coverage validator so both
+    sides number exactly the same source words.
+    """
+    tokens = []
+    for raw in (text or "").split():
+        token = raw.strip("।॥|.,;:!?()[]{}\"'")
+        if re.search(r"[\u0905-\u0939\u0958-\u0961]", token):
+            tokens.append(token)
+    return tokens
+
+
+def verse_correction(verse_devanagari: str, context: str = "") -> tuple[str, str]:
+    return SYSTEM, f"""Correct OCR errors in this single Devanagari verse.
+
+Return ONLY JSON token edits:
+{{"edits": [["original_token", "corrected_token"]]}}
+
+Rules:
+- Include ONLY tokens that must change. Copy each original_token exactly
+  as it appears in the verse, without punctuation. Never rewrite the
+  whole verse: unchanged words must stay byte-for-byte identical.
+- Fix OCR character errors so every word is real, grammatically valid
+  Sanskrit/Hindi in context. If a word is not a valid word, or breaks the
+  grammar/metre, infer the intended word from context: dropped initial अ,
+  wrong conjunct, split word, or one wrong letter are common OCR errors.
+  Check similar-looking letters carefully:
+  ध/घ/ग्य, भ/म, व/ब, श/स, ण/न, and dropped anusvara/visarga.
+- Use the neighbouring-verse context only to judge grammar and intended
+  words; do not copy text from it into this verse.
+- If a digital-text reference for the page is given, cross-check consonants
+  against it; its matras may be damaged, so do not copy it blindly.
+- Do not add, remove, merge, split or reorder words or lines. A corrected
+  token is one token, similar in length to the original.
+- Do not translate, explain, modernise or silently emend a doubtful printed
+  reading; if a word is genuinely doubtful, leave it unchanged.
+- If nothing needs correction, return {{"edits": []}}.
+
+Context:
+{context}
+
+Verse:
+{verse_devanagari}"""
+
+
+def pratipadartha(verse_devanagari: str, verse_telugu: str = "",
+                  retry_feedback: str = "", parser_hints: str = "",
+                  glossary_hints: str = "") -> tuple[str, str]:
+    # verse_telugu is accepted for call-site compatibility but intentionally
+    # not sent: repeating the verse in a second script costs prompt tokens.
+    tokens = source_tokens(verse_devanagari)
+    numbered = "\n".join(
+        f"{index}. {token}" for index, token in enumerate(tokens, 1))
     return SYSTEM, f"""Give pratipadartha (word-by-word meaning) for this verse.
 
 Verse (Devanagari): {verse_devanagari}
-Verse (Telugu lipi): {verse_telugu}
+Numbered source tokens:
+{numbered}
+Local Sanskrit parser split hints (advisory; reject a wrong split):
+{parser_hints or "none"}
+Bundled glossary hints for common words (advisory; reject a gloss that
+does not fit this verse's grammar/context, and preserve negation,
+pronoun person/case and verb person/tense exactly):
+{glossary_hints or "none"}
 
 Rules:
-- Split sandhi where needed; list words in verse order.
-- "word" must be the word in Telugu lipi. "meaning" must be its meaning in Telugu.
-- Cover every word of the verse; do not skip words.
+- Every numbered token must appear at least once, in increasing token
+  order. Do not skip, invent or reorder tokens.
+- Split sandhi where needed: use several entries with the same token
+  number for the split parts of that token.
+- Each entry is [token_number, word in Telugu lipi, meaning in Telugu].
+- Give a clear meaning, usually 1-10 Telugu words; include a short
+  identification in parentheses when a name or technical term needs it.
+- Never repeat the word itself as its meaning, and never give grammar
+  labels such as "karmadharaya", "verb", "pronoun", "కృత్ ప్రత్యయం" or
+  "క్రియారూపం" instead of meaning. For example, नाम must mean "పేరు",
+  not "నామం"; a dative word's meaning must show "కి/కొరకు", not merely
+  repeat the stem in Telugu lipi.
+- Preserve case relations in the meaning where Telugu needs them
+  (for example instrumental "చేత/తో", dative "కొరకు/కి", vocative address).
+- If a printed word is doubtful, keep it and mark the meaning with
+  [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
 - Output ONLY valid JSON in exactly this shape:
-{{"words": [{{"word": "...", "meaning": "..."}}]}}"""
+{{"w": [[1, "...", "..."], [2, "...", "..."]]}}
+{retry_feedback}"""
 
 
-def tatparyam(verse_devanagari: str, verse_telugu: str, pratipadartha_text: str) -> tuple[str, str]:
+def single_verse(verse_devanagari: str, context: str = "",
+                 summary_min_words: int | None = None,
+                 retry_feedback: str = "", parser_hints: str = "",
+                 glossary_hints: str = "") -> tuple[str, str]:
+    """All verse fields in one call (prompt version 17 speed path).
+
+    The verse, same-book context and grounding hints are sent once;
+    the older path repeated them in pratipadartha, tatparyam,
+    vivaranam, bhavam and review calls. Every field keeps the same
+    rules and is validated with the same gates before acceptance.
+    """
+    tokens = source_tokens(verse_devanagari)
+    numbered = " ".join(
+        f"{index}:{token}" for index, token in enumerate(tokens, 1))
+    hints = ""
+    if parser_hints:
+        hints += f"\nParser split hints (advisory): {parser_hints}"
+    if glossary_hints:
+        hints += ("\nGlossary hints (advisory; preserve negation, pronoun "
+                  f"person/case, verb person/tense): {glossary_hints}")
+    min_words = f" and at least {summary_min_words} words" if summary_min_words else ""
+    return SYSTEM, f"""Give all fields for this verse in Telugu, in one JSON reply.
+
+Verse: {verse_devanagari}
+Numbered tokens: {numbered}
+Context (this book only, for speaker/syntax): {context or "none"}{hints}
+
+Rules:
+- "w": pratipadartha entries [token_number, word in Telugu lipi, meaning
+  in Telugu]. Every numbered token at least once, in order; split sandhi
+  and long compounds into several entries with the same token number.
+  Clear meaning 1-10 words, identification in parentheses if needed,
+  case relations shown (చేత/తో, కొరకు/కి, vocative). Never repeat the
+  word as its meaning; never grammar labels. Doubtful printed word:
+  mark meaning [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
+- "tatparyam": full meaning, connected Telugu prose, one short
+  paragraph. Silently identify speaker, subject, verb, object,
+  vocative, negation, question; preserve person/number/tense/case.
+  Never a word-by-word list ("X అంటే Y"), never add names/events not
+  in the verse; context resolves who speaks, adds no new event.
+- "vivaranam": simple expanded explanation for a common reader, fresh
+  wording (not a copy of tatparyam), at least 1.6x the tatparyam word
+  count{min_words}. Only this verse + supplied context; never invent
+  speaker, event, motive or outcome.
+- "bhavam": one or two simple sentences, shorter than tatparyam.
+- "note": "" unless a printed reading is doubtful/damaged/impossible;
+  then state it is kept exactly as printed, not silently emended.
+- Output ONLY valid JSON:
+{{"w": [[1, "...", "..."]], "tatparyam": "...", "vivaranam": "...",
+  "bhavam": "...", "note": ""}}
+{retry_feedback}"""
+
+
+def tatparyam(
+    verse_devanagari: str,
+    verse_telugu: str = "",
+    pratipadartha_text: str = "",
+    context: str = "",
+    retry_feedback: str = "",
+    parser_hints: str = "",
+    glossary_hints: str = "",
+) -> tuple[str, str]:
+    # Compatibility: older callers passed (devanagari, telugu, meanings).
+    # Only Devanagari + meanings + same-book context are sent to the model.
     return SYSTEM, f"""Give the tatparyam (full meaning) of this verse in Telugu prose.
 
 Verse (Devanagari): {verse_devanagari}
-Verse (Telugu lipi): {verse_telugu}
 Word meanings: {pratipadartha_text}
+Local Sanskrit parser split hints (advisory; reject a wrong split):
+{parser_hints or "none"}
+Bundled glossary hints for common words (advisory; reject a gloss that
+does not fit this verse's grammar/context, and preserve negation,
+pronoun person/case and verb person/tense exactly):
+{glossary_hints or "none"}
+Same-book context (speaker/chapter/neighbours, for syntax only):
+{context or "No neighbouring context available."}
 
 Rules:
-- Faithful to the verse; clear, correct Telugu; one short paragraph.
-- Do not add commentary, stories or information not in the verse.
-- Output only the Telugu tatparyam, no heading."""
+- Before writing, silently identify the speaker, subject, verb, object,
+  vocative address, negation and question form. Preserve person, number,
+  tense/mood and case relations; a vocative is the person addressed, not
+  the subject, and an instrumental is "by/with", not a new subject.
+- Faithful to the verse; natural, clear Telugu sentences; one short paragraph.
+- Write connected prose only. Never repeat the word-by-word list, and
+  never write patterns such as "X అంటే Y, Z అంటే W".
+- Do not add commentary, stories, names or information not in the verse.
+  Context may resolve who speaks, never add a new event.
+- Output only the Telugu tatparyam, no heading.
+{retry_feedback}"""
 
 
 def summary(
@@ -57,25 +272,54 @@ def summary(
     tatparyam_text: str,
     min_words: int,
     previous_attempt: str = "",
+    context: str = "",
+    retry_feedback: str = "",
 ) -> tuple[str, str]:
+    # Aim above the minimum, not at it: on Sarat's Mac the old wording
+    # ("at least N words, but do not pad") repeatedly produced summaries
+    # a few words short of the tatparyam, and each retry regenerated the
+    # whole vivaranam (~1 minute at dense-32B speed). A concrete aim
+    # range a little above the floor costs a few extra words once and
+    # avoids most of those retries. The requirement itself is unchanged:
+    # vivaranam must still be longer than tatparyam, and that is checked.
+    aim_low = -(-min_words * 112 // 100)  # ceil(min_words * 1.12)
+    aim_high = -(-min_words * 125 // 100)  # ceil(min_words * 1.25)
     retry_note = ""
     if previous_attempt:
+        previous_words = len(previous_attempt.split())
+        add_words = max(8, min_words - previous_words
+                        + -(-min_words * 12 // 100))
         retry_note = (
-            "\nYour previous attempt was too short. Expand it with simple "
-            f"explanation, examples from daily life if apt, and context:\n{previous_attempt}\n"
+            f"\nYour previous attempt was too short ({previous_words} words; "
+            f"at least {min_words} are required). Rewrite it expanded: keep "
+            f"its content and add at least {add_words} more words of simple "
+            "explanation, examples from daily life if apt, and context. "
+            "Return the full expanded explanation, not only the added part:\n"
+            f"{previous_attempt}\n"
         )
     return SYSTEM, f"""Write a simple expanded explanation (vivaranam) in Telugu
 so a common reader easily understands this verse.
 
 Verse (Telugu lipi): {verse_telugu}
 Tatparyam: {tatparyam_text}
+Story context from this book only:
+{context or "No neighbouring context available."}
 {retry_note}
 Rules:
 - Very simple Telugu, as if explaining to a neighbour.
 - MUST be longer than the tatparyam: write at least {min_words} words.
-- Explain who is speaking, the situation, and what the verse teaches.
+  Aim for about {aim_low}-{aim_high} words, a few sentences more than
+  the tatparyam. Do not write fewer than {min_words} words.
+- Explain the situation and what the verse teaches. Mention the speaker
+  or previous/next connection only when the supplied context states it;
+  never invent a speaker, event, motive or outcome.
+- Do not merely copy or rephrase the tatparyam sentence by sentence:
+  explain the words, relationship and point in fresh simple Telugu.
+- Use only this verse and the supplied story context from the same book;
+  do not import material from outside books.
 - Stay faithful; do not contradict the tatparyam.
-- Output only the Telugu explanation, no heading."""
+- Output only the Telugu explanation, no heading.
+{retry_feedback}"""
 
 
 def image_prompt(tatparyam_text: str, summary_text: str) -> tuple[str, str]:
@@ -85,7 +329,11 @@ Tatparyam: {tatparyam_text}
 Explanation: {summary_text}
 
 Output ONLY one English sentence naming who is present, where they are,
-and what action is happening. No style words, no text or letters in the scene."""
+what physical action is happening, and the period setting. Prefer one
+clear focal subject or a small group, faces visible, hands natural, and
+period-accurate clothing/objects. Avoid abstract concepts, glowing
+effects, crowds, modern objects, and impossible anatomy. No style words,
+no text or letters in the scene."""
 
 
 def image_caption(summary_text: str) -> tuple[str, str]:
@@ -94,3 +342,181 @@ def image_caption(summary_text: str) -> tuple[str, str]:
 Explanation: {summary_text}
 
 Output only the Telugu caption, at most 15 words."""
+
+
+def bhavam_and_note(verse_devanagari: str, tatparyam_text: str,
+                    summary_text: str,
+                    retry_feedback: str = "") -> tuple[str, str]:
+    return SYSTEM, f"""Write the bhavam (short essence) of this verse in Telugu,
+and an honesty note only if the printed reading is doubtful.
+
+Verse (Devanagari): {verse_devanagari}
+Tatparyam: {tatparyam_text}
+Vivaranam: {summary_text}
+
+Rules:
+- Bhavam: one or two simple Telugu sentences, shorter than tatparyam.
+- Note: empty string unless a word/reading in the source is doubtful,
+  damaged or grammatically impossible. Then state the printed reading,
+  that it is kept exactly as printed, and do not silently emend it.
+- Output ONLY valid JSON: {{"bhavam": "...", "note": "..."}}
+{retry_feedback}"""
+
+
+def review_fields(verse_devanagari: str, pratipadartha_text: str,
+                  tatparyam_text: str, vivaranam_text: str,
+                  bhavam_text: str, context: str = "", parser_hints: str = "",
+                  glossary_hints: str = "") -> tuple[str, str]:
+    return SYSTEM, f"""You are a strict Sanskrit/Hindi-to-Telugu editor. Review
+the draft fields against the source verse and return corrected fields.
+
+Source verse (Devanagari): {verse_devanagari}
+Context from this book only:
+{context or "No neighbouring context available."}
+Local Sanskrit parser split hints (advisory; reject a wrong split):
+{parser_hints or "none"}
+Bundled glossary hints for common words (advisory; reject a gloss that
+does not fit this verse's grammar/context, and preserve negation,
+pronoun person/case and verb person/tense exactly):
+{glossary_hints or "none"}
+
+Draft pratipadartha: {pratipadartha_text}
+Draft tatparyam: {tatparyam_text}
+Draft vivaranam: {vivaranam_text}
+Draft bhavam: {bhavam_text}
+
+Check and fix, for any book:
+- wrong word meanings, missed sandhi splits, tautologies, grammar labels;
+- subject/object/vocative/instrumental/negation/question errors;
+- invented speakers, events, names or outcomes not in the verse/context;
+- unnatural or incorrect Telugu, copied word lists, repetition.
+Keep correct parts. Tatparyam must be connected prose. Vivaranam must be
+longer than tatparyam and explain in fresh simple Telugu. Bhavam must be
+shorter than tatparyam. Do not add outside-book material.
+
+Output ONLY valid JSON:
+{{"pratipadartha": "word = meaning; word = meaning",
+  "tatparyam": "...", "vivaranam": "...", "bhavam": "..."}}"""
+
+
+def book_introduction(title: str, chapter_summary: str,
+                      opening: str, closing: str,
+                      source_note: str = "",
+                      scope: str = "full book",
+                      source_language: str = "sanskrit") -> tuple[str, str]:
+    if source_language in {"hindi", "english"}:
+        language = "Hindi" if source_language == "hindi" else "English"
+        return _system_for(source_language), f"""Write a book introduction (పుస్తక పరిచయం) in clear Telugu.
+
+Book title: {title}
+Source language: {language}
+Processed scope: {scope}
+Chapters and paragraph counts in the processed scope:
+{chapter_summary}
+Opening Telugu translation: {opening}
+Closing Telugu translation: {closing}
+Source note supplied by user: {source_note or "not supplied"}
+
+Rules:
+- Three or four short paragraphs.
+- Explain the subject/story frame from the supplied opening/closing only,
+  and say plainly that this is a paragraph-by-paragraph Telugu translation
+  of the {language} source, prepared locally as a draft.
+- State chapter/paragraph totals only for the processed scope above. If
+  the scope is a selected portion/sample, say so plainly and never present
+  its counts as the whole book's totals.
+- Say unreadable source passages are marked in place, never filled in
+  from another edition or by guesswork.
+- Do not invent author/source facts beyond the supplied source note.
+- Output only Telugu introduction paragraphs, no heading."""
+    return SYSTEM, f"""Write a book introduction (పుస్తక పరిచయం) in clear Telugu.
+
+Book title: {title}
+Processed scope: {scope}
+Chapters and verse counts in the processed scope:
+{chapter_summary}
+Opening meaning: {opening}
+Closing meaning: {closing}
+Source note supplied by user: {source_note or "not supplied"}
+
+Rules:
+- Four or five short paragraphs.
+- Explain the story frame, main subject, and how each verse is presented:
+  Devanagari, Telugu lipi, pratipadartha, tatparyam, vivaranam, bhavam,
+  and pictures at suitable places.
+- State chapter/verse totals only for the processed scope above. If the
+  scope is a selected portion/sample, say so plainly and never present
+  its counts as the whole book's totals.
+- Say doubtful printed readings are kept exactly and noted, never
+  silently corrected by guesswork.
+- Do not invent source/manuscript facts beyond the supplied source note.
+- Output only Telugu introduction paragraphs, no heading."""
+
+
+def cover_prompt(title: str, introduction: str,
+                 source_language: str = "sanskrit") -> tuple[str, str]:
+    subject = ("central figure or subject" if source_language in
+               {"hindi", "english"} else "central sacred figure or subject")
+    return _system_for(source_language), f"""Describe one vertical book-cover scene for this book.
+
+Title: {title}
+Introduction: {introduction[:1200]}
+
+Output ONLY one English sentence naming the {subject}, setting, action
+and mood. No text or letters in the scene."""
+
+
+def translate_paragraph(source_text: str, source_language: str,
+                        context: str = "",
+                        retry_feedback: str = "") -> tuple[str, str]:
+    """Faithful paragraph translation for Hindi/English prose books."""
+    language = "Hindi" if source_language == "hindi" else "English"
+    return _system_for(source_language), f"""Translate this {language} paragraph into Telugu.
+
+Same-book context (neighbouring paragraphs, for pronouns/names only;
+do not translate the context):
+{context or "No neighbouring context available."}
+
+Paragraph to translate:
+{source_text}
+
+Rules:
+- Faithful, complete translation: preserve meaning, person, tense,
+  negation, questions, dialogue, names, numbers and emphasis. Do not
+  summarise, shorten, explain, add commentary or omit sentences.
+- Natural, clear Telugu prose in the same paragraph shape. Keep proper
+  names recognisable in Telugu lipi; keep numbers/dates accurate.
+- Output ONLY the Telugu translation, with no heading, label, quotes
+  around the whole paragraph, or original-language text.
+{retry_feedback}"""
+
+
+def review_translation(source_text: str, draft: str, source_language: str,
+                       context: str = "") -> tuple[str, str]:
+    language = "Hindi" if source_language == "hindi" else "English"
+    return _system_for(source_language), f"""You are a strict {language}-to-Telugu editor.
+Compare the draft Telugu translation with the source paragraph and return
+a corrected complete Telugu translation.
+
+Same-book context (for pronouns/names only):
+{context or "No neighbouring context available."}
+
+Source paragraph:
+{source_text}
+
+Draft Telugu translation:
+{draft}
+
+Fix mistranslations, omissions, additions, wrong names/numbers, negation
+or question errors, and unnatural Telugu. Keep correct parts. Do not
+summarise or add commentary. Output ONLY the corrected Telugu translation."""
+
+
+def translate_heading(heading: str, source_language: str) -> tuple[str, str]:
+    language = "Hindi" if source_language == "hindi" else "English"
+    return _system_for(source_language), f"""Translate this {language} chapter heading into Telugu.
+
+Heading: {heading}
+
+Output ONLY the short Telugu heading, with no label or explanation.
+Keep any chapter number accurate."""

@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+parser = ["sanskrit-parser"]
 deskew = ["opencv-python-headless>=4.9"]
 images = ["diffusers>=0.30", "torch", "transformers", "accelerate", "safetensors"]
 

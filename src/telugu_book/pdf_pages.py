@@ -38,7 +38,10 @@ def parse_page_range(spec: str | None, total: int) -> list[int]:
 
 def _fitz():
     try:
-        import fitz  # PyMuPDF
+        try:
+            import pymupdf as fitz
+        except ImportError:  # older PyMuPDF
+            import fitz
     except ImportError as exc:
         raise RuntimeError(
             "PyMuPDF is required: pip install PyMuPDF"
@@ -52,14 +55,85 @@ def pdf_page_count(path: Path) -> int:
         return doc.page_count
 
 
-def digital_text(path: Path, page_no: int) -> str:
+def normalize_digital_text(text: str) -> str:
+    """Repair common typeset-PDF extraction damage deterministically.
+
+    PyMuPDF's plain text order splits Devanagari matras/conjuncts in
+    books such as the Varuna Upapurana: सरस्वतीीतीीरे, नद्यांां,
+    प्रथमोऽधयायः. Collapse duplicated vowel signs only; never invent
+    a missing consonant. In particular halant+aa (शौनकाद्ा) is NOT
+    rewritten to halant+yaa: the missing letter is ya in शौनकाद्या
+    and भक्त्या, but na in स्नात्वा and ra/ksha in रुद्राक्षा, so
+    guessing silently corrupts the verse. extraction_damage() flags
+    that pattern instead, so it is caught before generation.
+    """
+    text = re.sub(r"([ािीुूृेैोौ][ंँ])\1+", r"\1", text)
+    text = re.sub(r"([\u0900-\u097f][ािीुूृेैोौ])\1+", r"\1", text)
+    text = re.sub(r"([ािीुूृेैोौ])\1+", r"\1", text)
+    text = text.replace("अधयाय", "अध्याय").replace("धयाय", "ध्याय")
+    text = re.sub(r"[ \t]+", " ", text)
+    return text
+
+
+_DAMAGE_PATTERNS = {
+    # A halant cannot be followed directly by a vowel sign or anusvara;
+    # a consonant was dropped/split during extraction (शौनकाद्ा, गुह्ं).
+    "halant_before_matra": r"्[ािीुूृेैोौ]",
+    "halant_before_anusvara": r"्ं",
+    "duplicated_matra": r"([ािीुूृेैोौ])\1",
+    "duplicated_matra_anusvara": r"([ािीुूृेैोौ]ं)\1",
+}
+
+
+def extraction_damage(text: str) -> dict[str, int]:
+    """Counts of orthographically impossible Devanagari sequences.
+
+    Non-empty means the extracted Sanskrit is damaged and meanings
+    generated from it would be invented for corrupted words. Check
+    this before a generation run, not after a book is built.
+    """
+    counts = {}
+    for name, pattern in _DAMAGE_PATTERNS.items():
+        found = len(re.findall(pattern, text or ""))
+        if found:
+            counts[name] = found
+    return counts
+
+
+def _rawdict_text(page) -> str:
+    """Reconstruct lines from positioned glyphs, left-to-right.
+
+    Plain get_text() order mangles Devanagari matras in some typeset
+    PDFs; glyph origins preserve the printed reading order better.
+    """
+    lines: list[str] = []
+    data = page.get_text("rawdict") or {}
+    for block in data.get("blocks", []):
+        for line in block.get("lines", []):
+            chars = []
+            for span in line.get("spans", []):
+                chars.extend(span.get("chars", []))
+            chars.sort(key=lambda c: (round(c["origin"][1]), c["origin"][0]))
+            text = "".join(c.get("c", "") for c in chars).strip()
+            if text:
+                lines.append(text)
+    return "\n".join(lines)
+
+
+def digital_text(path: Path, page_no: int,
+                 source_language: str = "sanskrit") -> str:
     """Embedded text for a page, or '' if it is a scanned image page."""
     fitz = _fitz()
     with fitz.open(path) as doc:
-        text = doc[page_no - 1].get_text("text") or ""
+        page = doc[page_no - 1]
+        text = _rawdict_text(page) or page.get_text("text", sort=True) or ""
+    text = normalize_digital_text(text)
     # A scanned page sometimes carries a junk OCR layer of a few characters.
-    devanagari = len(re.findall(r"[\u0900-\u097f]", text))
-    return text if devanagari >= 40 else ""
+    if source_language == "english":
+        letters = len(re.findall(r"[A-Za-z]", text))
+    else:
+        letters = len(re.findall(r"[\u0900-\u097f]", text))
+    return text if letters >= 40 else ""
 
 
 def render_page(path: Path, page_no: int, dpi: int):

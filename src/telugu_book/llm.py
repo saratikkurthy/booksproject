@@ -6,10 +6,12 @@ Uses only the standard library.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -20,6 +22,14 @@ from .config import LOCAL_HOSTS
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMUnavailableError(LLMError):
+    """Ollama itself failed (HTTP 5xx/network), not model content.
+
+    Callers must stop the stage and preserve checkpoints instead of
+    retrying every verse and marking hundreds of verses failed.
+    """
 
 
 def estimate_model_memory_gb(model: str) -> float | None:
@@ -70,8 +80,50 @@ def parse_json_response(text: str):
                 return json.loads(cleaned[start:end + 1])
             except json.JSONDecodeError:
                 continue
-    # Salvage complete word objects from truncated pratipadartha JSON.
     decoder = json.JSONDecoder()
+    # Salvage complete indexed pratipadartha triples from truncated JSON:
+    # {"w": [[token_number, "word", "meaning"], ...]}
+    triples = []
+    for match in re.finditer(r"\[\s*\d+\s*,", cleaned):
+        try:
+            obj, _ = decoder.raw_decode(cleaned[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(obj, list) and len(obj) == 3
+                and isinstance(obj[0], int)
+                and all(isinstance(x, str) and x.strip() for x in obj[1:])):
+            triples.append(obj)
+    if triples:
+        return {"w": triples}
+    # Salvage complete compact pairs from truncated JSON. In a verse
+    # correction reply these are token edits; otherwise legacy
+    # pratipadartha pairs.
+    pairs = []
+    for match in re.finditer(r"\[\s*\"", cleaned):
+        try:
+            obj, _ = decoder.raw_decode(cleaned[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(obj, list) and len(obj) == 2
+                and all(isinstance(x, str) and x.strip() for x in obj)):
+            pairs.append(obj)
+    if pairs:
+        return {"edits": pairs} if '"edits"' in cleaned else {"w": pairs}
+    # Salvage complete OCR line edits from truncated JSON:
+    # {"edits": [[line_number, "corrected line"], ...]}
+    edits = []
+    for match in re.finditer(r"\[\s*\d+\s*,", cleaned):
+        try:
+            obj, _ = decoder.raw_decode(cleaned[match.start():])
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(obj, list) and len(obj) == 2
+                and isinstance(obj[0], int) and isinstance(obj[1], str)):
+            edits.append(obj)
+    if edits:
+        return {"edits": edits}
+    # Backward compatibility: salvage complete word objects from the old
+    # verbose pratipadartha JSON shape.
     words = []
     for match in re.finditer(r"\{\s*\"word\"\s*:", cleaned):
         try:
@@ -85,6 +137,23 @@ def parse_json_response(text: str):
     raise ValueError(f"Model did not return valid JSON: {text[:300]!r}")
 
 
+def generate_local(llm, system: str, prompt: str, **kwargs) -> str:
+    """Call llm.generate, passing context_tokens only if it supports it.
+
+    This keeps injected/test LLM objects with the older generate() signature
+    working. Callers must use one uniform context size for a model:
+    alternating num_ctx values makes Ollama reload the model repeatedly.
+    """
+    try:
+        params = inspect.signature(llm.generate).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "context_tokens" not in params and not any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kwargs.pop("context_tokens", None)
+    return llm.generate(system, prompt, **kwargs)
+
+
 class LocalLLM:
     def __init__(
         self,
@@ -93,6 +162,7 @@ class LocalLLM:
         base_url: str = "http://127.0.0.1:11434",
         timeout: int = 900,
         retries: int = 3,
+        think: bool = False,
     ):
         if urlparse(base_url).hostname not in LOCAL_HOSTS:
             raise LLMError(f"Refusing non-local LLM URL: {base_url}")
@@ -101,6 +171,36 @@ class LocalLLM:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.retries = retries
+        self.think = think
+        self._local = threading.local()
+        self._stats_lock = threading.Lock()
+        self.total_stats: dict = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "output_tokens": 0,
+            "eval_seconds": 0.0,
+        }
+
+    @property
+    def last_stats(self) -> dict:
+        """Stats for the calling thread's most recent request.
+
+        Parallel verse workers share one client; a plain attribute would
+        let one worker's capped/truncated reply be attributed to another.
+        """
+        return getattr(self._local, "last_stats", {})
+
+    @last_stats.setter
+    def last_stats(self, value: dict) -> None:
+        self._local.last_stats = value
+
+    def thread_stats_snapshot(self) -> dict:
+        stats = getattr(self._local, "stats", None)
+        if stats is None:
+            stats = {"calls": 0, "prompt_tokens": 0,
+                     "output_tokens": 0, "eval_seconds": 0.0}
+            self._local.stats = stats
+        return dict(stats)
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -111,23 +211,28 @@ class LocalLLM:
             headers={"Content-Type": "application/json"},
         )
         last_error: Exception | None = None
+        last_detail = ""
         for attempt in range(self.retries):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
-                body = exc.read().decode("utf-8", "replace")[:500]
+                body = exc.read().decode("utf-8", "replace")[:1000]
                 if exc.code < 500:
                     raise LLMError(f"Local LLM HTTP {exc.code}: {body}") from exc
                 last_error = exc
+                last_detail = f"HTTP {exc.code}: {body}"
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
                 last_error = exc
+                last_detail = str(exc)
             if attempt < self.retries - 1:
-                time.sleep(2 ** attempt)
-        raise LLMError(
-            f"Cannot reach local LLM at {self.base_url} ({last_error}). "
-            "Is Ollama running? Try: ollama serve"
-        )
+                # Give a crashed/overloaded Ollama runner time to recover;
+                # immediate retries from every worker make the failure worse.
+                time.sleep(5 * (attempt + 1))
+        raise LLMUnavailableError(
+            f"Local LLM unavailable at {self.base_url} ({last_detail}). "
+            "Stopping to preserve checkpoints; restart Ollama, then Resume."
+        ) from last_error
 
     def list_models(self) -> list[str]:
         if self.backend == "ollama":
@@ -143,7 +248,15 @@ class LocalLLM:
             return False, str(exc)
         if self.backend == "llamacpp":
             return True, f"llama.cpp server reachable; models: {models or 'default'}"
-        if self.model in models or any(m.split(":")[0] == self.model.split(":")[0] for m in models):
+        # Exact tag match required: qwen3:32b being installed must not
+        # count as qwen3:30b-a3b... being available, or a run with an
+        # unpulled model passes this check and then fails verse by verse.
+        # Ollama reports an untagged pull as "<name>:latest".
+        def tagged(name: str) -> str:
+            name = name.strip()
+            return name if ":" in name else f"{name}:latest"
+
+        if tagged(self.model) in {tagged(m) for m in models if m.strip()}:
             return True, f"Ollama reachable; model {self.model} available"
         return False, (
             f"Ollama reachable but model {self.model} not found. "
@@ -157,10 +270,15 @@ class LocalLLM:
         json_mode: bool = False,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        context_tokens: int = 8192,
+        images: list[str] | None = None,
     ) -> str:
+        user_message: dict = {"role": "user", "content": prompt}
+        if images:
+            user_message["images"] = images
         messages = [
             {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
+            user_message,
         ]
         if self.backend == "ollama":
             payload: dict = {
@@ -170,9 +288,17 @@ class LocalLLM:
                 # Thinking models (e.g. Qwen3) otherwise spend the output
                 # budget reasoning and can break pratipadartha JSON.
                 # Non-thinking models ignore this flag.
-                "think": False,
-                "options": {"temperature": temperature, "num_ctx": 8192,
-                            **({"num_predict": max_tokens} if max_tokens else {})},
+                "think": self.think,
+                # Keep the model resident between the many calls in a book
+                # run; reloading a 32B model would dwarf other overheads.
+                "keep_alive": "30m",
+                "options": {"temperature": temperature,
+                            "num_ctx": context_tokens,
+                            # Ollama's default batch size. A larger
+                            # batch did not prove stable with many
+                            # long real-book prompts in parallel.
+                            "num_batch": 512,
+                            **({"num_predict": max_tokens + (2048 if self.think else 0)} if max_tokens else {})},
             }
             if json_mode:
                 payload["format"] = "json"
@@ -190,7 +316,50 @@ class LocalLLM:
             data = self._request("POST", "/v1/chat/completions", payload)
             choices = data.get("choices") or []
             text = (choices[0].get("message") or {}).get("content", "") if choices else ""
+        self._record_stats(data)
         text = text.strip()
         if not text:
             raise LLMError("Local LLM returned an empty response")
         return text
+
+    def _record_stats(self, data: dict) -> None:
+        """Record token counts/timing when the local server reports them."""
+        prompt_tokens = data.get("prompt_eval_count")
+        output_tokens = data.get("eval_count")
+        eval_seconds = (data.get("eval_duration") or 0) / 1_000_000_000
+        usage = data.get("usage") or {}
+        if prompt_tokens is None:
+            prompt_tokens = usage.get("prompt_tokens")
+        if output_tokens is None:
+            output_tokens = usage.get("completion_tokens")
+        timings = data.get("timings") or {}
+        if not eval_seconds and timings.get("predicted_ms"):
+            eval_seconds = timings["predicted_ms"] / 1000
+        # Ollama reports done_reason="length" when num_predict cut the
+        # reply off; llama.cpp reports finish_reason="length" likewise.
+        # Callers that must not accept a truncated reply check this.
+        done_reason = data.get("done_reason") or ""
+        if not done_reason:
+            choices = data.get("choices") or []
+            if choices:
+                done_reason = choices[0].get("finish_reason") or ""
+        self.last_stats = {
+            "prompt_tokens": int(prompt_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "eval_seconds": float(eval_seconds or 0),
+            "done_reason": done_reason,
+        }
+        thread_stats = getattr(self._local, "stats", None)
+        if thread_stats is None:
+            thread_stats = {"calls": 0, "prompt_tokens": 0,
+                            "output_tokens": 0, "eval_seconds": 0.0}
+            self._local.stats = thread_stats
+        thread_stats["calls"] += 1
+        thread_stats["prompt_tokens"] += self.last_stats["prompt_tokens"]
+        thread_stats["output_tokens"] += self.last_stats["output_tokens"]
+        thread_stats["eval_seconds"] += self.last_stats["eval_seconds"]
+        with self._stats_lock:
+            self.total_stats["calls"] += 1
+            self.total_stats["prompt_tokens"] += self.last_stats["prompt_tokens"]
+            self.total_stats["output_tokens"] += self.last_stats["output_tokens"]
+            self.total_stats["eval_seconds"] += self.last_stats["eval_seconds"]

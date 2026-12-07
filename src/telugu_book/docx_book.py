@@ -22,17 +22,75 @@ from pathlib import Path
 from .models import Chapter, Verse
 
 # Telugu UI labels
-LBL_TOC = "విషయసూచిక"
+LBL_TOC = "విషయ సూచిక"
+LBL_INTRO = "పుస్తక పరిచయం"
 LBL_VERSE = "శ్లోకం"
 LBL_PRATIPADARTHA = "ప్రతిపదార్థం"
 LBL_TATPARYAM = "తాత్పర్యం"
-LBL_SUMMARY = "వివరణం"
+LBL_SUMMARY = "వివరణ"
+LBL_BHAVAM = "భావం"
+LBL_NOTE = "గమనిక"
 LBL_UNREADABLE = "[మూలంలో ఈ శ్లోకం చదవలేకపోయాము / verse text not readable in source]"
 LBL_FAILED = "[ఈ శ్లోకం అర్థం తయారుకాలేదు — retry చేయండి / generation failed, please retry]"
 LBL_DRAFT = (
     "గమనిక: ఈ పుస్తకంలోని అర్థాలు, వివరణలు స్థానిక కంప్యూటర్ నమూనా "
     "తయారుచేసిన ముసాయిదా (draft). ప్రచురణకు ముందు పండితులచే సరిచూసుకోండి."
 )
+LBL_UNREADABLE_PROSE = "[మూలంలో ఈ భాగం చదవలేకపోయాము / text not readable in source]"
+LBL_FAILED_PROSE = "[ఈ భాగం అనువాదం తయారుకాలేదు — retry చేయండి / translation failed, please retry]"
+LBL_DRAFT_PROSE = (
+    "గమనిక: ఈ తెలుగు అనువాదం స్థానిక కంప్యూటర్ నమూనా తయారుచేసిన "
+    "ముసాయిదా (draft). ప్రచురణకు ముందు సరిచూసుకోండి."
+)
+_TELUGU_DIGITS = str.maketrans("0123456789", "౦౧౨౩౪౫౬౭౮౯")
+_ORDINALS = {
+    1: "మొదటి", 2: "రెండో", 3: "మూడో", 4: "నాల్గో", 5: "ఐదో",
+    6: "ఆరో", 7: "ఏడో", 8: "ఎనిమిదో", 9: "తొమ్మిదో", 10: "పదో",
+    11: "పదకొండో", 12: "పన్నెండో", 13: "పదమూడో", 14: "పద్నాలుగో",
+    15: "పదిహేనో", 16: "పదహారో", 17: "పదిహేడో", 18: "పద్దెనిమిదో",
+}
+
+
+def telugu_number(value) -> str:
+    return str(value).translate(_TELUGU_DIGITS)
+
+
+def chapter_ordinal(index: int) -> str:
+    return _ORDINALS.get(index, f"{telugu_number(index)}వ")
+
+
+def chapter_label(chapter: Chapter, verses: list[Verse],
+                  source_language: str = "sanskrit") -> str:
+    own = [v for v in verses if v.chapter_index == chapter.index]
+    label = f"{chapter_ordinal(chapter.index)} అధ్యాయం"
+    if source_language in {"hindi", "english"}:
+        title = (chapter.title_translation or chapter.title_telugu or "").strip()
+        # Drop a leading "Chapter 1:" / "अध्याय १:" prefix; the ordinal
+        # already says it. A bare chapter heading adds nothing.
+        for separator in (":", "—", "–", "-"):
+            if separator in title:
+                prefix, suffix = title.split(separator, 1)
+                if len(prefix.split()) <= 4 and suffix.strip():
+                    title = suffix.strip()
+                break
+        if title and title.lower().split()[0] not in {
+                "chapter", "part", "book", "section", "अध्याय", "भाग",
+                "అధ్యాయం", "భాగం"}:
+            label += f" — {title}"
+        if own:
+            label += f" ({len(own)} పేరాలు)"
+        return label
+    if chapter.subtitle_telugu:
+        label += f" — {chapter.subtitle_telugu}"
+    if own:
+        label += f" ({len(own)} శ్లోకాలు)"
+    return label
+
+
+def chapter_verse_range(chapter: Chapter, verses: list[Verse]) -> str:
+    # Kept for compatibility; Muse-style TOC uses verse counts.
+    own = [v for v in verses if v.chapter_index == chapter.index]
+    return f" ({len(own)} శ్లోకాలు)" if own else ""
 
 
 def _set_run(run, font: str, size_pt: float, bold=False, italic=False, lang="te-IN", color=None):
@@ -50,7 +108,6 @@ def _set_run(run, font: str, size_pt: float, bold=False, italic=False, lang="te-
     r_fonts = r_pr.get_or_add_rFonts()
     for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
         r_fonts.set(qn(attr), font)
-    # Complex-script size + language: required for correct Telugu shaping.
     sz_cs = r_pr.find(qn("w:szCs"))
     if sz_cs is None:
         sz_cs = r_pr.makeelement(qn("w:szCs"), {})
@@ -66,7 +123,6 @@ def _set_run(run, font: str, size_pt: float, bold=False, italic=False, lang="te-
 
 
 def _add_field(paragraph, instr: str, placeholder: str = ""):
-    """Insert a Word field (TOC, PAGE, ...) with placeholder text."""
     from docx.oxml.ns import qn
 
     def fld_char(kind):
@@ -88,11 +144,9 @@ def _add_field(paragraph, instr: str, placeholder: str = ""):
 
 def _add_bookmark(paragraph, name: str, bookmark_id: int):
     from docx.oxml.ns import qn
-
     p_el = paragraph._p
     start = p_el.makeelement(
-        qn("w:bookmarkStart"), {qn("w:id"): str(bookmark_id), qn("w:name"): name}
-    )
+        qn("w:bookmarkStart"), {qn("w:id"): str(bookmark_id), qn("w:name"): name})
     end = p_el.makeelement(qn("w:bookmarkEnd"), {qn("w:id"): str(bookmark_id)})
     p_el.insert(0, start)
     p_el.append(end)
@@ -100,43 +154,46 @@ def _add_bookmark(paragraph, name: str, bookmark_id: int):
 
 def _add_internal_hyperlink(paragraph, anchor: str, text: str, font: str, size_pt=12):
     from docx.oxml.ns import qn
-
     hyperlink = paragraph._p.makeelement(qn("w:hyperlink"), {qn("w:anchor"): anchor})
     run_el = paragraph._p.makeelement(qn("w:r"), {})
     hyperlink.append(run_el)
     paragraph._p.append(hyperlink)
     from docx.text.run import Run
-
     run = Run(run_el, paragraph)
     run.text = text
-    _set_run(run, font, size_pt, color="5B2C1A")
-    run.font.underline = False
+    _set_run(run, font, size_pt, color="1F4E79")
+    run.font.underline = True
     return run
 
 
-def _decorate_paragraph(paragraph, bottom_border=False, shading=None):
+def _set_cell_shading(cell, color):
     from docx.oxml.ns import qn
-    p_pr = paragraph._p.get_or_add_pPr()
-    if shading:
-        shd = p_pr.makeelement(qn("w:shd"), {
-            qn("w:val"): "clear", qn("w:color"): "auto", qn("w:fill"): shading})
-        p_pr.append(shd)
-    if bottom_border:
-        borders = p_pr.makeelement(qn("w:pBdr"), {})
-        bottom = borders.makeelement(qn("w:bottom"), {
-            qn("w:val"): "single", qn("w:sz"): "8",
-            qn("w:space"): "4", qn("w:color"): "B7791F"})
-        borders.append(bottom)
-        p_pr.append(borders)
+    tc_pr = cell._tc.get_or_add_tcPr()
+    shd = tc_pr.makeelement(qn("w:shd"), {
+        qn("w:val"): "clear", qn("w:color"): "auto", qn("w:fill"): color})
+    tc_pr.append(shd)
 
 
-def chapter_verse_range(chapter: Chapter, verses: list[Verse]) -> str:
-    own = [v for v in verses if v.chapter_index == chapter.index]
-    if not own:
-        return ""
-    if len(own) == 1:
-        return f" ({LBL_VERSE} {own[0].number})"
-    return f" (శ్లోకాలు {own[0].number}–{own[-1].number})"
+def _set_cell_borders(cell, color="B7791F", size="8"):
+    from docx.oxml.ns import qn
+    tc_pr = cell._tc.get_or_add_tcPr()
+    borders = tc_pr.makeelement(qn("w:tcBorders"), {})
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        borders.append(borders.makeelement(qn(f"w:{side}"), {
+            qn("w:val"): "single", qn("w:sz"): size,
+            qn("w:space"): "0", qn("w:color"): color}))
+    tc_pr.append(borders)
+
+
+def _set_cell_margins(cell, top=100, bottom=100, left=160, right=160):
+    from docx.oxml.ns import qn
+    tc_pr = cell._tc.get_or_add_tcPr()
+    margins = tc_pr.makeelement(qn("w:tcMar"), {})
+    for side, value in (("top", top), ("bottom", bottom),
+                        ("left", left), ("right", right)):
+        margins.append(margins.makeelement(qn(f"w:{side}"), {
+            qn("w:w"): str(value), qn("w:type"): "dxa"}))
+    tc_pr.append(margins)
 
 
 def build_docx(
@@ -144,24 +201,38 @@ def build_docx(
     verses: list[Verse],
     output_path: Path,
     title: str,
-    telugu_font: str = "Noto Sans Telugu",
-    devanagari_font: str = "Noto Sans Devanagari",
-    show_devanagari: bool = False,
+    telugu_font: str = "Noto Serif Telugu",
+    devanagari_font: str = "Noto Serif Devanagari",
+    show_devanagari: bool = True,
     toc_page_numbers: dict[str, int] | None = None,
+    subtitle: str = "",
+    source_note: str = "",
+    introduction: str = "",
+    cover_image: str = "",
+    source_language: str = "sanskrit",
 ) -> Path:
+    """Muse-style A4 book: cover, title page, introduction, TOC, then
+    Devanagari + Telugu lipi + pratipadartha + tatparyam + vivaranam +
+    bhavam (+ honesty note) for every verse, pictures at suitable scenes."""
+    # Defensive: never emit a TOC entry / blank heading for a chapter
+    # whose verses were cut by a page range or verse cap.
+    retained_chapters = {v.chapter_index for v in verses}
+    chapters = [c for c in chapters if c.index in retained_chapters]
+    prose = source_language in {"hindi", "english"}
     from docx import Document
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.enum.text import (
-        WD_ALIGN_PARAGRAPH, WD_BREAK, WD_TAB_ALIGNMENT, WD_TAB_LEADER)
+        WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT, WD_TAB_LEADER)
     from docx.oxml.ns import qn
     from docx.shared import Cm, Inches, Pt, RGBColor
 
     doc = Document()
     section = doc.sections[0]
     section.page_width, section.page_height = Cm(21.0), Cm(29.7)  # A4
-    section.top_margin = section.bottom_margin = Cm(2.0)
-    section.left_margin = section.right_margin = Cm(2.2)
+    section.top_margin = section.bottom_margin = Cm(1.9)
+    section.left_margin = section.right_margin = Cm(1.8)
+    section.different_first_page_header_footer = True
 
-    # Ask Word/LibreOffice to update fields (TOC + page numbers) on open.
     settings = doc.settings.element
     update = settings.makeelement(qn("w:updateFields"), {qn("w:val"): "true"})
     settings.append(update)
@@ -169,160 +240,271 @@ def build_docx(
     normal = doc.styles["Normal"]
     normal.font.name = telugu_font
     normal.font.size = Pt(12)
-    normal.paragraph_format.line_spacing = 1.45
+    normal.paragraph_format.line_spacing = 1.55
     normal.paragraph_format.space_after = Pt(8)
-    for style_name, size in (("Heading 1", 19), ("Heading 2", 15), ("Heading 3", 12)):
+    for style_name, size in (("Heading 1", 17), ("Heading 2", 13), ("Heading 3", 12)):
         style = doc.styles[style_name]
         style.font.name = telugu_font
         style.font.size = Pt(size)
         style.font.bold = True
-        style.font.color.rgb = RGBColor.from_string("5B2C1A")
-        style.paragraph_format.space_before = Pt(16 if size > 15 else 14)
+        style.font.color.rgb = RGBColor.from_string("6B3410")
+        style.paragraph_format.space_before = Pt(14)
         style.paragraph_format.space_after = Pt(8)
         style.paragraph_format.keep_with_next = True
+        style.paragraph_format.line_spacing = 1.35
 
-    # Header + footer page number
-    header_p = section.header.paragraphs[0]
-    header_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _set_run(header_p.add_run(title), telugu_font, 9, italic=True, color="777777")
     footer_p = section.footer.paragraphs[0]
     footer_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _add_field(footer_p, "PAGE", "1")
 
     def para(text="", size=12, bold=False, italic=False, align=None, font=None,
-             lang="te-IN", color=None, space_before=None, space_after=None):
+             lang="te-IN", color=None, space_before=None, space_after=8,
+             line_spacing=1.55, keep_with_next=False):
         p = doc.add_paragraph()
         if align is not None:
             p.alignment = align
         if space_before is not None:
             p.paragraph_format.space_before = Pt(space_before)
-        if space_after is not None:
-            p.paragraph_format.space_after = Pt(space_after)
+        p.paragraph_format.space_after = Pt(space_after)
+        p.paragraph_format.line_spacing = line_spacing
+        p.paragraph_format.keep_with_next = keep_with_next
         if text:
             _set_run(p.add_run(text), font or telugu_font, size, bold, italic,
                      lang, color=color)
         return p
 
-    def section_label(text):
-        p = para(text, size=12, bold=True, color="8A4B12",
-                 space_before=12, space_after=4)
-        p.paragraph_format.keep_with_next = True
+    def labelled(label, text):
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        p.paragraph_format.space_after = Pt(8)
+        p.paragraph_format.line_spacing = 1.55
+        _set_run(p.add_run(f"{label}: "), telugu_font, 12, bold=True)
+        _set_run(p.add_run(text), telugu_font, 12)
         return p
 
-    # Title page
-    for _ in range(6):
-        para()
-    title_p = para(title, size=28, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
-                   color="5B2C1A", space_after=14)
-    _decorate_paragraph(title_p, bottom_border=True)
-    para("తెలుగు లిపి · ప్రతిపదార్థం · తాత్పర్యం · వివరణం",
-         size=14, align=WD_ALIGN_PARAGRAPH.CENTER, color="8A4B12",
-         space_before=10, space_after=24)
-    para(LBL_DRAFT, size=10, italic=True, align=WD_ALIGN_PARAGRAPH.CENTER,
-         color="555555")
-    unreadable = sum(1 for v in verses if v.is_unreadable)
-    para(
-        f"మొత్తం శ్లోకాలు: {len(verses)}"
-        + (f" · చదవలేనివి: {unreadable}" if unreadable else ""),
-        size=11, align=WD_ALIGN_PARAGRAPH.CENTER,
-    )
-    doc.add_page_break()
+    # ---- Cover: navy/gold with dedicated cover art -----------------------
+    cover_path = cover_image or next(
+        (v.image_path for v in verses
+         if v.image_path and Path(v.image_path).exists()), "")
+    cover = doc.add_table(rows=1, cols=1)
+    cover.autofit = False
+    cover.columns[0].width = Cm(17.4)
+    cover.rows[0].height = Cm(25.8)
+    cell = cover.cell(0, 0)
+    cell.width = Cm(17.4)
+    _set_cell_shading(cell, "0B3556")
+    _set_cell_borders(cell, color="D9A441", size="12")
+    _set_cell_margins(cell, top=180, bottom=180, left=260, right=260)
+    cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
 
-    # Table of contents: real TOC field + clickable placeholder entries.
-    toc_heading = para(LBL_TOC, size=20, bold=True, color="5B2C1A",
-                       space_after=16)
-    _decorate_paragraph(toc_heading, bottom_border=True)
+    def cover_para(text="", size=12, bold=False, italic=False,
+                   color="FFF7E6", space_before=0, space_after=8):
+        p = cell.paragraphs[0] if not cell.paragraphs[0].runs else cell.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.space_before = Pt(space_before)
+        p.paragraph_format.space_after = Pt(space_after)
+        p.paragraph_format.line_spacing = 1.35
+        if text:
+            _set_run(p.add_run(text), telugu_font, size, bold, italic, color=color)
+        return p
+
+    if not prose:
+        cover_para("॥ శ్రీగణేశాయ నమః ॥", size=12, bold=True,
+                   color="F6C453", space_after=10)
+    cover_para(title, size=34, bold=True, color="F6C453", space_after=8)
+    cover_para("తెలుగు అనువాదం" if prose else
+               "ప్రతిపదార్థ — తాత్పర్య — వివరణ — భావ సహితం",
+               size=12.5, bold=True, space_after=14)
+    if cover_path and Path(cover_path).exists():
+        image_p = cell.add_paragraph()
+        image_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        image_p.paragraph_format.space_after = Pt(14)
+        image_p.add_run().add_picture(cover_path, height=Inches(6.2))
+    if subtitle:
+        cover_para(subtitle, size=12.5, bold=True, color="F6C453", space_after=6)
+
+    # ---- Title page -------------------------------------------------------
+    title_p = para(title, size=20, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
+                   space_before=72, space_after=14)
+    title_p.paragraph_format.page_break_before = True
+    if subtitle:
+        para(subtitle, size=14, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=28)
+    para("తెలుగు అనువాదం" if prose else
+         "మూలము — ప్రతిపదార్థము — తాత్పర్యము — వివరణ — భావము సహితం",
+         size=12.5, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=42)
+    if source_note:
+        para(source_note, size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=18)
+    para(LBL_DRAFT_PROSE if prose else LBL_DRAFT, size=10.5, italic=True,
+         align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8)
+
+    # ---- Introduction -----------------------------------------------------
+    if introduction:
+        heading = doc.add_heading(level=1)
+        heading.paragraph_format.page_break_before = True
+        _set_run(heading.add_run(LBL_INTRO), telugu_font, 17, bold=True,
+                 color="6B3410")
+        _add_bookmark(heading, "introduction", 9000)
+        for block in introduction.split("\n\n"):
+            block = block.strip()
+            if block:
+                p = para(block, size=12, space_after=10)
+                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+
+    # ---- Table of contents ------------------------------------------------
+    toc_heading = doc.add_heading(level=1)
+    toc_heading.paragraph_format.page_break_before = True
+    _set_run(toc_heading.add_run(LBL_TOC), telugu_font, 17, bold=True,
+             color="6B3410")
     toc_para = doc.add_paragraph()
     _add_field(toc_para, 'TOC \\o "1-1" \\h \\z \\u')
+    if introduction:
+        entry = doc.add_paragraph()
+        entry.paragraph_format.space_after = Pt(10)
+        entry.paragraph_format.tab_stops.add_tab_stop(
+            Cm(17.2), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+        _add_internal_hyperlink(entry, "introduction", LBL_INTRO, telugu_font)
+        page_no = (toc_page_numbers or {}).get("introduction")
+        _set_run(entry.add_run(f"\t{page_no if page_no else ''}"), telugu_font, 12)
     for chapter in chapters:
         entry = doc.add_paragraph()
         entry.paragraph_format.space_after = Pt(10)
-        entry.paragraph_format.line_spacing = 1.3
+        entry.paragraph_format.line_spacing = 1.35
         entry.paragraph_format.tab_stops.add_tab_stop(
-            Cm(16.4), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
-        label = chapter.title_telugu + chapter_verse_range(chapter, verses)
-        _add_internal_hyperlink(entry, chapter.bookmark, label, telugu_font)
+            Cm(17.2), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+        _add_internal_hyperlink(
+            entry, chapter.bookmark,
+            chapter_label(chapter, verses, source_language), telugu_font)
         page_no = (toc_page_numbers or {}).get(chapter.bookmark)
         _set_run(entry.add_run(f"\t{page_no if page_no else ''}"), telugu_font, 12)
-    doc.add_page_break()
 
-    # Chapters and verses, in the required per-verse order.
-    for chapter_pos, chapter in enumerate(chapters):
+    # ---- Chapters and verses ----------------------------------------------
+    for chapter in chapters:
         heading = doc.add_heading(level=1)
-        if chapter_pos:
-            heading.paragraph_format.page_break_before = True
-        _set_run(
-            heading.add_run(chapter.title_telugu + chapter_verse_range(chapter, verses)),
-            telugu_font, 19, bold=True, color="5B2C1A",
-        )
-        _decorate_paragraph(heading, bottom_border=True)
+        heading.paragraph_format.page_break_before = True
+        heading.paragraph_format.space_before = Pt(6)
+        heading.paragraph_format.space_after = Pt(14)
+        _set_run(heading.add_run(
+            chapter_label(chapter, verses, source_language)),
+                 telugu_font, 17, bold=True, color="6B3410")
         _add_bookmark(heading, chapter.bookmark, chapter.index)
-        if show_devanagari:
-            para(chapter.title_devanagari, size=12, italic=True,
-                 font=devanagari_font, lang="hi-IN")
+        if chapter.invocation_devanagari:
+            para(chapter.invocation_devanagari, size=12,
+                 align=WD_ALIGN_PARAGRAPH.CENTER, font=devanagari_font,
+                 lang="hi-IN", space_after=4)
+            para(chapter.invocation_telugu, size=12,
+                 align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
+        if not prose and show_devanagari and chapter.title_devanagari:
+            para(f"{chapter.title_devanagari} · {chapter.title_telugu}",
+                 size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=16)
 
         for verse in [v for v in verses if v.chapter_index == chapter.index]:
+            if prose:
+                # Telugu translation only in the book body; the original
+                # paragraph stays in checkpoints/report/chat/human review.
+                if verse.is_unreadable:
+                    para(LBL_UNREADABLE_PROSE, italic=True)
+                    continue
+                translation = verse.translation or verse.telugu
+                if verse.status == "failed" and not translation:
+                    para(LBL_FAILED_PROSE, italic=True)
+                    continue
+                if translation:
+                    p = para(translation, size=12, space_after=10)
+                    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                    p.paragraph_format.first_line_indent = Cm(0.7)
+                if verse.note:
+                    labelled(LBL_NOTE, verse.note)
+                if verse.image_path and Path(verse.image_path).exists():
+                    img_p = doc.add_paragraph()
+                    img_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    img_p.paragraph_format.space_before = Pt(12)
+                    img_p.paragraph_format.space_after = Pt(6)
+                    portrait = False
+                    try:
+                        from PIL import Image
+                        with Image.open(verse.image_path) as image:
+                            portrait = image.height > image.width
+                    except Exception:
+                        pass
+                    if portrait:
+                        img_p.add_run().add_picture(
+                            verse.image_path, height=Inches(6.8))
+                    else:
+                        img_p.add_run().add_picture(
+                            verse.image_path, width=Inches(6.4))
+                    if verse.image_caption:
+                        para(verse.image_caption, size=10.5, italic=True,
+                             align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
+                continue
             v_heading = doc.add_heading(level=2)
-            _set_run(v_heading.add_run(f"{LBL_VERSE} {verse.number}"),
-                     telugu_font, 15, bold=True, color="5B2C1A")
-
+            v_heading.paragraph_format.space_before = Pt(14)
+            v_heading.paragraph_format.space_after = Pt(8)
+            _set_run(
+                v_heading.add_run(
+                    f"{LBL_VERSE} {telugu_number(chapter.index)}."
+                    f"{telugu_number(verse.number)}"),
+                telugu_font, 13, bold=True, color="6B3410")
             if verse.is_unreadable:
                 para(LBL_UNREADABLE, italic=True)
                 continue
-
-            # 1. Verse in Telugu lipi
-            for line in verse.telugu.splitlines():
-                if line.strip():
-                    verse_p = para(line.strip(), size=14, bold=True,
-                                   align=WD_ALIGN_PARAGRAPH.CENTER,
-                                   color="3D2B1F", space_before=4, space_after=4)
-                    verse_p.paragraph_format.line_spacing = 1.5
-                    _decorate_paragraph(verse_p, shading="FBF3E4")
+            if verse.speaker_devanagari:
+                para(f"{verse.speaker_devanagari} · {verse.speaker_telugu}",
+                     size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8)
             if show_devanagari:
                 for line in verse.devanagari.splitlines():
                     if line.strip():
-                        para(line.strip(), size=12, italic=True,
-                             align=WD_ALIGN_PARAGRAPH.CENTER,
-                             font=devanagari_font, lang="hi-IN")
-
+                        para(line.strip(), size=12, font=devanagari_font,
+                             lang="hi-IN", space_after=2, line_spacing=1.45)
+                para("", size=6, space_after=4)
+            for line in verse.telugu.splitlines():
+                if line.strip():
+                    para(line.strip(), size=12, space_after=2, line_spacing=1.45)
+            para("", size=6, space_after=4)
             if verse.status == "failed" and not verse.tatparyam:
                 para(LBL_FAILED, italic=True)
                 continue
-
-            # 2. Pratipadartha
             if verse.pratipadartha:
-                section_label(LBL_PRATIPADARTHA)
-                p = doc.add_paragraph()
-                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                p.paragraph_format.left_indent = Cm(0.6)
-                p.paragraph_format.first_line_indent = Cm(-0.6)
-                for i, wm in enumerate(verse.pratipadartha):
-                    _set_run(p.add_run(wm.word), telugu_font, 12, bold=True)
-                    sep = "; " if i < len(verse.pratipadartha) - 1 else "."
-                    _set_run(p.add_run(f" — {wm.meaning}{sep} "), telugu_font, 12)
-            # 3. Tatparyam
+                labelled(LBL_PRATIPADARTHA, "; ".join(
+                    f"{w.word} = {w.meaning}" for w in verse.pratipadartha))
             if verse.tatparyam:
-                section_label(LBL_TATPARYAM)
-                p = doc.add_paragraph()
-                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                _set_run(p.add_run(verse.tatparyam), telugu_font, 12)
-            # 4. Summary / vivaranam (longer than tatparyam, checked upstream)
+                labelled(LBL_TATPARYAM, verse.tatparyam)
             if verse.summary:
-                section_label(LBL_SUMMARY)
-                p = doc.add_paragraph()
-                p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                _set_run(p.add_run(verse.summary), telugu_font, 12)
-            # 5. Image + Telugu caption
+                labelled(LBL_SUMMARY, verse.summary)
+            if verse.bhavam:
+                labelled(LBL_BHAVAM, verse.bhavam)
+            if verse.note:
+                labelled(LBL_NOTE, verse.note)
             if verse.image_path and Path(verse.image_path).exists():
                 img_p = doc.add_paragraph()
                 img_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                img_p.paragraph_format.space_before = Pt(14)
+                img_p.paragraph_format.space_before = Pt(12)
                 img_p.paragraph_format.space_after = Pt(6)
-                img_p.add_run().add_picture(verse.image_path, width=Inches(4.7))
+                portrait = False
+                try:
+                    from PIL import Image
+                    with Image.open(verse.image_path) as image:
+                        portrait = image.height > image.width
+                except Exception:
+                    pass
+                if portrait:
+                    img_p.add_run().add_picture(
+                        verse.image_path, height=Inches(6.8))
+                else:
+                    img_p.add_run().add_picture(
+                        verse.image_path, width=Inches(6.4))
                 if verse.image_caption:
-                    para(verse.image_caption, size=10, italic=True,
-                         align=WD_ALIGN_PARAGRAPH.CENTER, color="555555",
-                         space_after=16)
+                    para(verse.image_caption, size=10.5, italic=True,
+                         align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
+        if not prose and chapter.colophon_devanagari:
+            para(chapter.colophon_devanagari, size=12,
+                 align=WD_ALIGN_PARAGRAPH.CENTER, font=devanagari_font,
+                 lang="hi-IN", space_before=18, space_after=4)
+            para(chapter.colophon_telugu, size=12,
+                 align=WD_ALIGN_PARAGRAPH.CENTER, space_after=4)
+        if not prose:
+            para(f"॥ {chapter_ordinal(chapter.index)} అధ్యాయం సమాప్తం ॥",
+                 size=12, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
+                 space_before=8, space_after=8)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
@@ -341,10 +523,10 @@ def find_libreoffice() -> str | None:
 
 
 TELUGU_FONT_FALLBACKS = (
+    "Noto Serif Telugu",
     "Noto Sans Telugu",
     "Kohinoor Telugu",
     "Telugu Sangam MN",
-    "Noto Serif Telugu",
 )
 
 
@@ -367,12 +549,12 @@ def _install_bundled_telugu_fonts() -> None:
     # files in LibreOffice; disable it (rename, never delete).
     user_fonts = Path.home() / "Library/Fonts"
     if user_fonts.exists():
-        for variable in user_fonts.glob("NotoSansTelugu*[*]*.ttf"):
+        for variable in list(user_fonts.glob("NotoSansTelugu*[*]*.ttf")) + list(user_fonts.glob("NotoSerifTelugu*[*]*.ttf")) + list(user_fonts.glob("NotoSerifDevanagari*[*]*.ttf")):
             try:
                 variable.rename(variable.with_suffix(".ttf.disabled"))
             except OSError:
                 pass
-    for font in bundled.glob("NotoSansTelugu-*.ttf"):
+    for font in bundled.glob("Noto*.ttf"):
         for target in targets:
             try:
                 target.mkdir(parents=True, exist_ok=True)
@@ -427,7 +609,7 @@ def _run_libreoffice(soffice: str, docx_path: Path, output_pdf: Path) -> Path:
 def convert_docx_to_pdf(
     docx_path: Path,
     output_pdf: Path,
-    telugu_font: str = "Noto Sans Telugu",
+    telugu_font: str = "Noto Serif Telugu",
 ) -> Path:
     soffice = find_libreoffice()
     if not soffice:
@@ -466,7 +648,10 @@ def convert_docx_to_pdf(
 def pdf_outline_pages(pdf_path: Path) -> dict[str, int]:
     """Heading title -> 1-based page, from the PDF outline (bookmarks)."""
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:  # older PyMuPDF
+            import fitz
     except ImportError:
         return {}
     pages: dict[str, int] = {}

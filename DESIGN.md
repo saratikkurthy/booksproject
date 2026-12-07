@@ -22,10 +22,10 @@
 | `pdf_pages.py` | 300-DPI rendering (PyMuPDF), digital-text detection, deskew (OpenCV if present), denoise, contrast, margin crop, 2-page-spread split at the gutter, Tesseract `san+hin` CLI |
 | `segmentation.py` | Chapters from adhyaya/sarga/parichheda/khanda/kanda headings; verses on `॥ n ॥` / `\|\| n \|\|`; Hindi prose kept as segments; unreadable marked |
 | `transliteration.py` | Deterministic Devanagari→Telugu table (vowels, consonants, matras, virama, anusvara/visarga/candrabindu, nukta, digits, ॐ); danda and line structure preserved |
-| `llm.py` | Ollama `/api/chat` and llama.cpp `/v1/chat/completions`, stdlib only, retries, JSON extraction, model-memory estimate + fit warning |
-| `prompts.py` | Separate versioned prompts: OCR correction, pratipadartha (JSON), tatparyam, summary (simple + longer), image scene, caption |
-| `generation.py` | Per-field generation with validation and re-ask: pratipadartha JSON schema + Telugu check; tatparyam Telugu check; summary word-count > tatparyam or regenerate/extend |
-| `images.py` | diffusers SD/SDXL, MPS on Apple Silicon, consistent style phrase, atomic save, failure-isolated |
+| `llm.py` | Ollama `/api/chat` and llama.cpp `/v1/chat/completions`, stdlib only, retries, uniform 8192-token context to avoid Ollama model reloads, model keep-alive, token/timing stats, JSON extraction/salvage, model-memory estimate + fit warning |
+| `prompts.py` | Separate versioned prompts: OCR correction (changed-line edits with full-page fallback), edit-only verse correction, indexed pratipadartha JSON, syntax/context-aware tatparyam, summary (simple + longer), image scene, caption |
+| `generation.py` | Per-field generation with validation and re-ask: validated token edits, complete pratipadartha token coverage, anti-tautology/grammar-label checks, tatparyam word-list rejection, vivaranam length + anti-copy checks, bhavam shorter than tatparyam |
+| `images.py` | diffusers SD/SDXL, MPS on Apple Silicon, traditional miniature style phrase, DPM++ Karras 28 steps/guidance 6.5, anti-cartoon/CGI negative prompt, atomic save, failure-isolated |
 | `docx_book.py` | Title/draft notice, real TOC field + bookmark hyperlinks, chapter/verse headings, required per-verse order, Telugu complex-script fonts, footer page numbers, LibreOffice conversion, PDF-outline page extraction |
 | `checkpoint.py` | Atomic writes, streamed SHA-256 for 100+ MB inputs, stage fingerprints, failure registry |
 | `pipeline.py` | Orchestration, progress + `run.log`, two-pass TOC page numbers, run report |
@@ -89,7 +89,7 @@ crash cannot leave a half-written checkpoint that looks complete.
    failures, retry mode, progress + run log. ✔
 5. **Local LLM:** Ollama/llama.cpp only, Qwen2.5-32B Q4 default / 14B option,
    separate prompts, chunking, retries, structured JSON validation, no keys. ✔
-6. **Local images:** diffusers SDXL, LLM scene prompt, consistent style,
+6. **Local images:** diffusers SDXL, dedicated cover + scene image about every 12 verses,
    cached, configurable, skip-on-failure. ✔
 7. **Configuration:** all listed CLI options incl. `--check`, `--ocr-only`. ✔
 8. **Quality gates:** `--sample`/`--pages`, verse-count report, summary-length
@@ -102,3 +102,59 @@ this is a from-scratch implementation of the same foundation (OCR,
 transliteration, DOCX-first PDF, fingerprint checkpoints) with cloud engines
 replaced by local LLM + local images, plus pratipadartha→tatparyam→
 longer-summary layering and clickable TOC.
+
+## Token-diet speed pack (prompt version 4)
+
+No required stage is removed. The pack reduces tokens generated:
+
+- OCR correction returns only changed numbered lines as JSON edits
+  on non-dense pages; dense pages (>3000 OCR chars) use full-page
+  correction because line edits tend to hit the token cap;
+  unchanged lines are copied locally. Invalid edits fall back once to
+  full-page correction, and existing deletion/unreadable guardrails apply.
+- Pratipadartha returns compact `[word, meaning]` JSON pairs instead of
+  repeating object keys for every word, in small (~140-char) chunks.
+  A chunk whose reply hits the 900-token cap or arrives as truncated
+  JSON is split and redone rather than salvaged, so tail words are not
+  silently dropped; salvage remains only for a chunk too small to split.
+- Prompts send a verse in one script where sufficient instead of both
+  Devanagari and Telugu.
+- One uniform 8192-token context is used for every call. Alternating
+  context sizes between stages makes Ollama reload the 32B model
+  repeatedly and can make processing much slower; Ollama also keeps
+  the model resident for 30 minutes between calls.
+- Vivaranam targets about 30% more words than tatparyam (still checked
+  strictly longer) instead of about 50% more.
+- Identical corrected pages and identical verse segments are reused
+  within a run by their existing fingerprints.
+- Correction and verse-generation logs include output tokens and
+  tokens/sec when the local server reports timing.
+
+Because prompts changed, the prompt-version fingerprint intentionally
+invalidates old correction/generation checkpoints; raw OCR checkpoints
+are reused. Judge speed and quality on the sample before a full book.
+
+## Parallel local-LLM processing
+
+OCR correction pages and verse-generation tasks are independent units, so
+the pipeline processes them with a configurable thread pool (default 8,
+effective concurrency capped at 8) while preserving page/verse order in
+the final book. Real-book prompts made Ollama return HTTP 500 at 16/64
+workers despite synthetic short-prompt benchmarks favouring 64. An
+Ollama HTTP 5xx/network failure is a circuit breaker: queued groups are
+cancelled/stopped, unfinished pages/verses are not marked failed, and
+Resume continues from checkpoints after Ollama is restarted.
+Identical correction fingerprints and identical verse fingerprints are
+grouped so duplicates are generated once. Checkpoint failure records,
+run logging, and LLM token statistics are thread-safe; per-thread LLM
+stats prevent one worker's truncated reply or token count being
+attributed to another. Progress is based on completed-unit counts, not
+the index of whichever parallel verse started most recently.
+
+True inference parallelism also requires the local server to accept
+concurrent requests: Ollama needs `OLLAMA_NUM_PARALLEL` set to at least
+the selected worker count before it is restarted. Each slot consumes
+additional KV-cache memory at the uniform 8192-token context, so the
+realistic benchmark script measures complete verse tasks at worker counts
+up to the cap; do not raise the cap until realistic and real-book runs
+prove a higher setting stable.

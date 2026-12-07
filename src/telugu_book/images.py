@@ -43,9 +43,16 @@ def should_generate(
     frequency: str,
     every: int,
 ) -> bool:
-    if frequency == "section":
+    if frequency in {"chapter", "section"}:
         return is_first_in_chapter
+    if frequency == "scene":
+        # Muse-style: a picture at a suitable early scene, then about
+        # every N verses (default 12), not one per chapter/verse.
+        return verse_index_in_book % max(1, every) == 4 % max(1, every)
     return (verse_index_in_book - 1) % every == 0
+
+
+IMAGE_QUALITY_VERSION = "miniature-dpmpp-karras-28-guidance-6.5-v3"
 
 
 class LocalImageGenerator:
@@ -95,19 +102,41 @@ class LocalImageGenerator:
                 "Download it once while online, then it works offline."
             )
             raise self._load_error from exc
+        # DPM++ with Karras sigmas generally gives cleaner SDXL detail
+        # in fewer steps than the default scheduler. Keep the default
+        # if a custom pipeline/scheduler cannot be converted.
+        try:
+            from diffusers import DPMSolverMultistepScheduler
+
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                pipe.scheduler.config,
+                algorithm_type="dpmsolver++",
+                use_karras_sigmas=True,
+            )
+        except Exception:
+            pass
         self._pipe = pipe.to(device)
         return self._pipe
 
-    def generate(self, scene_prompt: str, output_path: Path) -> Path:
+    def generate(self, scene_prompt: str, output_path: Path,
+                 width: int | None = None, height: int | None = None) -> Path:
         pipe = self._load()
         prompt = f"{scene_prompt}, {self.style}" if self.style else scene_prompt
         try:
             result = pipe(
                 prompt=prompt,
-                negative_prompt="text, letters, watermark, deformed hands, blurry",
-                width=self.size,
-                height=self.size,
-                num_inference_steps=30,
+                negative_prompt=(
+                    "cartoon, CGI, 3d render, photograph, plastic or waxy skin, "
+                    "artificial, fabricated, deformed "
+                    "hands, deformed faces, extra fingers, extra limbs, "
+                    "duplicate people, crowd, modern clothing, smartphone, "
+                    "text, letters, watermark, logo, low resolution, blurry, "
+                    "oversaturated, noisy"
+                ),
+                width=width or self.size,
+                height=height or self.size,
+                num_inference_steps=28,
+                guidance_scale=6.5,
             )
             image = result.images[0]
         except Exception as exc:

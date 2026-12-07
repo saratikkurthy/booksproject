@@ -2,9 +2,33 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+SOURCE_LANGUAGES = ("sanskrit", "hindi", "english")
+# "auto" is only for website sources: Devanagari page -> Hindi prose,
+# otherwise English prose; resolved in the pipeline after extraction.
+SOURCE_LANGUAGE_CHOICES = SOURCE_LANGUAGES + ("auto",)
+# Backward-compatible alias: the original tool was described as
+# Sanskrit/Hindi, but its verse/pratipadartha mode is the Sanskrit mode.
+SOURCE_LANGUAGE_ALIASES = {"sanskrit-hindi": "sanskrit"}
+DEFAULT_OCR_LANGS = {
+    "sanskrit": "san+hin",
+    "hindi": "hin",
+    "english": "eng",
+}
+
+
+def normalize_source_language(value: str | None) -> str:
+    language = (value or "sanskrit").strip().lower()
+    language = SOURCE_LANGUAGE_ALIASES.get(language, language)
+    if language not in SOURCE_LANGUAGE_CHOICES:
+        raise ValueError(
+            "--source-language must be sanskrit, hindi, english or auto "
+            "(website only; sanskrit-hindi is an alias for sanskrit)")
+    return language
 
 
 @dataclass
@@ -12,14 +36,32 @@ class Config:
     """All runtime options. Defaults target an M2 Max / 64 GB Mac."""
 
     input_pdf: Path | None = None
+    # Website source: extracted readable blocks JSON (see website.py)
+    # plus the page URL for the source note/report. Mutually exclusive
+    # with input_pdf in practice; website wins when both are set.
+    input_website: Path | None = None
+    website_url: str | None = None
     output_dir: Path = Path("output")
     output_name: str = "telugu-book"
     title: str | None = None
+    subtitle: str | None = None
+    source_note: str | None = None
+    introduction: str | None = None
     pages: str | None = None  # e.g. "1-2" or "1-5,9"
     dpi: int = 300
+    # sanskrit = existing verse mode (pratipadartha/tatparyam/vivaranam);
+    # hindi/english = prose paragraph translation to Telugu.
+    source_language: str = "sanskrit"
 
     ocr: bool = True
-    ocr_langs: str = "san+hin"
+    # Ignore a digital text layer and OCR the rendered page instead.
+    # For typeset PDFs whose text layer extracts with damaged matras /
+    # dropped conjunct consonants (Varuna Upapurana), where OCR of the
+    # printed page can be cleaner than the embedded text.
+    force_ocr: bool = False
+    # None = default for the source language (san+hin / hin / eng).
+    # An explicit value is always respected.
+    ocr_langs: str | None = None
     ocr_correction: bool = True
     preprocess: bool = True
     split_spreads: str = "auto"  # auto | always | never
@@ -29,57 +71,190 @@ class Config:
     llm_url: str = "http://127.0.0.1:11434"
     llm_timeout: int = 900
     llm_retries: int = 3
+    # Concurrent local-LLM requests for OCR correction and verse
+    # generation. Ollama must also be started with a matching
+    # OLLAMA_NUM_PARALLEL value; otherwise requests simply queue there.
+    workers: int = 8
+    # Explicit model switch inside an existing job (web "Process more
+    # pages"): completed correction/verse checkpoints made with one of
+    # these previous models are kept as-is, and only new or unfinished
+    # work uses llm_model. Without this, changing the model would
+    # fingerprint-invalidate every completed verse and redo hours of work.
+    keep_completed_on_model_change: bool = False
+    previous_llm_models: tuple[str, ...] = ()
 
     images: bool = True
-    image_frequency: str = "verse"  # verse | section
-    image_every: int = 1
+    image_frequency: str = "scene"  # scene | chapter | verse (section = chapter alias)
+    image_every: int = 12
     image_model: str = "stabilityai/stable-diffusion-xl-base-1.0"
     image_size: int = 1024
     image_style: str = (
-        "traditional Indian devotional painting, warm natural colours, "
-        "detailed, reverent, no text, no letters, no watermark"
+        "traditional Indian miniature devotional painting, rich natural colour, "
+        "fine detailed faces and hands, authentic ancient Indian clothing and setting, "
+        "ornate floral border, serene sacred atmosphere, no text, no letters, no watermark"
     )
 
     summary_min_words: int | None = None
-    show_devanagari: bool = False
-    telugu_font: str = "Noto Sans Telugu"
-    devanagari_font: str = "Noto Sans Devanagari"
+    # Verse generation: "single" = one LLM call returns pratipadartha +
+    # tatparyam + vivaranam + bhavam + note as JSON (validated with the
+    # same gates, one retry, then multi-call fallback); "multi" = the
+    # older one-call-per-field path. Single is the default: at dense-32B
+    # speed the five calls/verse (incl. review) dominated book time.
+    generation_mode: str = "single"  # single | multi
+    # Quality review: "flagged" (default) reviews only verses with
+    # mechanical quality flags; "full" reviews every verse/paragraph;
+    # "none" disables review. quality_review is kept in sync for
+    # backward compatibility (False == review_mode "none").
+    review_mode: str = "flagged"  # flagged | full | none
+    quality_review: bool = True
+    # Selective re-run: after generation, verses with automatic quality
+    # flags (placeholder/tautology/word-list/copy/missing fields) are
+    # regenerated once with this denser model, keeping whichever version
+    # has fewer flags. None = flag only, no re-run. Lets a fast MoE model
+    # draft a large book while dense-model time is spent only where the
+    # draft looks suspicious.
+    quality_model: str | None = None
+    # Optional separate model for OCR/page/verse correction only.
+    # Lets a model that keeps Devanagari clean correct the source while
+    # a faster/more fluent Telugu model generates meanings.
+    correction_model: str | None = None
+    think: bool = False
+    # Multimodal local model used to transcribe page images instead of
+    # Tesseract (vision OCR). None = Tesseract.
+    vision_model: str | None = None
+    # Different local model for draft-review-revise cross-check.
+    review_model: str | None = None
+    show_devanagari: bool = True
+    telugu_font: str = "Noto Serif Telugu"
+    devanagari_font: str = "Noto Serif Devanagari"
 
     resume: bool = True
     retry_failed: bool = False
     ocr_only: bool = False
     max_verses: int | None = None
 
+    def __post_init__(self) -> None:
+        self.generation_mode = (self.generation_mode or "single").strip().lower()
+        self.review_mode = (self.review_mode or "flagged").strip().lower()
+        if not self.quality_review:
+            self.review_mode = "none"
+        self.quality_review = self.review_mode != "none"
+        self.source_language = normalize_source_language(self.source_language)
+        if not self.ocr_langs:
+            self.ocr_langs = DEFAULT_OCR_LANGS.get(
+                self.source_language, "san+hin")
+
+    @property
+    def is_website(self) -> bool:
+        return bool(self.input_website or self.website_url)
+
+    @property
+    def is_prose(self) -> bool:
+        """Hindi/English books are translated paragraph by paragraph."""
+        return self.source_language in {"hindi", "english"}
+
     def validate(self) -> None:
+        # Re-normalize in case a caller mutated the field after creation.
+        self.generation_mode = (self.generation_mode or "single").strip().lower()
+        self.review_mode = (self.review_mode or "flagged").strip().lower()
+        if not self.quality_review:
+            self.review_mode = "none"
+        self.quality_review = self.review_mode != "none"
+        self.source_language = normalize_source_language(self.source_language)
+        if not self.ocr_langs:
+            self.ocr_langs = DEFAULT_OCR_LANGS.get(
+                self.source_language, "san+hin")
+        if self.source_language == "auto" and not self.is_website:
+            raise ValueError(
+                "Source language Auto is for Website URL sources; "
+                "choose Sanskrit, Hindi or English for a PDF")
+        if self.generation_mode not in {"single", "multi"}:
+            raise ValueError("--generation-mode must be single or multi")
+        if self.review_mode not in {"flagged", "full", "none"}:
+            raise ValueError("--review-mode must be flagged, full or none")
         if self.split_spreads not in {"auto", "always", "never"}:
             raise ValueError("--split-spreads must be auto, always or never")
-        if self.image_frequency not in {"verse", "section"}:
-            raise ValueError("--image-frequency must be verse or section")
+        if self.image_frequency not in {"scene", "chapter", "verse", "section"}:
+            raise ValueError("--image-frequency must be scene, chapter or verse")
         if self.llm_backend not in {"ollama", "llamacpp"}:
             raise ValueError("--llm-backend must be ollama or llamacpp")
-        if self.dpi < 150:
-            raise ValueError("DPI below 150 is too low for Devanagari OCR; use 300")
-        if self.image_every < 1:
-            raise ValueError("--image-every must be >= 1")
+        if not 150 <= self.dpi <= 600:
+            raise ValueError("DPI must be between 150 and 600; use 300")
+        if not 1 <= self.image_every <= 100:
+            raise ValueError("--image-every must be between 1 and 100")
+        if not 256 <= self.image_size <= 2048:
+            raise ValueError("--image-size must be between 256 and 2048")
+        if not 1 <= self.workers <= 64:
+            raise ValueError("--workers must be between 1 and 64")
+        if self.summary_min_words is not None and not (
+                1 <= self.summary_min_words <= 10000):
+            raise ValueError("--summary-min-words must be between 1 and 10000")
+        if self.max_verses is not None and not 1 <= self.max_verses <= 100000:
+            raise ValueError("--max-verses must be between 1 and 100000")
+        if not 10 <= self.llm_timeout <= 7200:
+            raise ValueError("LLM timeout must be between 10 and 7200 seconds")
+        if not 0 <= self.llm_retries <= 10:
+            raise ValueError("LLM retries must be between 0 and 10")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",
+                            self.output_name or "") or ".." in self.output_name:
+            raise ValueError(
+                "Output name must use only letters, numbers, dot, dash or "
+                "underscore, with no path separators")
+        if self.ocr_langs and not re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_]*(\+[A-Za-z][A-Za-z0-9_]*)*",
+                self.ocr_langs):
+            raise ValueError(
+                "OCR languages must look like san+hin, hin or eng")
+        for label, model in (
+                ("Model", self.llm_model),
+                ("Quality model", self.quality_model),
+                ("Correction model", self.correction_model),
+                ("Vision model", self.vision_model),
+                ("Review model", self.review_model)):
+            if model is not None and (
+                    not str(model).strip() or len(str(model)) > 200
+                    or any(ch.isspace() for ch in str(model))):
+                raise ValueError(f"{label} name is invalid")
+        if self.images and (not self.image_model.strip()
+                            or not self.image_style.strip()):
+            raise ValueError("Image model and image style cannot be blank")
         # Hard guarantee for this project: the LLM endpoint must be local.
-        host = urlparse(self.llm_url).hostname
-        if host not in LOCAL_HOSTS:
+        parsed_url = urlparse(self.llm_url)
+        host = parsed_url.hostname
+        if parsed_url.scheme not in {"http", "https"} or host not in LOCAL_HOSTS:
             raise ValueError(
                 f"Refusing non-local LLM URL {self.llm_url!r}. "
                 "This tool is fully local: use 127.0.0.1 / localhost only."
             )
 
     @property
+    def effective_workers(self) -> int:
+        """Safe concurrency for real-book prompts.
+
+        Synthetic short-prompt benchmarks favoured 64 workers, but real
+        correction/generation prompts made Ollama return HTTP 500 across
+        workers at both 64 and 16, for MoE and dense models alike. Cap
+        effective concurrency at 8 until a realistic verse-task benchmark
+        on the target Mac proves a higher setting stable. The requested
+        value is retained so existing jobs/logs remain understandable.
+        """
+        return min(self.workers, 8)
+
+    @property
     def book_title(self) -> str:
         if self.title:
             return self.title
-        if self.input_pdf:
+        if self.input_pdf and not self.is_website:
             return self.input_pdf.stem.replace("_", " ").replace("-", " ").strip()
+        if self.website_url:
+            from urllib.parse import urlparse as _parse
+            return _parse(self.website_url).hostname or "Website"
         return "Telugu Book"
 
     def fingerprint_dict(self) -> dict:
         data = asdict(self)
         data.pop("input_pdf", None)
+        data.pop("input_website", None)
         data.pop("output_dir", None)
         data.pop("title", None)
         return data
