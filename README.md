@@ -129,11 +129,18 @@ In the browser:
 1. **Select source** — **PDF file** (upload), **PDF URL** (direct PDF
    link or archive.org item link; the item's PDF is resolved and
    downloaded), or **Website URL** (a public article page: headings
-   become chapters, paragraphs become Telugu paragraphs; navigation,
-   scripts and footers are stripped).
+   become chapters, paragraphs become Telugu paragraphs; loose
+   div/section/article/span text split by line breaks and
+   double-danda/numbered endings is captured, so Telugu-script
+   scripture pages without paragraph tags work; navigation, scripts
+   and footers are stripped).
 2. Enter title/subtitle/source note if wanted, choose **Source language**
-   (Sanskrit / Hindi / English; **Auto** for a website — Devanagari page
-   becomes Hindi prose, otherwise English; Sanskrit gives verse mode),
+   (Sanskrit / Telugu / Hindi / English; **Auto** for a website —
+   Telugu-script page becomes Telugu verse mode, Devanagari page
+   becomes Hindi prose, otherwise English; Sanskrit gives Devanagari
+   verse mode, Telugu gives Telugu-script Sanskrit verse mode with
+   pratipadartha/tatparyam/vivaranam/bhavam and the original Telugu
+   verse shown once),
    **Pages** (PDF only), **Maximum verses/paragraphs**,
    **Sample mode**, **Local model**, optional **Quality model**,
    **Parallel workers**, images and OCR correction.
@@ -172,7 +179,10 @@ The only outbound network use is downloading a PDF/website URL you
 paste. Website fetching refuses private/local addresses (including
 redirect targets), embedded credentials and pages over 5 MB; the page
 is fetched once and the extraction is checkpointed, so Resume does not
-fetch it again. Pages that need JavaScript or login may extract little
+fetch it again — except a checkpoint with 0 readable blocks, which is
+invalidated and refetched on Resume. Sites answering HTTP 202 with an HTML body are accepted;
+an empty/bot-check 202 is retried once, then reported clearly (no
+CAPTCHA bypass). Pages that need JavaScript or login may extract little
 or no text. For a website, **Sample mode** means the first 12
 paragraphs and Pages is ignored; to process more of the page later,
 Resume the same job with a larger Maximum paragraphs.
@@ -180,10 +190,11 @@ Resume the same job with a larger Maximum paragraphs.
 ### Exact Web UI samples
 
 - **Website sample:** New Book → **Website URL** tab → paste the article
-  URL → Source language **Auto** → tick **Sample mode** (first 12
-  paragraphs) → Local model `gemma4:31b` → Parallel workers `4` →
+  URL → Source language **Auto** (a Telugu-script page is detected as
+  Telugu verse mode) → tick **Sample mode** (first 12
+  paragraphs/verses) → Local model `gemma4:31b` → Parallel workers `4` →
   **Process**. Approve the sample, then Resume the same job with
-  Maximum paragraphs blank for the whole page.
+  Maximum verses/paragraphs blank for the whole page.
 - **English sample:** Select PDF → choose the English PDF → Source
   language **English** → Pages `1-5` (or tick **Sample mode**) → Local
   model `gemma4:31b` → Parallel workers `4` → Advanced options → Output
@@ -263,7 +274,7 @@ are stored with the job and validated on the server.
 | Web UI control | Meaning |
 |---|---|
 | Local file / URL, title, subtitle, source note | Source PDF and title-page details |
-| Source language | Sanskrit verse mode, or Hindi/English paragraph translation |
+| Source language | Sanskrit/Telugu verse mode, or Hindi/English paragraph translation |
 | Pages, Sample mode, Maximum verses/paragraphs | Page selection and sample limits |
 | Local model, Quality model, Parallel workers | Main generation, auto-flag re-run model, concurrency |
 | Images, OCR correction | Cover/scene images and LLM OCR correction on/off |

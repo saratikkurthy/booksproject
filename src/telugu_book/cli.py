@@ -13,9 +13,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="telugu-book",
         description=(
-            "Fully local Sanskrit/Hindi/English PDF -> Telugu book. "
+            "Fully local Sanskrit/Telugu/Hindi/English PDF -> Telugu book. "
             "Sanskrit: Telugu lipi, pratipadartha, tatparyam, longer "
-            "summary. Hindi/English: paragraph-wise Telugu translation. "
+            "summary. Telugu: Telugu-script Sanskrit verses with the "
+            "same fields, original shown once. Hindi/English: "
+            "paragraph-wise Telugu translation. "
             "Images; DOCX + PDF with clickable TOC; checkpoint/resume. "
             "No cloud APIs."
         ),
@@ -30,11 +32,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--check", action="store_true",
                    help="Verify packages, tesseract languages, fonts, LibreOffice, local model; fail fast")
     p.add_argument("--source-language", default="sanskrit",
-                   choices=["sanskrit", "hindi", "english", "sanskrit-hindi"],
+                   choices=["sanskrit", "telugu", "hindi", "english", "sanskrit-hindi"],
                    help="Source book language: sanskrit = verse mode with "
                         "pratipadartha/tatparyam/vivaranam (default; "
-                        "sanskrit-hindi is an alias); hindi/english = "
-                        "paragraph-wise Telugu translation")
+                        "sanskrit-hindi is an alias); telugu = "
+                        "Telugu-script Sanskrit verse mode with the same "
+                        "fields; hindi/english = paragraph-wise Telugu "
+                        "translation")
+    p.add_argument("--telugu", dest="source_language",
+                   action="store_const", const="telugu",
+                   help="Alias for --source-language telugu")
     p.add_argument("--english", dest="source_language",
                    action="store_const", const="english",
                    help="Alias for --source-language english")
@@ -54,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dpi", type=int, default=300)
     p.add_argument("--ocr-langs", default=None,
                    help="Tesseract languages (default: san+hin for Sanskrit, "
-                        "hin for Hindi, eng for English)")
+                        "tel for Telugu, hin for Hindi, eng for English)")
     p.add_argument("--no-ocr", dest="ocr", action="store_false",
                    help="Digital PDFs only: never OCR")
     p.add_argument("--force-ocr", action="store_true",

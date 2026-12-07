@@ -7,15 +7,17 @@ from urllib.parse import urlparse
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
-SOURCE_LANGUAGES = ("sanskrit", "hindi", "english")
-# "auto" is only for website sources: Devanagari page -> Hindi prose,
-# otherwise English prose; resolved in the pipeline after extraction.
+SOURCE_LANGUAGES = ("sanskrit", "telugu", "hindi", "english")
+# "auto" is only for website sources: Telugu-script page -> Telugu verse
+# mode, Devanagari page -> Hindi prose, otherwise English prose; resolved
+# in the pipeline after extraction.
 SOURCE_LANGUAGE_CHOICES = SOURCE_LANGUAGES + ("auto",)
 # Backward-compatible alias: the original tool was described as
 # Sanskrit/Hindi, but its verse/pratipadartha mode is the Sanskrit mode.
 SOURCE_LANGUAGE_ALIASES = {"sanskrit-hindi": "sanskrit"}
 DEFAULT_OCR_LANGS = {
     "sanskrit": "san+hin",
+    "telugu": "tel",
     "hindi": "hin",
     "english": "eng",
 }
@@ -26,8 +28,9 @@ def normalize_source_language(value: str | None) -> str:
     language = SOURCE_LANGUAGE_ALIASES.get(language, language)
     if language not in SOURCE_LANGUAGE_CHOICES:
         raise ValueError(
-            "--source-language must be sanskrit, hindi, english or auto "
-            "(website only; sanskrit-hindi is an alias for sanskrit)")
+            "--source-language must be sanskrit, telugu, hindi, english "
+            "or auto (website only; sanskrit-hindi is an alias for "
+            "sanskrit)")
     return language
 
 
@@ -49,7 +52,8 @@ class Config:
     introduction: str | None = None
     pages: str | None = None  # e.g. "1-2" or "1-5,9"
     dpi: int = 300
-    # sanskrit = existing verse mode (pratipadartha/tatparyam/vivaranam);
+    # sanskrit = Devanagari verse mode (pratipadartha/tatparyam/vivaranam);
+    # telugu = Telugu-script Sanskrit verse mode with the same fields;
     # hindi/english = prose paragraph translation to Telugu.
     source_language: str = "sanskrit"
 
@@ -153,6 +157,11 @@ class Config:
         """Hindi/English books are translated paragraph by paragraph."""
         return self.source_language in {"hindi", "english"}
 
+    @property
+    def is_telugu(self) -> bool:
+        """Telugu-script Sanskrit: verse fields, original shown once."""
+        return self.source_language == "telugu"
+
     def validate(self) -> None:
         # Re-normalize in case a caller mutated the field after creation.
         self.generation_mode = (self.generation_mode or "single").strip().lower()
@@ -167,7 +176,7 @@ class Config:
         if self.source_language == "auto" and not self.is_website:
             raise ValueError(
                 "Source language Auto is for Website URL sources; "
-                "choose Sanskrit, Hindi or English for a PDF")
+                "choose Sanskrit, Telugu, Hindi or English for a PDF")
         if self.generation_mode not in {"single", "multi"}:
             raise ValueError("--generation-mode must be single or multi")
         if self.review_mode not in {"flagged", "full", "none"}:

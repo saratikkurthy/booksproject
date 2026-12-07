@@ -33,7 +33,9 @@ from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
 from .glossary import glossary_hints
 from .parser_grounding import parser_hints
-from .transliteration import contains_telugu, word_count
+from .transliteration import (
+    contains_telugu, devanagari_to_telugu, telugu_to_devanagari,
+    word_count)
 
 
 class GenerationError(RuntimeError):
@@ -47,7 +49,20 @@ def _devanagari_count(text: str) -> int:
 def _source_letter_count(text: str, source_language: str) -> int:
     if source_language == "english":
         return len(re.findall(r"[A-Za-z]", text or ""))
+    if source_language == "telugu":
+        return len(re.findall(r"[\u0c00-\u0c7f]", text or ""))
     return _devanagari_count(text)
+
+
+def _hints(text: str, source_language: str) -> tuple[str, str]:
+    """Parser/glossary hints; Telugu-script source is transliterated
+    to Devanagari for lookup, then hints are shown back in Telugu lipi
+    so they match the numbered tokens in the prompt."""
+    if source_language == "telugu":
+        devanagari = telugu_to_devanagari(text)
+        return (devanagari_to_telugu(parser_hints(devanagari)),
+                devanagari_to_telugu(glossary_hints(devanagari)))
+    return parser_hints(text), glossary_hints(text)
 
 
 def _correction_guardrail(raw_text: str, corrected: str,
@@ -383,8 +398,9 @@ def _pratipadartha_for_chunk(
     attempts: int,
     progress: Callable[[str], None] | None,
     depth: int = 0,
+    source_language: str = "sanskrit",
 ) -> list[WordMeaning]:
-    if not re.search(r"[\u0900-\u097f]", chunk):
+    if not re.search(r"[\u0900-\u097f\u0c00-\u0c7f]", chunk):
         return []  # verse number/danda-only fragment: no words to gloss
     last: Exception | None = None
     response = ""
@@ -398,10 +414,12 @@ def _pratipadartha_for_chunk(
                     "{\"w\": [[token_number, \"word\", \"meaning\"]]} "
                     "covering every numbered token in order; do not return "
                     "{} , unindexed pairs, tautologies or grammar labels.")
+            parser_hint, glossary_hint = _hints(chunk, source_language)
             system, prompt = prompts.pratipadartha(
                 chunk, retry_feedback=feedback,
-                parser_hints=parser_hints(chunk),
-                glossary_hints=glossary_hints(chunk))
+                parser_hints=parser_hint,
+                glossary_hints=glossary_hint,
+                source_language=source_language)
             response = generate_local(
                 llm, system, prompt,
                 json_mode=True,
@@ -429,7 +447,8 @@ def _pratipadartha_for_chunk(
                     for part in parts:
                         words.extend(_pratipadartha_for_chunk(
                             llm, part, label, attempts, progress,
-                            depth=depth + 1))
+                            depth=depth + 1,
+                            source_language=source_language))
                     return words
             try:
                 return _word_meanings_from_data(
@@ -473,7 +492,8 @@ def ensure_pratipadartha(
             progress(label)
         try:
             all_words.extend(_pratipadartha_for_chunk(
-                llm, chunk, label, attempts, progress))
+                llm, chunk, label, attempts, progress,
+                source_language=verse.source_language or "sanskrit"))
         except GenerationError:
             # Generic last resort for any book: gloss token by token so
             # one difficult compound cannot fail the whole verse.
@@ -482,11 +502,13 @@ def ensure_pratipadartha(
             for token in prompts.source_tokens(chunk):
                 try:
                     all_words.extend(_pratipadartha_for_chunk(
-                        llm, token, label, attempts, progress))
+                        llm, token, label, attempts, progress,
+                        source_language=verse.source_language
+                        or "sanskrit"))
                 except GenerationError:
-                    from .transliteration import devanagari_to_telugu
                     all_words.append(WordMeaning(
-                        devanagari_to_telugu(token),
+                        token if verse.source_language == "telugu"
+                        else devanagari_to_telugu(token),
                         "[అర్థం తయారుకాలేదు — సరిచూడండి]"))
     verse.pratipadartha = all_words
 
@@ -518,11 +540,14 @@ def ensure_tatparyam(llm, verse: Verse, attempts: int = 3,
                     f"{last}. Rewrite as connected Telugu prose, preserving "
                     "speaker, subject, verb, object, vocative, negation "
                     "and question form.")
+            parser_hint, glossary_hint = _hints(
+                verse.devanagari, verse.source_language or "sanskrit")
             system, prompt = prompts.tatparyam(
                 verse.devanagari, "", pratipadartha_text(verse),
                 context=context, retry_feedback=feedback,
-                parser_hints=parser_hints(verse.devanagari),
-                glossary_hints=glossary_hints(verse.devanagari),
+                parser_hints=parser_hint,
+                glossary_hints=glossary_hint,
+                source_language=verse.source_language or "sanskrit",
             )
             text = generate_local(
                 llm, system, prompt,
@@ -665,7 +690,8 @@ def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
                     f"{last}. Bhavam must be shorter than the tatparyam.")
             system, prompt = prompts.bhavam_and_note(
                 verse.devanagari, verse.tatparyam, verse.summary,
-                retry_feedback=feedback)
+                retry_feedback=feedback,
+                source_language=verse.source_language or "sanskrit")
             response = generate_local(
                 llm, system, prompt, json_mode=True, temperature=0.2,
                 max_tokens=500, context_tokens=8192)
@@ -704,11 +730,14 @@ def review_verse_fields(llm, verse: Verse, context: str = "",
                         progress: Callable[[str], None] | None = None) -> None:
     """Generic draft-review-revise pass; keep draft if review is invalid."""
     try:
+        parser_hint, glossary_hint = _hints(
+            verse.devanagari, verse.source_language or "sanskrit")
         system, prompt = prompts.review_fields(
             verse.devanagari, pratipadartha_text(verse), verse.tatparyam,
             verse.summary, verse.bhavam, context=_compact_context(context),
-            parser_hints=parser_hints(verse.devanagari),
-            glossary_hints=glossary_hints(verse.devanagari))
+            parser_hints=parser_hint,
+            glossary_hints=glossary_hint,
+            source_language=verse.source_language or "sanskrit")
         response = generate_local(
             llm, system, prompt, json_mode=True, temperature=0.1,
             max_tokens=1800, context_tokens=8192)
@@ -855,12 +884,15 @@ def _single_call_verse(
                 "compounds), connected-prose tatparyam, vivaranam "
                 "longer than tatparyam, and bhavam shorter than "
                 "tatparyam.")
+        parser_hint, glossary_hint = _hints(
+            verse.devanagari, verse.source_language or "sanskrit")
         system, prompt = prompts.single_verse(
             verse.devanagari, context=_compact_context(context),
             summary_min_words=summary_min_words,
             retry_feedback=feedback,
-            parser_hints=parser_hints(verse.devanagari),
-            glossary_hints=glossary_hints(verse.devanagari))
+            parser_hints=parser_hint,
+            glossary_hints=glossary_hint,
+            source_language=verse.source_language or "sanskrit")
         try:
             response = generate_local(
                 llm, system, prompt, json_mode=True,

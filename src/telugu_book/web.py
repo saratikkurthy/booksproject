@@ -294,6 +294,8 @@ def load_processed_chunks(job_dir: Path,
             if text.strip():
                 chunks.append({
                     "fields": {
+                        "source_language": v.get("source_language", ""),
+                        "kind": v.get("kind", ""),
                         "devanagari": v.get("devanagari", ""),
                         "telugu": v.get("telugu", ""),
                         "source_text": v.get("source_text", ""),
@@ -1056,12 +1058,29 @@ class JobManager:
                 if job.get("source_type") == "website":
                     job["status"] = "downloading"
                     extraction_path = job_dir / "website.json"
+                    checkpoint_usable = False
                     if extraction_path.exists():
+                        try:
+                            saved = json.loads(extraction_path.read_text(
+                                encoding="utf-8"))
+                            checkpoint_usable = bool(
+                                saved.get("blocks")
+                                and str(saved.get("text") or "").strip())
+                        except (OSError, json.JSONDecodeError):
+                            checkpoint_usable = False
+                    if checkpoint_usable:
                         self.emit(job, "progress",
                                   "Website extraction reused from "
                                   "checkpoint (page not fetched again)",
                                   stage="download", progress=8)
                     else:
+                        if extraction_path.exists():
+                            self.emit(
+                                job, "progress",
+                                "Website extraction checkpoint has 0 "
+                                "readable block(s); invalidating it and "
+                                "fetching the page again",
+                                stage="download", progress=2)
                         self.emit(job, "progress",
                                   f"Fetching website {job['source_url']}",
                                   stage="download", progress=2)
@@ -1731,8 +1750,8 @@ class WebApp:
                     if options["source_language"] == "auto":
                         raise ValueError(
                             "Source language Auto is for Website URL "
-                            "sources; choose Sanskrit, Hindi or English "
-                            "for a PDF")
+                            "sources; choose Sanskrit, Telugu, Hindi or "
+                            "English for a PDF")
                     job = manager.create_job(options, {
                         "type": "upload", "name": _safe_filename(filename),
                         "title": Path(filename).stem})
@@ -1761,8 +1780,8 @@ class WebApp:
                     elif options["source_language"] == "auto":
                         raise ValueError(
                             "Source language Auto is for Website URL "
-                            "sources; choose Sanskrit, Hindi or English "
-                            "for a PDF")
+                            "sources; choose Sanskrit, Telugu, Hindi or "
+                            "English for a PDF")
                     job = manager.create_job(options, {
                         "type": source_type, "url": url, "name": url,
                         "title": options.get("title") or "Telugu Book"})
@@ -2042,7 +2061,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 <div class="scrim" id="scrim"></div>
 <div class="content">
  <div class="topbar"><button type="button" id="menuToggle" aria-label="Toggle menu">☰</button>
-  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
+  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
 <main>
 <section class="view" id="view-dashboard" data-view="dashboard">
  <div class="statgrid">
@@ -2069,13 +2088,14 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
   <div id="websitePane" hidden><label>Public website / article URL</label>
    <input id="websiteUrl" placeholder="https://example.com/article">
-   <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Devanagari page → Hindi, otherwise English), Hindi/English, or Sanskrit for verse mode. Pages are ignored; use Maximum paragraphs / Sample mode.</p></div>
+   <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Telugu-script page → Telugu verse mode, Devanagari page → Hindi, otherwise English), Hindi/English, Sanskrit for Devanagari verse mode, or Telugu for Telugu-script Sanskrit verses. Pages are ignored; use Maximum verses/paragraphs / Sample mode.</p></div>
 <div class="stephead"><span class="step">2</span>Book details</div><label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
   <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
   <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
   <div class="stephead"><span class="step">3</span>Language &amp; settings</div><label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
-   <option value="sanskrit" selected>Sanskrit — verses, pratipadartha, tatparyam, vivaranam</option>
-   <option value="auto">Auto — website only (Devanagari → Hindi, else English)</option>
+   <option value="sanskrit" selected>Sanskrit — Devanagari verses, pratipadartha, tatparyam, vivaranam</option>
+   <option value="telugu">Telugu — Telugu-script Sanskrit verses, pratipadartha, tatparyam, vivaranam</option>
+   <option value="auto">Auto — website only (Telugu script → Telugu, Devanagari → Hindi, else English)</option>
    <option value="hindi">Hindi — paragraph-wise Telugu translation</option>
    <option value="english">English — paragraph-wise Telugu translation</option></select>
   <div class="row"><div><label>Pages</label><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
@@ -2095,7 +2115,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Correction model (OCR/page/verse correction)</label><select id="CorrectionModel" data-scope="new" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="ReviewModel" data-scope="new" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
   <label>Vision model (transcribe page images instead of Tesseract)</label><select id="VisionModel" data-scope="new" data-option="vision_model" data-model-role="vision_model" data-blank="None (use Tesseract OCR)"></select>
-  <label>Generation mode (Sanskrit verses)</label><select id="GenerationMode" data-scope="new" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
+  <label>Generation mode (Sanskrit/Telugu verses)</label><select id="GenerationMode" data-scope="new" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
   <label>Quality review</label><select id="ReviewMode" data-scope="new" data-option="review_mode"><option value="flagged" selected>Review flagged only — fast (mechanical quality flags)</option><option value="full">Full review — review every verse/paragraph (slow)</option><option value="none">No review</option></select>
   <label class="check"><input id="Think" data-scope="new" data-option="think" type="checkbox"> Model thinking / reasoning (much slower; may time out)</label>
   <h3>OCR and pages</h3>
@@ -2103,7 +2123,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label class="check"><input id="Preprocess" data-scope="new" data-option="preprocess" type="checkbox" checked> Scan preprocessing (deskew / denoise / crop)</label>
   <label>Split two-page spreads</label><select id="SplitSpreads" data-scope="new" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="Dpi" data-scope="new" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
-  <label>OCR languages (blank = automatic)</label><input id="OcrLangs" data-scope="new" data-option="ocr_langs" type="text" value="" placeholder="san+hin / hin / eng" >
+  <label>OCR languages (blank = automatic)</label><input id="OcrLangs" data-scope="new" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
   <label class="check"><input id="OcrOnly" data-scope="new" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="SummaryMinWords" data-scope="new" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -2174,7 +2194,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Correction model (OCR/page/verse correction)</label><select id="moreCorrectionModel" data-scope="more" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="moreReviewModel" data-scope="more" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
   <label>Vision model (transcribe page images instead of Tesseract)</label><select id="moreVisionModel" data-scope="more" data-option="vision_model" data-model-role="vision_model" data-blank="None (use Tesseract OCR)"></select>
-  <label>Generation mode (Sanskrit verses)</label><select id="moreGenerationMode" data-scope="more" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
+  <label>Generation mode (Sanskrit/Telugu verses)</label><select id="moreGenerationMode" data-scope="more" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
   <label>Quality review</label><select id="moreReviewMode" data-scope="more" data-option="review_mode"><option value="flagged" selected>Review flagged only — fast (mechanical quality flags)</option><option value="full">Full review — review every verse/paragraph (slow)</option><option value="none">No review</option></select>
   <label class="check"><input id="moreThink" data-scope="more" data-option="think" type="checkbox"> Model thinking / reasoning (much slower; may time out)</label>
   <h3>OCR and pages</h3>
@@ -2183,7 +2203,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label class="check"><input id="morePreprocess" data-scope="more" data-option="preprocess" type="checkbox" checked> Scan preprocessing (deskew / denoise / crop)</label>
   <label>Split two-page spreads</label><select id="moreSplitSpreads" data-scope="more" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="moreDpi" data-scope="more" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
-  <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / hin / eng" >
+  <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
   <label class="check"><input id="moreOcrOnly" data-scope="more" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="moreSummaryMinWords" data-scope="more" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -2245,7 +2265,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, or paste a <b>Website URL</b> (public article page).</li>
-  <li>Choose <b>Source language</b>: Sanskrit (verses with pratipadartha, tatparyam, vivaranam), Hindi or English (paragraph-wise Telugu translation), or Auto for a website.</li>
+  <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website.</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs). Blank Pages means the full book.</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
@@ -2270,7 +2290,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 const $=id=>document.getElementById(id);
 const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
 const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'Books / Jobs',log:'Live Log',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
@@ -2314,7 +2334,7 @@ $('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.m
 $('refreshHealth').onclick=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
-$('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',hindi:'hin',english:'eng',auto:'automatic'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
+$('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',telugu:'tel',hindi:'hin',english:'eng',auto:'automatic'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
 function jobMatches(j){const st=j.status;
 if(jobFilter==='running'&&!['queued','running','downloading'].includes(st))return false;
 if(jobFilter==='done'&&st!=='done')return false;
@@ -2370,7 +2390,7 @@ async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/$
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=(f.source_text||f.translation);const fields=prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const teluguSource=f.source_language==='telugu';const prose=!teluguSource&&(f.translation||f.kind==='paragraph'||f.source_language==='hindi'||f.source_language==='english');const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}

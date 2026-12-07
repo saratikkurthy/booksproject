@@ -83,6 +83,8 @@ def _source_letter_count(text: str, source_language: str) -> int:
     import re as _re
     if source_language == "english":
         return len(_re.findall(r"[A-Za-z]", text or ""))
+    if source_language == "telugu":
+        return len(_re.findall(r"[\u0c00-\u0c7f]", text or ""))
     return devanagari_count(text)
 
 
@@ -120,6 +122,8 @@ def _generation_fingerprint(config, verse, model, context: str,
         "review_model": config.review_model,
         "context": context,
     }
+    if config.source_language == "telugu":
+        data["source_language"] = "telugu"
     if legacy:
         data["quality_review"] = legacy_quality_review
     else:
@@ -254,12 +258,29 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
 
 def _load_website(config, log) -> dict:
     """Extracted website blocks: reuse the saved extraction on Resume,
-    fetch (SSRF-guarded) only when it is missing."""
+    fetch (SSRF-guarded) only when it is missing or unusable.
+
+    A 0-block / empty-text checkpoint (e.g. saved before div/br
+    extraction existed) is invalidated and refetched on Resume instead
+    of failing forever with "no readable text".
+    """
     if config.input_website and config.input_website.exists():
-        data = json.loads(config.input_website.read_text(encoding="utf-8"))
-        log(f"Website extraction checkpoint reused: {data.get('title')!r} "
-            f"({len(data.get('blocks', []))} block(s))")
-        return data
+        try:
+            data = json.loads(
+                config.input_website.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if data and data.get("blocks") and str(
+                data.get("text") or "").strip():
+            log(f"Website extraction checkpoint reused: "
+                f"{data.get('title')!r} "
+                f"({len(data.get('blocks', []))} block(s))")
+            return data
+        if config.website_url:
+            log("Website extraction checkpoint has 0 readable block(s); "
+                "invalidating it and fetching the page again")
+        elif data is not None:
+            return data
     if not config.website_url:
         raise FileNotFoundError(
             f"Website extraction not found: {config.input_website}")
@@ -294,11 +315,14 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             config.source_language = detect_source_language(
                 website.get("text", ""))
             log(f"Source language auto-detected: {config.source_language} "
-                "(Devanagari page = Hindi prose, otherwise English prose; "
-                "choose Sanskrit for verse mode)")
+                "(Telugu script = Telugu verse mode, Devanagari page = "
+                "Hindi prose, otherwise English prose; choose Sanskrit "
+                "for Devanagari verse mode)")
         log(f"Input: website {url} ({website.get('title')!r}); "
             "headings = chapters, paragraphs = "
-            + ("verses (Sanskrit mode)" if not config.is_prose
+            + ("verses (Telugu-script Sanskrit mode)"
+               if config.is_telugu else
+               "verses (Sanskrit mode)" if not config.is_prose
                else "paragraphs"))
     else:
         total_pages = pdf_page_count(config.input_pdf)
@@ -308,7 +332,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
 
     log(f"Source language: {config.source_language}"
         + (" (paragraph-wise Telugu translation)" if config.is_prose
-           else " (verse mode)"))
+           else " (Telugu-script Sanskrit verse mode)"
+           if config.is_telugu else " (verse mode)"))
     needs_llm = not config.ocr_only and (config.ocr_correction or True)
     quality_llm = None
     correction_llm = None
@@ -403,10 +428,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "preprocess": config.preprocess, "split": config.split_spreads,
             "preprocess_version": PREPROCESS_VERSION,
         }
-        if config.is_prose:
+        if config.source_language != "sanskrit":
             # Sanskrit keeps its legacy fingerprint so existing checkpoints
-            # are not invalidated; prose modes can never collide with it or
-            # with each other.
+            # are not invalidated; other modes can never collide with it
+            # or with each other.
             source_fp_data["source_language"] = config.source_language
         source_fp = fingerprint(source_fp_data)
         raw_pages: list[tuple[int, str]] = []
@@ -581,7 +606,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     "model": model if correction_on else None,
                     "prompt_version": prompt_version,
                 }
-                if config.is_prose:
+                if config.source_language != "sanskrit":
                     data["source_language"] = config.source_language
                 return fingerprint(data)
 
@@ -733,7 +758,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # character errors that then corrupt every meaning. Correct each
     # short verse separately, checkpointed by fingerprint.
     if (config.ocr_correction and not config.ocr_only and not config.is_prose
-            and website is None):
+            and not config.is_telugu and website is None):
         pending_verse_correction: dict[str, list[Verse]] = {}
         readable_for_context = [v for v in verses if not v.is_unreadable]
         correction_context: dict[str, str] = {}
@@ -876,6 +901,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             verse.devanagari = verse.source_text
             verse.source_language = config.source_language
             verse.telugu = verse.translation or ""
+        elif config.is_telugu:
+            verse.source_text = verse.source_text or verse.devanagari
+            verse.devanagari = verse.source_text
+            verse.telugu = verse.source_text
+            verse.source_language = "telugu"
         else:
             verse.telugu = devanagari_to_telugu(verse.devanagari)
 
@@ -1165,7 +1195,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "review_mode": config.review_mode,
                 "context": context_by_id.get(verse.id, ""),
             }
-            if config.is_prose:
+            if config.is_prose or config.is_telugu:
                 attempt_data["source_language"] = config.source_language
                 attempt_data["source_text"] = verse.source_text
             attempt_fp = fingerprint(attempt_data)
@@ -1301,6 +1331,18 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                                    "source_text", "translation"):
                     if isinstance(edit.get(field_name), str):
                         setattr(verse, field_name, edit[field_name])
+                if config.is_telugu:
+                    # Original Telugu verse is shown once; keep its
+                    # mirrors in sync whichever field was edited.
+                    original = None
+                    for key in ("source_text", "telugu", "devanagari"):
+                        if isinstance(edit.get(key), str):
+                            original = edit[key]
+                            break
+                    if original is not None:
+                        verse.source_text = original
+                        verse.devanagari = original
+                        verse.telugu = original
                 if config.is_prose:
                     # Keep original/translation mirrors in sync whichever
                     # field the reviewer edited.
@@ -1401,7 +1443,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "closing": done_texts[-1] if done_texts else "",
             "source_note": config.source_note or "", "scope": intro_scope,
             "model": config.llm_model, "prompt_version": PROMPT_VERSION}
-        if config.is_prose:
+        if config.source_language != "sanskrit":
             intro_data["source_language"] = config.source_language
         intro_fp = fingerprint(intro_data)
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
