@@ -87,6 +87,17 @@ class Config:
     )
 
     summary_min_words: int | None = None
+    # Verse generation: "single" = one LLM call returns pratipadartha +
+    # tatparyam + vivaranam + bhavam + note as JSON (validated with the
+    # same gates, one retry, then multi-call fallback); "multi" = the
+    # older one-call-per-field path. Single is the default: at dense-32B
+    # speed the five calls/verse (incl. review) dominated book time.
+    generation_mode: str = "single"  # single | multi
+    # Quality review: "flagged" (default) reviews only verses with
+    # mechanical quality flags; "full" reviews every verse/paragraph;
+    # "none" disables review. quality_review is kept in sync for
+    # backward compatibility (False == review_mode "none").
+    review_mode: str = "flagged"  # flagged | full | none
     quality_review: bool = True
     # Selective re-run: after generation, verses with automatic quality
     # flags (placeholder/tautology/word-list/copy/missing fields) are
@@ -115,6 +126,11 @@ class Config:
     max_verses: int | None = None
 
     def __post_init__(self) -> None:
+        self.generation_mode = (self.generation_mode or "single").strip().lower()
+        self.review_mode = (self.review_mode or "flagged").strip().lower()
+        if not self.quality_review:
+            self.review_mode = "none"
+        self.quality_review = self.review_mode != "none"
         self.source_language = normalize_source_language(self.source_language)
         if not self.ocr_langs:
             self.ocr_langs = DEFAULT_OCR_LANGS[self.source_language]
@@ -126,9 +142,18 @@ class Config:
 
     def validate(self) -> None:
         # Re-normalize in case a caller mutated the field after creation.
+        self.generation_mode = (self.generation_mode or "single").strip().lower()
+        self.review_mode = (self.review_mode or "flagged").strip().lower()
+        if not self.quality_review:
+            self.review_mode = "none"
+        self.quality_review = self.review_mode != "none"
         self.source_language = normalize_source_language(self.source_language)
         if not self.ocr_langs:
             self.ocr_langs = DEFAULT_OCR_LANGS[self.source_language]
+        if self.generation_mode not in {"single", "multi"}:
+            raise ValueError("--generation-mode must be single or multi")
+        if self.review_mode not in {"flagged", "full", "none"}:
+            raise ValueError("--review-mode must be flagged, full or none")
         if self.split_spreads not in {"auto", "always", "never"}:
             raise ValueError("--split-spreads must be auto, always or never")
         if self.image_frequency not in {"scene", "chapter", "verse", "section"}:

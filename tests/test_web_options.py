@@ -17,7 +17,7 @@ EXPECTED_OPTIONS = {
     "workers", "images", "image_frequency", "image_every", "image_model",
     "image_size", "image_style", "ocr", "force_ocr", "ocr_langs",
     "ocr_correction", "preprocess", "split_spreads", "dpi", "ocr_only",
-    "quality_review", "think", "summary_min_words", "show_devanagari",
+    "generation_mode", "review_mode", "think", "summary_min_words", "show_devanagari",
     "llm_backend", "llm_url", "llm_timeout", "llm_retries",
     "telugu_font", "devanagari_font", "retry_failed", "fresh_restart",
 }
@@ -39,6 +39,13 @@ class WebOptionsTests(unittest.TestCase):
         self.assertIn("None (use Tesseract OCR)", INDEX_HTML)
         self.assertIn("collectOptions('new')", INDEX_HTML)
         self.assertIn("collectOptions('more')", INDEX_HTML)
+        # Force OCR is a routine choice (e.g. Varuna), not an advanced
+        # one: it must be visible before the collapsed Advanced section,
+        # exactly once per scope.
+        self.assertEqual(INDEX_HTML.count('id="ForceOcr"'), 1)
+        self.assertEqual(INDEX_HTML.count('id="moreForceOcr"'), 1)
+        self.assertLess(INDEX_HTML.index('id="ForceOcr"'),
+                        INDEX_HTML.index("Advanced options"))
 
     def test_mac_double_click_launcher_exists(self):
         launcher = (Path(__file__).resolve().parents[1]
@@ -57,6 +64,9 @@ class WebOptionsTests(unittest.TestCase):
         self.assertEqual(options["output_name"], "telugu-book-sample")
         self.assertTrue(options["force_ocr"])
         self.assertEqual(options["max_verses"], 28)
+        self.assertEqual(options["generation_mode"], "single")
+        self.assertEqual(options["review_mode"], "flagged")
+        self.assertTrue(options["quality_review"])
         self.assertIsNone(options["ocr_langs"])  # automatic: eng
         llamacpp = _options_from({"llm_backend": "llamacpp",
                                   "model": "local-model"})
@@ -126,6 +136,8 @@ class WebOptionsTests(unittest.TestCase):
             self.assertFalse(config.ocr_correction)
             self.assertEqual(config.dpi, 200)
             self.assertFalse(config.quality_review)
+            self.assertEqual(config.review_mode, "none")
+            self.assertEqual(config.generation_mode, "single")
             self.assertTrue(config.think)
             self.assertEqual(config.max_verses, 12)
             self.assertTrue(manager._downloads(job))

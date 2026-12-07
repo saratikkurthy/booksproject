@@ -8,6 +8,10 @@ vivaranam, short bhavam, and an honesty note only for doubtful readings.
 Prompt version 16 adds bundled offline glossary hints (common function
 words/pronouns/verbs) to pratipadartha, tatparyam and review prompts.
 
+Prompt version 17 adds single-call verse generation: one JSON reply with
+pratipadartha + tatparyam + vivaranam + bhavam + note, with the verse,
+context and hints sent once instead of repeated in five calls.
+
 Prompt version 11 adds measurable quality gates: verse correction returns
 token edits only (unchanged words cannot regress), pratipadartha entries
 carry source-token indexes so coverage can be verified, and tatparyam /
@@ -169,6 +173,59 @@ Rules:
   [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
 - Output ONLY valid JSON in exactly this shape:
 {{"w": [[1, "...", "..."], [2, "...", "..."]]}}
+{retry_feedback}"""
+
+
+def single_verse(verse_devanagari: str, context: str = "",
+                 summary_min_words: int | None = None,
+                 retry_feedback: str = "", parser_hints: str = "",
+                 glossary_hints: str = "") -> tuple[str, str]:
+    """All verse fields in one call (prompt version 17 speed path).
+
+    The verse, same-book context and grounding hints are sent once;
+    the older path repeated them in pratipadartha, tatparyam,
+    vivaranam, bhavam and review calls. Every field keeps the same
+    rules and is validated with the same gates before acceptance.
+    """
+    tokens = source_tokens(verse_devanagari)
+    numbered = " ".join(
+        f"{index}:{token}" for index, token in enumerate(tokens, 1))
+    hints = ""
+    if parser_hints:
+        hints += f"\nParser split hints (advisory): {parser_hints}"
+    if glossary_hints:
+        hints += ("\nGlossary hints (advisory; preserve negation, pronoun "
+                  f"person/case, verb person/tense): {glossary_hints}")
+    min_words = f" and at least {summary_min_words} words" if summary_min_words else ""
+    return SYSTEM, f"""Give all fields for this verse in Telugu, in one JSON reply.
+
+Verse: {verse_devanagari}
+Numbered tokens: {numbered}
+Context (this book only, for speaker/syntax): {context or "none"}{hints}
+
+Rules:
+- "w": pratipadartha entries [token_number, word in Telugu lipi, meaning
+  in Telugu]. Every numbered token at least once, in order; split sandhi
+  and long compounds into several entries with the same token number.
+  Clear meaning 1-10 words, identification in parentheses if needed,
+  case relations shown (చేత/తో, కొరకు/కి, vocative). Never repeat the
+  word as its meaning; never grammar labels. Doubtful printed word:
+  mark meaning [ముద్రిత పాఠం సందేహాస్పదం — చూడండి గమనిక].
+- "tatparyam": full meaning, connected Telugu prose, one short
+  paragraph. Silently identify speaker, subject, verb, object,
+  vocative, negation, question; preserve person/number/tense/case.
+  Never a word-by-word list ("X అంటే Y"), never add names/events not
+  in the verse; context resolves who speaks, adds no new event.
+- "vivaranam": simple expanded explanation for a common reader, fresh
+  wording (not a copy of tatparyam), at least 1.6x the tatparyam word
+  count{min_words}. Only this verse + supplied context; never invent
+  speaker, event, motive or outcome.
+- "bhavam": one or two simple sentences, shorter than tatparyam.
+- "note": "" unless a printed reading is doubtful/damaged/impossible;
+  then state it is kept exactly as printed, not silently emended.
+- Output ONLY valid JSON:
+{{"w": [[1, "...", "..."]], "tatparyam": "...", "vivaranam": "...",
+  "bhavam": "...", "note": ""}}
 {retry_feedback}"""
 
 

@@ -85,9 +85,20 @@ def build_parser() -> argparse.ArgumentParser:
                    default="traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark")
     p.add_argument("--summary-min-words", type=int, default=None,
                    help="Minimum summary words (always also longer than tatparyam)")
+    p.add_argument("--generation-mode", choices=["single", "multi"],
+                   default="single",
+                   help="single (default): one LLM call per verse for "
+                        "pratipadartha/tatparyam/vivaranam/bhavam/note, "
+                        "validated, per-field fallback; multi: one call "
+                        "per field")
+    p.add_argument("--review-mode", choices=["flagged", "full", "none"],
+                   default="flagged",
+                   help="flagged (default): quality-review only verses "
+                        "with mechanical flags; full: review every "
+                        "verse/paragraph; none: no review")
     p.add_argument("--quality-review", dest="quality_review",
-                   action="store_true", default=True,
-                   help="Draft-review-revise each verse (default)")
+                   action="store_true", default=None,
+                   help="Full draft-review-revise each verse")
     p.add_argument("--no-quality-review", dest="quality_review",
                    action="store_false")
     p.add_argument("--correction-model", default=None,
@@ -157,7 +168,11 @@ def config_from_args(args: argparse.Namespace) -> Config:
         image_size=args.image_size,
         image_style=args.image_style,
         summary_min_words=args.summary_min_words,
-        quality_review=args.quality_review,
+        generation_mode=args.generation_mode,
+        review_mode=("full" if args.quality_review else
+                     "none" if args.quality_review is False
+                     else args.review_mode),
+        quality_review=args.quality_review is not False,
         quality_model=args.quality_model,
         correction_model=args.correction_model,
         think=args.think,

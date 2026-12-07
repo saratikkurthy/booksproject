@@ -134,7 +134,9 @@ In the browser:
    **Sample mode**, **Local model**, optional **Quality model**,
    **Parallel workers**, images and OCR correction.
 3. Open **Advanced options** only if needed: output file name, book
-   introduction, correction/review/vision models, quality review,
+   introduction, correction/review/vision models, generation mode
+   (single call per verse by default), quality review (flagged only
+   by default; full review optional),
    thinking, OCR on/off, Force OCR, OCR languages, preprocessing, split
    spreads, DPI, OCR-only, summary minimum words, show/hide Devanagari,
    fonts, image frequency/every/model/size/style, local LLM
@@ -252,7 +254,8 @@ are stored with the job and validated on the server.
 | Images, OCR correction | Cover/scene images and LLM OCR correction on/off |
 | Output file name, Introduction | Download file base name; optional custom introduction |
 | Correction / Review / Vision models | Separate correction, cross-check, or vision-OCR models |
-| Quality review, Model thinking | Draft-review-revise; slower reasoning mode |
+| Generation mode, Quality review | Single call per verse (default) or per-field calls; review flagged only (default), full review, or none |
+| Model thinking | Slower reasoning mode |
 | OCR, Force OCR, OCR languages, preprocessing, split spreads, DPI, OCR only | Scan/digital-text handling |
 | Summary minimum words, Show Devanagari, fonts | Book content and typography |
 | Image frequency/every/model/size/style | Local image generation |
@@ -322,6 +325,8 @@ remembers your last choice and otherwise defaults to
 
 Prompt version 15 adds optional local Sanskrit parser grounding: install `sanskrit-parser` (in requirements.txt) and long-token sandhi/compound split hints are supplied to pratipadartha, tatparyam and quality review as advisory hints. If unavailable, generation continues without hints. Prompt version 16 adds a small bundled offline Sanskrit glossary (common function words, pronouns, particles and frequent verb/noun forms with Telugu glosses) supplied as advisory hints to the same prompts, so negation, pronoun person/case and verb forms are grounded without any cloud dictionary. Printed verse numbers, when present and sequential, now govern segmentation: unnumbered half-verse fragments (including a speaker heading falling mid-verse) merge into the following numbered verse instead of inflating the verse count, and invocation/colophon lines are never counted as verses.
 
+
+Speed (prompt version 17): Sanskrit verse generation defaults to **single-call mode** — one LLM call returns pratipadartha, tatparyam, vivaranam, bhavam and note as JSON, with the verse/context/hints sent once instead of repeated across five calls. The reply must pass the same validation gates (complete token coverage, long-compound splits, no tautology/grammar labels, connected-prose tatparyam, vivaranam longer than tatparyam, bhavam shorter); after one retry an invalid reply falls back to the older per-field generation. **Quality review defaults to flagged only**: the draft-review-revise call runs only when mechanical quality flags fire; choose Full review in Advanced options to review every verse (slower), or No review. Completed prompt-16 correction/generation checkpoints are kept on Resume, so upgrading mid-book only speeds up unfinished verses.
 
 Human review workflow: in the web UI, open a processed verse/paragraph, edit its fields (Devanagari/Telugu/pratipadartha/tatparyam/vivaranam/bhavam/note for Sanskrit; original paragraph/Telugu translation/note for Hindi/English), tick Reviewed, Save review, then Resume to rebuild Word/PDF. Edits are stored in `output/review-overrides.json` and applied over draft checkpoints without overwriting them.
 

@@ -1,7 +1,11 @@
 """Per-verse language work with validation and re-ask on malformed output.
 
-Each field is generated independently so the pipeline can checkpoint after
-pratipadartha, again after tatparyam, and again after the summary.
+Default (prompt version 17): one LLM call returns pratipadartha,
+tatparyam, vivaranam, bhavam and note as JSON, validated with the same
+gates as the older one-call-per-field path, with one retry and then
+multi-call fallback. Quality review runs only for mechanically flagged
+verses unless full review is chosen. The multi-call path remains for
+fallback, partial checkpoints, and explicit generation_mode="multi".
 
 Muse-style notes (prompt version 5): OCR correction asks only for changed
 lines, pratipadartha uses compact JSON pairs, prompts avoid repeating a
@@ -702,7 +706,7 @@ def review_verse_fields(llm, verse: Verse, context: str = "",
     try:
         system, prompt = prompts.review_fields(
             verse.devanagari, pratipadartha_text(verse), verse.tatparyam,
-            verse.summary, verse.bhavam, context=context,
+            verse.summary, verse.bhavam, context=_compact_context(context),
             parser_hints=parser_hints(verse.devanagari),
             glossary_hints=glossary_hints(verse.devanagari))
         response = generate_local(
@@ -743,6 +747,159 @@ def review_verse_fields(llm, verse: Verse, context: str = "",
             progress(f"quality review kept draft: {exc}")
 
 
+def _compact_context(context: str) -> str:
+    """Trim repeated context before sending it to the model.
+
+    The passage window repeats this verse (already in the prompt) and
+    ten full neighbouring verses. Keep chapter/speaker and neighbour
+    beginnings for syntax/speaker tracking; drop the duplicate verse.
+    """
+    lines = []
+    for line in (context or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(">>>"):
+            head = stripped.split(" ", 2)
+            label = " ".join(head[:2])
+            speaker = ""
+            match = re.search(r"\[[^\]]+\]", stripped)
+            if match:
+                speaker = f" {match.group(0)}"
+            lines.append(f">>> {label.split(' ', 1)[-1]}{speaker} (this verse)")
+        elif len(line) > 120 and re.match(r"\s*\d+\.\d+", line):
+            lines.append(line[:120].rstrip() + " …")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _validate_tatparyam_text(verse: Verse, text: str) -> None:
+    _validate_telugu_prose(text, "tatparyam")
+    verse_words = {
+        _normalise_telugu(word)
+        for word in (verse.telugu or "").split()
+        if _normalise_telugu(word)}
+    text_words = [
+        _normalise_telugu(word) for word in text.split()
+        if _normalise_telugu(word)]
+    copied = sum(1 for word in text_words if word in verse_words)
+    if copied >= 5 and copied >= len(text_words) * 0.4:
+        raise ValueError(
+            "tatparyam repeats the transliterated verse instead of "
+            "giving its meaning")
+
+
+def _validate_vivaranam_text(tatparyam: str, text: str) -> None:
+    _validate_telugu_prose(text, "vivaranam")
+    if word_count(text) <= word_count(tatparyam):
+        raise ValueError(
+            f"summary {word_count(text)} words <= tatparyam "
+            f"{word_count(tatparyam)} words")
+    similarity = difflib.SequenceMatcher(
+        None, _normalise_telugu(tatparyam),
+        _normalise_telugu(text)).ratio()
+    if similarity > 0.82:
+        raise ValueError(
+            f"vivaranam mostly copies tatparyam (similarity {similarity:.2f})")
+
+
+def _validate_bhavam_text(tatparyam: str, bhavam: str) -> None:
+    if not contains_telugu(bhavam) or word_count(bhavam) < 2:
+        raise ValueError("bhavam is not usable Telugu")
+    if any(label in bhavam for label in _GRAMMAR_LABELS):
+        raise ValueError("bhavam contains a grammar label")
+    if word_count(tatparyam) > 3 and \
+            word_count(bhavam) >= word_count(tatparyam):
+        raise ValueError("bhavam is not shorter than tatparyam")
+
+
+def _mechanical_flags(verse: Verse) -> list[str]:
+    """Quality flags a review pass could plausibly fix (not source flags)."""
+    from .quality import SOURCE_FLAGS, quality_flags
+    return [flag for flag in quality_flags(verse)
+            if flag not in SOURCE_FLAGS]
+
+
+def _resolve_review_mode(review_mode: str | None,
+                         quality_review: bool) -> str:
+    if review_mode:
+        mode = review_mode.strip().lower()
+        if mode not in {"flagged", "full", "none"}:
+            raise GenerationError(f"unknown review mode: {review_mode!r}")
+        return mode
+    return "flagged" if quality_review else "none"
+
+
+def _single_call_verse(
+    llm,
+    verse: Verse,
+    summary_min_words: int | None = None,
+    progress: Callable[[str], None] | None = None,
+    context: str = "",
+) -> bool:
+    """One LLM call for all fields; True only if every gate passes.
+
+    Two attempts total (initial + one retry with validation feedback);
+    the caller falls back to the multi-call path after that, so a model
+    that cannot hold the combined JSON still completes the verse with
+    the older per-field retries/best-effort rules. Fields are assigned
+    only after the whole reply validates, so fallback starts clean.
+    """
+    last: Exception | None = None
+    for attempt in range(1, 3):
+        feedback = ""
+        if attempt > 1:
+            feedback = (
+                "IMPORTANT: the previous reply failed validation: "
+                f"{last}. Return ONLY the complete JSON object with "
+                "every numbered token covered in order (split long "
+                "compounds), connected-prose tatparyam, vivaranam "
+                "longer than tatparyam, and bhavam shorter than "
+                "tatparyam.")
+        system, prompt = prompts.single_verse(
+            verse.devanagari, context=_compact_context(context),
+            summary_min_words=summary_min_words,
+            retry_feedback=feedback,
+            parser_hints=parser_hints(verse.devanagari),
+            glossary_hints=glossary_hints(verse.devanagari))
+        try:
+            response = generate_local(
+                llm, system, prompt, json_mode=True,
+                temperature=0.15 + 0.1 * (attempt - 1),
+                # Typical verse: ~800-1200 output tokens for all fields.
+                max_tokens=min(3200, max(1600, len(verse.devanagari) * 12)),
+                context_tokens=8192)
+            data = parse_json_response(response)
+            if not isinstance(data, dict):
+                raise ValueError("single-call JSON is not an object")
+            words = _word_meanings_from_data(data, verse.devanagari)
+            tatparyam = str(data.get("tatparyam") or "").strip()
+            vivaranam = str(data.get("vivaranam")
+                            or data.get("summary") or "").strip()
+            bhavam = str(data.get("bhavam") or "").strip()
+            note = str(data.get("note") or "").strip()
+            _validate_tatparyam_text(verse, tatparyam)
+            _validate_vivaranam_text(tatparyam, vivaranam)
+            _validate_bhavam_text(tatparyam, bhavam)
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            last = exc
+            if progress and attempt < 2:
+                progress(f"single-call retry 2/2: {exc}")
+            continue
+        verse.pratipadartha = words
+        verse.tatparyam = tatparyam
+        verse.summary = vivaranam
+        verse.bhavam = bhavam
+        verse.note = note
+        return True
+    if progress:
+        progress(f"single-call generation invalid after retry ({last}); "
+                 "falling back to per-field generation")
+    return False
+
+
+
 def generate_verse(
     llm,
     verse: Verse,
@@ -752,40 +909,77 @@ def generate_verse(
     context: str = "",
     quality_review: bool = True,
     review_llm=None,
+    generation_mode: str = "single",
+    review_mode: str | None = None,
 ) -> None:
-    """Fill missing fields, checkpointing after each completed field."""
-    if progress:
-        progress("pratipadartha")
-    ensure_pratipadartha(llm, verse, progress=progress)
-    if checkpoint:
-        checkpoint(verse)
-    if progress:
-        progress("tatparyam")
-    ensure_tatparyam(llm, verse, progress=progress, context=context)
-    if checkpoint:
-        checkpoint(verse)
-    if progress:
-        progress("vivaranam")
-    ensure_summary(llm, verse, summary_min_words=summary_min_words,
-                   progress=progress, context=context)
-    if checkpoint:
-        checkpoint(verse)
-    if progress:
-        progress("bhavam")
-    ensure_bhavam(llm, verse, progress=progress)
-    if checkpoint:
-        checkpoint(verse)
-    if quality_review:
+    """Fill missing fields, checkpointing after each completed stage.
+
+    generation_mode="single" (default): one call for all fields when
+    the verse has no checkpointed fields yet, one retry, then the
+    per-field path. Partial checkpoints keep the per-field path so
+    finished fields are never regenerated. review_mode="flagged"
+    (default) reviews only mechanically flagged verses; "full"
+    reviews every verse; "none" never reviews.
+    """
+    mode = (generation_mode or "single").strip().lower()
+    if mode not in {"single", "multi"}:
+        raise GenerationError(f"unknown generation mode: {generation_mode!r}")
+    review = _resolve_review_mode(review_mode, quality_review)
+    has_fields = bool(verse.pratipadartha or verse.tatparyam
+                      or verse.summary or verse.bhavam)
+    done_single = False
+    if mode == "single" and not has_fields:
         if progress:
-            progress("quality review")
-        review_verse_fields(review_llm or llm, verse, context=context, progress=progress)
+            progress("single-call pratipadartha/tatparyam/vivaranam/bhavam")
+        done_single = _single_call_verse(
+            llm, verse, summary_min_words=summary_min_words,
+            progress=progress, context=context)
+        if done_single and checkpoint:
+            checkpoint(verse)
+    if not done_single:
+        if progress:
+            progress("pratipadartha")
+        ensure_pratipadartha(llm, verse, progress=progress)
         if checkpoint:
             checkpoint(verse)
+        if progress:
+            progress("tatparyam")
+        ensure_tatparyam(llm, verse, progress=progress, context=context)
+        if checkpoint:
+            checkpoint(verse)
+        if progress:
+            progress("vivaranam")
+        ensure_summary(llm, verse, summary_min_words=summary_min_words,
+                       progress=progress, context=context)
+        if checkpoint:
+            checkpoint(verse)
+        if progress:
+            progress("bhavam")
+        ensure_bhavam(llm, verse, progress=progress)
+        if checkpoint:
+            checkpoint(verse)
+    if review == "full":
+        if progress:
+            progress("quality review (full)")
+        review_verse_fields(review_llm or llm, verse, context=context,
+                            progress=progress)
+        if checkpoint:
+            checkpoint(verse)
+    elif review == "flagged":
+        flags = _mechanical_flags(verse)
+        if flags:
+            if progress:
+                progress(f"quality review (flagged: {', '.join(flags)})")
+            review_verse_fields(review_llm or llm, verse, context=context,
+                                progress=progress)
+            if checkpoint:
+                checkpoint(verse)
+        elif progress:
+            progress("quality review skipped (no mechanical flags)")
     verse.status = "done"
     verse.error = ""
     if checkpoint:
         checkpoint(verse)
-
 
 def _clean_translation(text: str) -> str:
     text = (text or "").strip()
@@ -807,6 +1001,7 @@ def translate_paragraph(
     quality_review: bool = True,
     review_llm=None,
     attempts: int = 3,
+    review_mode: str | None = None,
 ) -> None:
     """Translate one Hindi/English paragraph faithfully into Telugu.
 
@@ -830,7 +1025,7 @@ def translate_paragraph(
                     "IMPORTANT: the previous reply failed validation: "
                     f"{last}. Return only the complete Telugu translation.")
             system, prompt = prompts.translate_paragraph(
-                source, language, context=context,
+                source, language, context=_compact_context(context),
                 retry_feedback=feedback)
             text = _clean_translation(generate_local(
                 llm, system, prompt, temperature=0.15,
@@ -860,12 +1055,15 @@ def translate_paragraph(
                 f"translation failed after {attempts} tries: {last}")
     if checkpoint:
         checkpoint(verse)
-    if quality_review:
+    review = _resolve_review_mode(review_mode, quality_review)
+    flags = _mechanical_flags(verse) if review == "flagged" else []
+    if review == "full" or flags:
         if progress:
-            progress("translation quality review")
+            progress("translation quality review"
+                     + (f" (flagged: {', '.join(flags)})" if flags else " (full)"))
         try:
             system, prompt = prompts.review_translation(
-                source, verse.translation, language, context=context)
+                source, verse.translation, language, context=_compact_context(context))
             reviewed = _clean_translation(generate_local(
                 review_llm or llm, system, prompt, temperature=0.1,
                 max_tokens=min(3000, max(500, len(source) * 2)),

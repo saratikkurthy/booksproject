@@ -254,7 +254,7 @@ class CheckpointTests(unittest.TestCase):
         # correction/verse work: with keep_completed_on_model_change the
         # previous model's checkpoints are reused (LLM must not be called
         # at all here); without it, the same checkpoints are ignored.
-        from telugu_book import PROMPT_VERSION, pipeline
+        from telugu_book import LEGACY_PROMPT_VERSION, pipeline
 
         text = (
             "अथ प्रथमोऽध्यायः\n"
@@ -288,7 +288,7 @@ class CheckpointTests(unittest.TestCase):
                 "page-0030.corrected", text,
                 fingerprint({
                     "raw_sha256": fingerprint(text), "correction": True,
-                    "model": old_model, "prompt_version": PROMPT_VERSION,
+                    "model": old_model, "prompt_version": LEGACY_PROMPT_VERSION,
                 }), {"page": 30})
             for verse in readable:
                 verse.pratipadartha = [WordMeaning("ధర్మం", "ధర్మం")]
@@ -313,7 +313,7 @@ class CheckpointTests(unittest.TestCase):
                         "Passage (>>> = this verse):\n" + "\n".join(window))
                 verse.generation_fingerprint = fingerprint({
                     "verse": verse.devanagari, "model": old_model,
-                    "backend": "ollama", "prompt_version": PROMPT_VERSION,
+                    "backend": "ollama", "prompt_version": LEGACY_PROMPT_VERSION,
                     "summary_min_words": None,
                     "quality_review": True, "think": False, "review_model": None,
                     "context": "\n".join(context_parts),
@@ -1342,6 +1342,170 @@ class QualityFlagTests(unittest.TestCase):
             report, logs = run(tmp, TwoTierLLM(improve=False))
             self.assertFalse(any(
                 "Selective re-run:" in line for line in logs))
+
+
+
+class SingleCallGenerationTests(unittest.TestCase):
+    """Prompt 17 speed path: one call/verse, flagged-only review."""
+
+    def _verse(self, **fields):
+        return Verse("v000001", 1, 1, "1", "धर्मक्षेत्रे कुरुक्षेत्रे",
+                     telugu="ధర్మక్షేత్రే కురుక్షేత్రే", **fields)
+
+    def _single_reply(self):
+        return json.dumps({
+            "w": [[1, "ధర్మక్షేత్రే", "పవిత్ర భూమిలో"],
+                  [2, "కురుక్షేత్రే", "యుద్ధ భూమిలో"]],
+            "tatparyam": "రాజు అక్కడ ఏమి జరిగిందో తెలుసుకోవాలని అడిగాడు.",
+            "vivaranam": ("రాజు తన వారి గురించి ఆందోళనతో ఉన్నాడు. "
+                          "యుద్ధం మొదలైన తరువాత ఏమి జరిగిందో "
+                          "వివరంగా చెప్పమని అతడు కోరుతున్నాడు. "
+                          "ఈ ప్రశ్నతో సంవాదం ప్రారంభమవుతుంది."),
+            "bhavam": "ఏమి జరిగిందో ప్రశ్న.",
+            "note": "",
+        }, ensure_ascii=False)
+
+    def test_single_call_one_llm_call_no_review_when_clean(self):
+        class SingleLLM:
+            def __init__(self):
+                self.calls = 0
+                self.last_stats = {}
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                assert "all fields for this verse" in prompt
+                return self_reply
+
+        self_reply = self._single_reply()
+        llm = SingleLLM()
+        verse = self._verse()
+        logs = []
+        generate_verse(llm, verse, progress=logs.append)
+        self.assertEqual(llm.calls, 1)  # was 5 calls/verse incl. review
+        self.assertEqual(len(verse.pratipadartha), 2)
+        self.assertTrue(verse.tatparyam and verse.summary and verse.bhavam)
+        self.assertGreater(word_count(verse.summary),
+                           word_count(verse.tatparyam))
+        self.assertTrue(any("review skipped" in line for line in logs))
+
+    def test_single_call_invalid_twice_falls_back_to_per_field(self):
+        class FallbackLLM(FakeLLM):
+            def __init__(self):
+                super().__init__()
+                self.single_attempts = 0
+            def generate(self, system, prompt, **kwargs):
+                if "all fields for this verse" in prompt:
+                    self.single_attempts += 1
+                    return "{}"
+                return super().generate(system, prompt, **kwargs)
+
+        llm = FallbackLLM()
+        verse = self._verse()
+        generate_verse(llm, verse)
+        self.assertEqual(llm.single_attempts, 2)  # initial + one retry
+        self.assertTrue(verse.pratipadartha and verse.tatparyam
+                        and verse.summary and verse.bhavam)
+        self.assertEqual(verse.status, "done")
+
+    def test_review_flagged_only_and_full(self):
+        class ReviewLLM:
+            def __init__(self):
+                self.calls = 0
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                return json.dumps({
+                    "pratipadartha": "ధర్మం = కర్తవ్యం; కర్మ = పని",
+                    "tatparyam": "కర్తవ్యాన్ని శ్రద్ధగా చేయాలి అని చెప్పబడింది.",
+                    "vivaranam": ("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి "
+                                  "తన బాధ్యతను నెరవేర్చినవాడు అవుతాడు. "
+                                  "అదే ఈ శ్లోకం యొక్క సారాంశం."),
+                    "bhavam": "కర్తవ్యం చేయాలి.",
+                }, ensure_ascii=False)
+
+        clean = dict(
+            pratipadartha=[WordMeaning("ధర్మం", "కర్తవ్యం"),
+                           WordMeaning("కర్మ", "పని")],
+            tatparyam="కర్తవ్యాన్ని శ్రద్ధగా చేయాలి అని చెప్పబడింది.",
+            summary=("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి తన "
+                     "బాధ్యతను నెరవేర్చినవాడు అవుతాడు. అదే సారాంశం."),
+            bhavam="కర్తవ్యం చేయాలి.")
+        llm = ReviewLLM()
+        generate_verse(llm, self._verse(**clean), review_mode="flagged")
+        self.assertEqual(llm.calls, 0)  # clean verse: no review call
+        generate_verse(llm, self._verse(**clean), review_mode="full")
+        self.assertEqual(llm.calls, 1)
+        generate_verse(llm, self._verse(**clean), review_mode="none")
+        self.assertEqual(llm.calls, 1)
+        flagged = dict(clean)
+        flagged["pratipadartha"] = [WordMeaning("ధర్మం", "ధర్మం"),
+                                    WordMeaning("కర్మ", "పని")]
+        verse = self._verse(**flagged)
+        generate_verse(llm, verse, review_mode="flagged")
+        self.assertEqual(llm.calls, 2)  # tautology flag triggered review
+        self.assertEqual(verse.pratipadartha[0].meaning, "కర్తవ్యం")
+
+    def test_prose_flagged_review_skips_clean_paragraph(self):
+        from telugu_book.generation import translate_paragraph
+
+        class ProseLLM:
+            def __init__(self):
+                self.calls = 0
+            def generate(self, system, prompt, json_mode=False,
+                         temperature=0.2, max_tokens=None,
+                         context_tokens=None):
+                self.calls += 1
+                return "ఇది ఒక తెలుగు అనువాద వాక్యం."
+
+        verse = Verse("v000001", 1, 1, "1", "This is a sentence.",
+                      source_text="This is a sentence.",
+                      source_language="english", kind="paragraph")
+        llm = ProseLLM()
+        translate_paragraph(llm, verse, review_mode="flagged")
+        self.assertEqual(llm.calls, 1)  # translation only, no review
+        self.assertTrue(verse.translation)
+        verse2 = Verse("v000002", 1, 1, "2", "Another sentence here.",
+                       source_text="Another sentence here.",
+                       source_language="english", kind="paragraph")
+        translate_paragraph(llm, verse2, review_mode="full")
+        self.assertEqual(llm.calls, 3)  # translation + full review
+
+    def test_defaults_and_legacy_fingerprint(self):
+        from telugu_book import LEGACY_PROMPT_VERSION, pipeline
+        from telugu_book.cli import build_parser
+
+        config = Config()
+        self.assertEqual(config.generation_mode, "single")
+        self.assertEqual(config.review_mode, "flagged")
+        args = build_parser().parse_args([])
+        self.assertEqual(args.generation_mode, "single")
+        self.assertEqual(args.review_mode, "flagged")
+        verse = self._verse()
+        legacy = pipeline._generation_fingerprint(
+            config, verse, "model-x", "ctx", legacy=True)
+        expected = fingerprint({
+            "verse": verse.devanagari, "model": "model-x",
+            "backend": "ollama", "prompt_version": LEGACY_PROMPT_VERSION,
+            "summary_min_words": None, "quality_review": True,
+            "think": False, "review_model": None, "context": "ctx"})
+        self.assertEqual(legacy, expected)
+        self.assertNotEqual(
+            legacy,
+            pipeline._generation_fingerprint(config, verse, "model-x", "ctx"))
+
+    def test_compact_context_drops_duplicate_verse(self):
+        from telugu_book.generation import _compact_context
+
+        context = ("Chapter: प्रथमोऽध्यायः\nPassage (>>> = this verse):\n"
+                   "    1.1 धर्मः कर्म च फलम्\n"
+                   ">>> 1.2 [ऋषयः] धर्मक्षेत्रे कुरुक्षेत्रे\n"
+                   "    1.3 " + "धर्मः " * 40)
+        compact = _compact_context(context)
+        self.assertIn("(this verse)", compact)
+        self.assertNotIn("धर्मक्षेत्रे कुरुक्षेत्रे", compact)
+        self.assertLess(len(compact), len(context))
 
 
 if __name__ == "__main__":

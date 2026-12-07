@@ -13,7 +13,12 @@ Exception, only when explicitly requested (keep_completed_on_model_change):
 switching the LLM model inside an existing job keeps completed
 correction/verse checkpoints from the previous model(s) -- same raw/verse
 text and prompt version required -- and only new or unfinished work uses
-the new model. A prompt-version change still invalidates as usual.
+the new model.
+
+Prompt version 17 (single-call generation, flagged-only review) also
+keeps completed prompt-16 correction/generation checkpoints: the fields
+and quality gates are unchanged, so upgrading mid-book must not redo
+hours of finished verses. Only new/unfinished work uses version 17.
 """
 from __future__ import annotations
 
@@ -23,7 +28,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import PREPROCESS_VERSION, PROMPT_VERSION
+from . import LEGACY_PROMPT_VERSION, PREPROCESS_VERSION, PROMPT_VERSION
 from .checkpoint import CheckpointStore, fingerprint, sha256_file
 from .config import Config
 from .docx_book import LBL_INTRO, build_docx, chapter_label, convert_docx_to_pdf, pdf_outline_pages
@@ -78,6 +83,48 @@ def _source_letter_count(text: str, source_language: str) -> int:
     if source_language == "english":
         return len(_re.findall(r"[A-Za-z]", text or ""))
     return devanagari_count(text)
+
+
+def _generation_fingerprint(config, verse, model, context: str,
+                            legacy: bool = False,
+                            legacy_quality_review: bool = True) -> str:
+    """Verse/paragraph generation fingerprint.
+
+    legacy=True reproduces the prompt-16 fingerprint exactly, so
+    completed checkpoints from before single-call generation are
+    recognised and kept on Resume instead of being regenerated.
+    """
+    if config.is_prose:
+        data = {
+            "source_text": verse.source_text,
+            "source_language": config.source_language,
+            "stage": "paragraph-translation",
+            "model": model, "backend": config.llm_backend,
+            "prompt_version": LEGACY_PROMPT_VERSION if legacy else PROMPT_VERSION,
+            "think": config.think,
+            "review_model": config.review_model,
+            "context": context,
+        }
+        if legacy:
+            data["quality_review"] = legacy_quality_review
+        else:
+            data["review_mode"] = config.review_mode
+        return fingerprint(data)
+    data = {
+        "verse": verse.devanagari, "model": model,
+        "backend": config.llm_backend,
+        "prompt_version": LEGACY_PROMPT_VERSION if legacy else PROMPT_VERSION,
+        "summary_min_words": config.summary_min_words,
+        "think": config.think,
+        "review_model": config.review_model,
+        "context": context,
+    }
+    if legacy:
+        data["quality_review"] = legacy_quality_review
+    else:
+        data["generation_mode"] = config.generation_mode
+        data["review_mode"] = config.review_mode
+    return fingerprint(data)
 
 
 def _wait_with_heartbeat(log, label: str, futures, started: float) -> None:
@@ -448,12 +495,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                       and bool(_digital_text(config, page_no)))
         correction_on = config.ocr_correction and not is_digital
 
-        def correction_fp(model):
+        def correction_fp(model, prompt_version=PROMPT_VERSION):
             data = {
                 "raw_sha256": fingerprint(raw), "correction": correction_on,
                 "digital": is_digital,
                 "model": model if correction_on else None,
-                "prompt_version": PROMPT_VERSION,
+                "prompt_version": prompt_version,
             }
             if config.is_prose:
                 data["source_language"] = config.source_language
@@ -461,7 +508,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
 
         fp = correction_fp(correction_model)
         candidate_fps = [fp] + [correction_fp(model)
-                                for model in previous_models]
+                                for model in previous_models] + [
+            correction_fp(model, LEGACY_PROMPT_VERSION)
+            for model in [correction_model] + previous_models]
         cached, matched_fp = (
             checkpoint.read_guarded_text_any(name, candidate_fps)
             if config.resume else (None, None))
@@ -583,8 +632,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # not appear in the introduction summary, TOC, or as a blank chapter.
     retained_chapters = {v.chapter_index for v in verses}
     chapters = [c for c in chapters if c.index in retained_chapters]
+    per_chapter = "/".join(
+        str(sum(1 for v in verses if v.chapter_index == c.index))
+        for c in chapters)
     log(f"Segmentation: {len(chapters)} chapter(s), {len(verses)} "
-        f"{'paragraph(s)' if config.is_prose else 'verse(s)/segment(s)'}, "
+        f"{'paragraph(s)' if config.is_prose else 'verse(s)/segment(s)'} "
+        f"(per chapter: {per_chapter or 'none'}), "
         f"{sum(1 for v in verses if v.is_unreadable)} unreadable")
     checkpoint.write_json(
         {"chapters": [c.to_dict() for c in chapters],
@@ -621,10 +674,15 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "verse": verse.devanagari, "model": correction_model,
                 "prompt_version": PROMPT_VERSION, "stage": "verse-correction",
             })
+            legacy_fp = fingerprint({
+                "verse": verse.devanagari, "model": correction_model,
+                "prompt_version": LEGACY_PROMPT_VERSION,
+                "stage": "verse-correction",
+            })
             verse.correction_fingerprint = fp
             saved = (checkpoint.read_json("verses", f"{verse.id}.json")
                      if config.resume else None)
-            if saved and saved.get("correction_fingerprint") == fp \
+            if saved and saved.get("correction_fingerprint") in {fp, legacy_fp} \
                     and saved.get("devanagari"):
                 verse.devanagari = saved["devanagari"]
                 verse.telugu = devanagari_to_telugu(verse.devanagari)
@@ -736,36 +794,23 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         else:
             verse.telugu = devanagari_to_telugu(verse.devanagari)
 
-        def generation_fp(model, _verse=verse):
-            if config.is_prose:
-                return fingerprint({
-                    "source_text": _verse.source_text,
-                    "source_language": config.source_language,
-                    "stage": "paragraph-translation",
-                    "model": model, "backend": config.llm_backend,
-                    "prompt_version": PROMPT_VERSION,
-                    "quality_review": config.quality_review,
-                    "think": config.think,
-                    "review_model": config.review_model,
-                    "context": context_by_id.get(_verse.id, ""),
-                })
-            # Sanskrit fingerprint unchanged: existing checkpoints resume.
-            return fingerprint({
-                "verse": _verse.devanagari, "model": model,
-                "backend": config.llm_backend, "prompt_version": PROMPT_VERSION,
-                "summary_min_words": config.summary_min_words,
-                "quality_review": config.quality_review, "think": config.think,
-                "review_model": config.review_model,
-                "context": context_by_id.get(_verse.id, ""),
-            })
+        def generation_fp(model, _verse=verse, **kwargs):
+            return _generation_fingerprint(
+                config, _verse, model,
+                context_by_id.get(_verse.id, ""), **kwargs)
 
         gen_fp = generation_fp(config.llm_model)
         verse.generation_fingerprint = gen_fp
-        candidate_gen_fps = [gen_fp] + [generation_fp(model)
-                                        for model in previous_models + (
+        candidate_models = previous_models + (
             [config.quality_model]
             if config.quality_model and config.quality_model != config.llm_model
-            else [])]
+            else [])
+        candidate_gen_fps = [gen_fp] + [generation_fp(model)
+                                        for model in candidate_models] + [
+            generation_fp(model, legacy=True,
+                          legacy_quality_review=review_flag)
+            for model in [config.llm_model] + candidate_models
+            for review_flag in (True, False)]
         saved = checkpoint.read_json("verses", f"{verse.id}.json") if config.resume else None
         kept_from_previous_model = False
         if (saved
@@ -855,6 +900,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
 
     if pending_generation:
         pending_count = sum(len(group) for group in pending_generation.values())
+        log(f"Generation mode: {config.generation_mode} "
+            f"({'one LLM call per verse, per-field fallback' if config.generation_mode == 'single' and not config.is_prose else 'per-field calls'}); "
+            f"quality review: {config.review_mode}")
         log(f"Parallel {unit} generation: {pending_count} {unit}(s)/segment(s) "
             f"in {len(pending_generation)} unique task(s) with "
             f"{config.effective_workers} worker(s). Ollama must be started with "
@@ -895,6 +943,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         context=context_by_id.get(verse.id, ""),
                         quality_review=config.quality_review,
                         review_llm=review_llm,
+                        review_mode=config.review_mode,
                     )
                 else:
                     generate_verse(
@@ -906,6 +955,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         context=context_by_id.get(verse.id, ""),
                         quality_review=config.quality_review,
                         review_llm=review_llm,
+                        generation_mode=config.generation_mode,
+                        review_mode=config.review_mode,
                     )
                 # New/unfinished fields were just generated with the current
                 # model, so the checkpoint fingerprint becomes the current
@@ -1025,13 +1076,20 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "verse": verse.devanagari,
                 "quality_model": config.quality_model,
                 "prompt_version": PROMPT_VERSION,
+                "generation_mode": config.generation_mode,
+                "review_mode": config.review_mode,
                 "context": context_by_id.get(verse.id, ""),
             }
             if config.is_prose:
                 attempt_data["source_language"] = config.source_language
                 attempt_data["source_text"] = verse.source_text
             attempt_fp = fingerprint(attempt_data)
-            if verse.quality_rerun_fingerprint == attempt_fp:
+            legacy_attempt_data = {
+                key: value for key, value in attempt_data.items()
+                if key not in {"generation_mode", "review_mode"}}
+            legacy_attempt_data["prompt_version"] = LEGACY_PROMPT_VERSION
+            if verse.quality_rerun_fingerprint in {
+                    attempt_fp, fingerprint(legacy_attempt_data)}:
                 continue  # already tried this model on this text
             verse.quality_rerun_fingerprint = attempt_fp
             rerun_groups.setdefault(attempt_fp, []).append(verse)
@@ -1071,6 +1129,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                                 f"quality re-run {field}"),
                             context=context_by_id.get(leader.id, ""),
                             quality_review=config.quality_review,
+                            review_mode=config.review_mode,
                         )
                     else:
                         generate_verse(
@@ -1081,6 +1140,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                                 f"quality re-run {field}"),
                             context=context_by_id.get(leader.id, ""),
                             quality_review=config.quality_review,
+                            generation_mode=config.generation_mode,
+                            review_mode=config.review_mode,
                         )
                 except LLMUnavailableError:
                     rerun_stop.set()
@@ -1094,31 +1155,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     return
                 new_flags = quality_flags(candidate)
                 if len(new_flags) < len(old_flags):
-                    if config.is_prose:
-                        quality_fp = fingerprint({
-                            "source_text": leader.source_text,
-                            "source_language": config.source_language,
-                            "stage": "paragraph-translation",
-                            "model": config.quality_model,
-                            "backend": config.llm_backend,
-                            "prompt_version": PROMPT_VERSION,
-                            "quality_review": config.quality_review,
-                            "think": config.think,
-                            "review_model": config.review_model,
-                            "context": context_by_id.get(leader.id, ""),
-                        })
-                    else:
-                        quality_fp = fingerprint({
-                            "verse": leader.devanagari,
-                            "model": config.quality_model,
-                            "backend": config.llm_backend,
-                            "prompt_version": PROMPT_VERSION,
-                            "summary_min_words": config.summary_min_words,
-                            "quality_review": config.quality_review,
-                            "think": config.think,
-                            "review_model": config.review_model,
-                            "context": context_by_id.get(leader.id, ""),
-                        })
+                    quality_fp = _generation_fingerprint(
+                        config, leader, config.quality_model,
+                        context_by_id.get(leader.id, ""))
                     for verse in group:
                         verse.pratipadartha = [
                             WordMeaning(w.word, w.meaning)

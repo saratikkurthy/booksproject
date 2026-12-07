@@ -512,6 +512,8 @@ def _default_web_options() -> dict:
         "dpi": cfg.dpi,
         "ocr_only": cfg.ocr_only,
         "quality_review": cfg.quality_review,
+        "generation_mode": cfg.generation_mode,
+        "review_mode": cfg.review_mode,
         "think": cfg.think,
         "summary_min_words": None,
         "show_devanagari": cfg.show_devanagari,
@@ -642,6 +644,12 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "ocr_only": _bool_from(merged["ocr_only"], "OCR only"),
         "quality_review": _bool_from(
             merged["quality_review"], "Quality review"),
+        "generation_mode": _choice_from(
+            merged.get("generation_mode") or "single", "Generation mode",
+            {"single", "multi"}),
+        "review_mode": _choice_from(
+            merged.get("review_mode") or "flagged", "Review mode",
+            {"flagged", "full", "none"}),
         "think": _bool_from(merged["think"], "Model thinking"),
         "summary_min_words": _optional_int_from(
             merged["summary_min_words"], "Summary minimum words", 1, 10000),
@@ -663,6 +671,11 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "fresh_restart": _bool_from(
             merged["fresh_restart"], "Fresh restart"),
     }
+    # Legacy jobs stored only quality_review: False meant no review.
+    # New UI sends review_mode; keep the bool in sync either way.
+    if "review_mode" not in fields and not options["quality_review"]:
+        options["review_mode"] = "none"
+    options["quality_review"] = options["review_mode"] != "none"
     if options["pages"]:
         _page_set(options["pages"])  # raises a clear message if invalid
     if options["sample"] and not options["pages"]:
@@ -704,6 +717,9 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         vision_model=options["vision_model"],
         review_model=options["review_model"],
         split_spreads=options["split_spreads"],
+        generation_mode=options["generation_mode"],
+        review_mode=options["review_mode"],
+        quality_review=options["quality_review"],
     ).validate()
     return options
 
@@ -745,6 +761,8 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         image_size=options["image_size"],
         image_style=options["image_style"],
         summary_min_words=options["summary_min_words"],
+        generation_mode=options["generation_mode"],
+        review_mode=options["review_mode"],
         quality_review=options["quality_review"],
         quality_model=options["quality_model"],
         correction_model=options["correction_model"],
@@ -2005,6 +2023,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Parallel workers</label><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <label class="check"><input id="images" data-scope="new" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
   <label class="check"><input id="correction" data-scope="new" data-option="ocr_correction" type="checkbox" checked> Local-LLM OCR correction</label>
+  <label class="check"><input id="ForceOcr" data-scope="new" data-option="force_ocr" type="checkbox"> <b>Force OCR</b> — tick for Varuna / damaged Devanagari text layer (ignore digital text, OCR every page)</label>
   <details class="advanced"><summary>Advanced options</summary>
   <p class="muted">Every processing option is here. Defaults are sensible; changing some options on Resume redoes only the affected checkpoints (for example OCR settings redo OCR, model settings redo generation).</p>
   <label>Output file name</label><input id="OutputName" data-scope="new" data-option="output_name" type="text" value="telugu-book" placeholder="telugu-book" >
@@ -2013,11 +2032,11 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Correction model (OCR/page/verse correction)</label><select id="CorrectionModel" data-scope="new" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="ReviewModel" data-scope="new" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
   <label>Vision model (transcribe page images instead of Tesseract)</label><select id="VisionModel" data-scope="new" data-option="vision_model" data-model-role="vision_model" data-blank="None (use Tesseract OCR)"></select>
-  <label class="check"><input id="QualityReview" data-scope="new" data-option="quality_review" type="checkbox" checked> Quality review — draft, review and revise each verse/paragraph</label>
+  <label>Generation mode (Sanskrit verses)</label><select id="GenerationMode" data-scope="new" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
+  <label>Quality review</label><select id="ReviewMode" data-scope="new" data-option="review_mode"><option value="flagged" selected>Review flagged only — fast (mechanical quality flags)</option><option value="full">Full review — review every verse/paragraph (slow)</option><option value="none">No review</option></select>
   <label class="check"><input id="Think" data-scope="new" data-option="think" type="checkbox"> Model thinking / reasoning (much slower; may time out)</label>
   <h3>OCR and pages</h3>
   <label class="check"><input id="Ocr" data-scope="new" data-option="ocr" type="checkbox" checked> OCR scanned pages (off = digital text only)</label>
-  <label class="check"><input id="ForceOcr" data-scope="new" data-option="force_ocr" type="checkbox"> Force OCR — ignore digital text layer (use when extraction damages Devanagari)</label>
   <label class="check"><input id="Preprocess" data-scope="new" data-option="preprocess" type="checkbox" checked> Scan preprocessing (deskew / denoise / crop)</label>
   <label>Split two-page spreads</label><select id="SplitSpreads" data-scope="new" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="Dpi" data-scope="new" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
@@ -2076,6 +2095,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <select id="moreQualityModel" data-scope="more" data-option="quality_model" data-model-role="quality_model" data-blank="None (flag only, no re-run)"></select>
   <label>Parallel workers for resume / new / unfinished pages</label>
   <select id="moreWorkers" data-scope="more" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
+  <label class="check"><input id="moreForceOcr" data-scope="more" data-option="force_ocr" type="checkbox"> <b>Force OCR</b> — tick for Varuna / damaged Devanagari text layer (ignore digital text, OCR every page)</label>
   <details class="advanced"><summary>Advanced options</summary>
   <p class="muted">Every processing option is here. Defaults are sensible; changing some options on Resume redoes only the affected checkpoints (for example OCR settings redo OCR, model settings redo generation).</p>
   <label>Book title</label><input id="moreTitle" data-scope="more" data-option="title" type="text" value="" placeholder="" >
@@ -2091,11 +2111,11 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Correction model (OCR/page/verse correction)</label><select id="moreCorrectionModel" data-scope="more" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="moreReviewModel" data-scope="more" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
   <label>Vision model (transcribe page images instead of Tesseract)</label><select id="moreVisionModel" data-scope="more" data-option="vision_model" data-model-role="vision_model" data-blank="None (use Tesseract OCR)"></select>
-  <label class="check"><input id="moreQualityReview" data-scope="more" data-option="quality_review" type="checkbox" checked> Quality review — draft, review and revise each verse/paragraph</label>
+  <label>Generation mode (Sanskrit verses)</label><select id="moreGenerationMode" data-scope="more" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
+  <label>Quality review</label><select id="moreReviewMode" data-scope="more" data-option="review_mode"><option value="flagged" selected>Review flagged only — fast (mechanical quality flags)</option><option value="full">Full review — review every verse/paragraph (slow)</option><option value="none">No review</option></select>
   <label class="check"><input id="moreThink" data-scope="more" data-option="think" type="checkbox"> Model thinking / reasoning (much slower; may time out)</label>
   <h3>OCR and pages</h3>
   <label class="check"><input id="moreOcr" data-scope="more" data-option="ocr" type="checkbox" checked> OCR scanned pages (off = digital text only)</label>
-  <label class="check"><input id="moreForceOcr" data-scope="more" data-option="force_ocr" type="checkbox"> Force OCR — ignore digital text layer (use when extraction damages Devanagari)</label>
   <label class="check"><input id="moreOcrCorrection" data-scope="more" data-option="ocr_correction" type="checkbox" checked> Local-LLM OCR correction</label>
   <label class="check"><input id="morePreprocess" data-scope="more" data-option="preprocess" type="checkbox" checked> Scan preprocessing (deskew / denoise / crop)</label>
   <label>Split two-page spreads</label><select id="moreSplitSpreads" data-scope="more" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
@@ -2216,7 +2236,7 @@ $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],moreModelJob=null,jobFilter='all',jobQuery='';
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'stabilityai/stable-diffusion-xl-base-1.0',image_size:'1024',image_style:'traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'stabilityai/stable-diffusion-xl-base-1.0',image_size:'1024',image_style:'traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false};
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});return o}
 function ensureOption(el,value){if(value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
 function setOptions(scope,values){const o={...DEFAULT_OPTIONS,...(values||{})};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{const v=o[el.dataset.option];if(el.type==='checkbox')el.checked=!!v;else{ensureOption(el,v??'');el.value=v??''}});return o}
