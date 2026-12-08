@@ -62,10 +62,14 @@ def chapter_ordinal(index: int) -> str:
 
 
 def chapter_label(chapter: Chapter, verses: list[Verse],
-                  source_language: str = "sanskrit") -> str:
+                  source_language: str = "sanskrit",
+                  prose: bool | None = None) -> str:
     own = [v for v in verses if v.chapter_index == chapter.index]
     label = f"{chapter_ordinal(chapter.index)} అధ్యాయం"
-    if source_language in {"hindi", "english"}:
+    if prose is None:
+        prose = source_language in {"hindi", "english"} or any(
+            v.kind == "paragraph" for v in own)
+    if prose:
         title = (chapter.title_translation or chapter.title_telugu or "").strip()
         # Drop a leading "Chapter 1:" / "अध्याय १:" prefix; the ordinal
         # already says it. A bare chapter heading adds nothing.
@@ -220,6 +224,8 @@ def build_docx(
     cover_image: str = "",
     source_language: str = "sanskrit",
     glossary_entries=None,
+    prose: bool | None = None,
+    show_timestamps: bool = False,
 ) -> Path:
     """Muse-style A4 book: cover, title page, introduction, TOC, then
     Devanagari + Telugu lipi + pratipadartha + tatparyam + vivaranam +
@@ -228,8 +234,10 @@ def build_docx(
     # whose verses were cut by a page range or verse cap.
     retained_chapters = {v.chapter_index for v in verses}
     chapters = [c for c in chapters if c.index in retained_chapters]
-    prose = source_language in {"hindi", "english"}
-    telugu_source = source_language == "telugu"
+    if prose is None:
+        prose = source_language in {"hindi", "english"} or any(
+            v.kind == "paragraph" for v in verses)
+    telugu_source = source_language == "telugu" and not prose
     from docx import Document
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.enum.text import (
@@ -384,7 +392,7 @@ def build_docx(
             Cm(17.2), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
         _add_internal_hyperlink(
             entry, chapter.bookmark,
-            chapter_label(chapter, verses, source_language), telugu_font)
+            chapter_label(chapter, verses, source_language, prose=prose), telugu_font)
         page_no = (toc_page_numbers or {}).get(chapter.bookmark)
         _set_run(entry.add_run(f"\t{page_no if page_no else ''}"), telugu_font, 12)
 
@@ -395,7 +403,7 @@ def build_docx(
         heading.paragraph_format.space_before = Pt(6)
         heading.paragraph_format.space_after = Pt(14)
         _set_run(heading.add_run(
-            chapter_label(chapter, verses, source_language)),
+            chapter_label(chapter, verses, source_language, prose=prose)),
                  telugu_font, 17, bold=True, color="6B3410")
         _add_bookmark(heading, chapter.bookmark, chapter.index)
         if telugu_source and chapter.invocation_telugu:
@@ -427,9 +435,19 @@ def build_docx(
                     para(LBL_FAILED_PROSE, italic=True)
                     continue
                 if translation:
-                    p = para(translation, size=12, space_after=10)
-                    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                    p.paragraph_format.first_line_indent = Cm(0.7)
+                    if show_timestamps and verse.timestamp_label:
+                        p = doc.add_paragraph()
+                        p.paragraph_format.space_after = Pt(10)
+                        p.paragraph_format.line_spacing = 1.55
+                        p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                        _set_run(p.add_run(f"[{verse.timestamp_label}] "),
+                                 telugu_font, 10.5, bold=True,
+                                 color="6B3410")
+                        _set_run(p.add_run(translation), telugu_font, 12)
+                    else:
+                        p = para(translation, size=12, space_after=10)
+                        p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+                        p.paragraph_format.first_line_indent = Cm(0.7)
                 if verse.note:
                     labelled(LBL_NOTE, verse.note)
                 if verse.image_path and Path(verse.image_path).exists():

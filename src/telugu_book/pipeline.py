@@ -70,6 +70,8 @@ from .website import (crawl_result_to_website_data, crawl_website_chapters,
                       detect_source_language, extract_readable, fetch_website,
                       segment_website)
 from .book_tools import build_glossary
+from .youtube import (YouTubeCancelled, load_youtube_book,
+                      segment_youtube)
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -122,6 +124,9 @@ def _generation_fingerprint(config, verse, model, context: str,
             data["quality_review"] = legacy_quality_review
         else:
             data["review_mode"] = config.review_mode
+            if config.is_youtube:
+                data["youtube_cleanup_transcript"] = bool(
+                    config.youtube_cleanup_transcript)
         return fingerprint(data)
     data = {
         "verse": verse.devanagari, "model": model,
@@ -247,10 +252,15 @@ def _check_cancelled(config) -> None:
                 "descriptions are checkpointed and the previous book is "
                 "kept; click Regenerate bhavam again to resume the "
                 "remaining verses.")
+        if getattr(config, "images_only", False):
+            raise PipelineCancelled(
+                "Image regeneration stopped. Completed new images are "
+                "checkpointed and the previous book is kept; click "
+                "Regenerate images again to resume the remaining images.")
         raise PipelineCancelled(
-            "Image regeneration stopped. Completed new images are "
-            "checkpointed and the previous book is kept; click "
-            "Regenerate images again to resume the remaining images.")
+            "Processing stopped. Downloaded audio, transcript chunks, "
+            "completed paragraphs/verses and images are checkpointed; "
+            "click Resume to continue from where it stopped.")
 
 
 def _context_by_id(config, chapters, verses) -> dict[str, str]:
@@ -624,7 +634,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
             if is_cover:
                 system, prompt = cover_prompt(
                     config.book_title, introduction,
-                    config.source_language)
+                    config.source_language,
+                    source_type="youtube" if config.is_youtube else "")
                 scene = generate_local(
                     ensure_llm(), system, prompt, temperature=0.4,
                     max_tokens=260, context_tokens=8192)
@@ -647,7 +658,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
                 # prompt/caption/fingerprint until the new image has
                 # actually replaced the old one.
                 system, prompt = image_prompt(
-                    scene_text, scene_summary, config.source_language)
+                    scene_text, scene_summary, config.source_language,
+                    source_type="youtube" if config.is_youtube else "")
                 new_prompt = generate_local(
                     ensure_llm(), system, prompt, temperature=0.4,
                     max_tokens=260, context_tokens=8192)
@@ -723,6 +735,10 @@ def _build_book(config, chapters, verses, introduction: str,
                    source_note=config.source_note or "",
                    introduction=introduction, cover_image=cover_image_path,
                    source_language=config.source_language,
+                   prose=config.is_prose,
+                   show_timestamps=bool(
+                       config.is_youtube
+                       and config.youtube_show_timestamps),
                    glossary_entries=(build_glossary(chapters, verses)
                                      if getattr(config, 'include_glossary', True)
                                      else None))
@@ -733,7 +749,8 @@ def _build_book(config, chapters, verses, introduction: str,
         if introduction and LBL_INTRO in outline:
             toc_pages["introduction"] = outline[LBL_INTRO]
         for chapter in chapters:
-            heading = chapter_label(chapter, verses, config.source_language)
+            heading = chapter_label(chapter, verses, config.source_language,
+                                prose=config.is_prose)
             if heading in outline:
                 toc_pages[chapter.bookmark] = outline[heading]
         if toc_pages:
@@ -747,6 +764,10 @@ def _build_book(config, chapters, verses, introduction: str,
                        introduction=introduction,
                        cover_image=cover_image_path,
                        source_language=config.source_language,
+                   prose=config.is_prose,
+                   show_timestamps=bool(
+                       config.is_youtube
+                       and config.youtube_show_timestamps),
                    glossary_entries=(build_glossary(chapters, verses)
                                      if getattr(config, 'include_glossary', True)
                                      else None))
@@ -925,8 +946,9 @@ def _run_images_only(config, checkpoint, log, llm, image_generator) -> dict:
         "source_language": config.source_language,
         "pages_processed": previous.get("pages_processed") or [],
         "source_type": previous.get(
-            "source_type", "website" if config.is_website else "pdf"),
+            "source_type", "youtube" if config.is_youtube else "website" if config.is_website else "pdf"),
         "website_url": previous.get("website_url") or config.website_url,
+        "youtube_url": previous.get("youtube_url") or config.youtube_url,
         "chapters": len(chapters),
         "verses_found": len(verses),
         "paragraphs_found": len(verses) if config.is_prose else 0,
@@ -1138,8 +1160,9 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
         "source_language": config.source_language,
         "pages_processed": previous.get("pages_processed") or [],
         "source_type": previous.get(
-            "source_type", "website" if config.is_website else "pdf"),
+            "source_type", "youtube" if config.is_youtube else "website" if config.is_website else "pdf"),
         "website_url": previous.get("website_url") or config.website_url,
+        "youtube_url": previous.get("youtube_url") or config.youtube_url,
         "chapters": len(chapters),
         "verses_found": len(verses),
         "paragraphs_found": 0,
@@ -1193,7 +1216,10 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
             raise
         finally:
             log.close()
-    if config.is_website:
+    if config.is_youtube:
+        if not config.youtube_url:
+            raise ValueError("Paste a YouTube video or playlist URL first.")
+    elif config.is_website:
         if config.input_website and not config.input_website.exists() \
                 and not config.website_url:
             raise FileNotFoundError(
@@ -1209,6 +1235,9 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
     )
     try:
         return _run(config, checkpoint, log, llm, image_generator)
+    except (PipelineCancelled, YouTubeCancelled) as exc:
+        log(str(exc))
+        raise
     except KeyboardInterrupt:
         log("Interrupted. Completed pages/verses/images are checkpointed; "
             "re-run the same command to resume from where it stopped.")
@@ -1301,8 +1330,55 @@ def _load_website(config, log) -> dict:
     return data
 
 
+def _load_youtube(config, checkpoint, log) -> dict:
+    """Fetch/transcribe the pasted YouTube URL into a transcript record.
+
+    Audio download and per-chunk transcripts live under the job
+    checkpoint, so Resume reuses them. Injectable client/transcriber
+    config hooks exist for tests only.
+    """
+    _check_cancelled(config)
+    return load_youtube_book(
+        config.youtube_url, checkpoint.path("youtube"),
+        source_language=config.source_language,
+        use_captions=config.youtube_use_captions,
+        transcription_engine=config.youtube_transcription_engine,
+        transcription_model=config.youtube_transcription_model,
+        max_videos=config.youtube_max_videos,
+        sample_mode=config.sample_mode,
+        sample_minutes=config.youtube_sample_minutes,
+        log=log, cancel_event=config.cancel_event,
+        client=getattr(config, "youtube_client", None),
+        transcriber=getattr(config, "youtube_transcriber", None),
+        status=getattr(config, "youtube_setup_status", None),
+        ffmpeg=getattr(config, "youtube_ffmpeg", None),
+        runner=getattr(config, "youtube_ffmpeg_runner", None))
+
+
 def _run(config, checkpoint, log, llm, image_generator) -> dict:
+    youtube = _load_youtube(config, checkpoint, log) \
+        if config.is_youtube else None
     website = _load_website(config, log) if config.is_website else None
+    if youtube is not None:
+        total_pages = 1
+        pages = [1]
+        if not config.title and youtube.get("title"):
+            config.title = youtube["title"]
+        note = youtube.get("source_note") or ""
+        if note and note not in (config.source_note or ""):
+            config.source_note = (
+                f"{config.source_note} " if config.source_note else ""
+            ) + note
+        if config.source_language == "auto":
+            config.source_language = youtube.get(
+                "detected_language") or "english"
+            log(f"Source language auto-detected: {config.source_language} "
+                "(from the local transcript)")
+        log(f"Input: YouTube {config.youtube_url} "
+            f"({youtube.get('title')!r}); chapters = YouTube chapters/"
+            "time sections, paragraphs = transcript paragraphs"
+            + (f"; sample mode first {config.youtube_sample_minutes} "
+               "minute(s)" if config.sample_mode else ""))
     if website is not None:
         total_pages = 1
         pages = [1]
@@ -1326,6 +1402,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                if config.is_telugu else
                "verses (Sanskrit mode)" if not config.is_prose
                else "paragraphs"))
+    elif youtube is not None:
+        pass
     else:
         total_pages = pdf_page_count(config.input_pdf)
         pages = parse_page_range(config.pages, total_pages)
@@ -1398,27 +1476,52 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         [m for m in config.previous_llm_models if m and m != config.llm_model]
         if config.keep_completed_on_model_change else [])
 
-    if website is not None:
-        # Clean digital text: no OCR and no LLM correction (same rule as
-        # a typeset PDF text layer). Raw/corrected files still written
-        # so downloads/chat/review behave exactly like a PDF job.
-        extracted = website.get("text", "")
+    if website is not None or youtube is not None:
+        # Clean digital text / local transcript: no OCR and no LLM page
+        # correction. Raw/corrected files still written so downloads/
+        # chat/review behave exactly like a PDF job.
+        extracted = (youtube or website).get("text", "")
         if not extracted.strip():
             raise ValueError(
                 "No readable text found on that web page. It may need "
-                "JavaScript/login, or the URL may not be an article page.")
+                "JavaScript/login, or the URL may not be an article page."
+                if website is not None else
+                "No speech transcript was produced from that YouTube "
+                "video. It may be silent/music-only; try Source "
+                "language Auto or a larger transcription model.")
         raw_pages = [(1, extracted)]
         (config.output_dir / f"{config.output_name}.raw-ocr.txt").write_text(
             extracted, encoding="utf-8")
         (config.output_dir / f"{config.output_name}.extracted.txt").write_text(
             extracted, encoding="utf-8")
         if config.ocr_only:
-            log("OCR-only mode: extracted website text saved.")
+            log("OCR-only mode: extracted text saved.")
             return {"ocr_only": True, "pages": 1,
                     "raw_ocr": str(config.output_dir
                                    / f"{config.output_name}.raw-ocr.txt")}
         corrected_by_index = {1: extracted}
-        log("Website text preserved exactly; OCR/correction skipped")
+        log("YouTube transcript preserved with timestamps; OCR skipped"
+            if youtube is not None else
+            "Website text preserved exactly; OCR/correction skipped")
+        if youtube is not None:
+            (config.output_dir / "youtube-transcript.txt").write_text(
+                extracted, encoding="utf-8")
+            (config.output_dir / "youtube-metadata.json").write_text(
+                json.dumps({
+                    "title": youtube.get("title"),
+                    "kind": youtube.get("kind"),
+                    "source_note": youtube.get("source_note"),
+                    "detected_language": youtube.get("detected_language"),
+                    "transcript_source": youtube.get("transcript_source"),
+                    "failures": youtube.get("failures") or [],
+                    "videos": [
+                        {**(v.get("metadata") or {}),
+                         "transcript_source": v.get("transcript_source"),
+                         "language": v.get("language"),
+                         "segments": len(v.get("segments") or []),
+                         "error": v.get("error", "")}
+                        for v in youtube.get("videos") or []],
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
     else:
         # ---- Stage 1+2: render / digital text / OCR, checkpoint per page ----
         input_hash = sha256_file(config.input_pdf)
@@ -1736,7 +1839,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # That specific Resume repair reuses successful checkpoints by exact
     # source text (below) instead of redoing finished translations.
     old_segmentation = checkpoint.read_json("segmentation.json")
-    if website is not None:
+    if youtube is not None:
+        chapters, verses = segment_youtube(
+            youtube, config.source_language,
+            section_minutes=config.youtube_section_minutes)
+    elif website is not None:
         chapters, verses = segment_website(
             website.get("blocks", []), website.get("title", ""),
             config.source_language)
@@ -1779,7 +1886,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # character errors that then corrupt every meaning. Correct each
     # short verse separately, checkpointed by fingerprint.
     if (config.ocr_correction and not config.ocr_only and not config.is_prose
-            and not config.is_telugu and website is None):
+            and not config.is_telugu and website is None and youtube is None):
         pending_verse_correction: dict[str, list[Verse]] = {}
         readable_for_context = [v for v in verses if not v.is_unreadable]
         correction_context: dict[str, str] = {}
@@ -2054,6 +2161,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         def generate_group(gen_fp: str, group: list[Verse]) -> None:
             if generation_stop.is_set():
                 return
+            _check_cancelled(config)
             # Generate from the copy with the most checkpointed fields so
             # partial pratipadartha/tatparyam work is reused.
             group.sort(
@@ -2077,6 +2185,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         quality_review=config.quality_review,
                         review_llm=review_llm,
                         review_mode=config.review_mode,
+                        cleanup_transcript=bool(
+                            config.is_youtube
+                            and config.youtube_cleanup_transcript),
                     )
                 else:
                     generate_verse(
@@ -2240,6 +2351,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 nonlocal quality_rerun_count
                 if rerun_stop.is_set():
                     return
+                _check_cancelled(config)
                 leader = group[0]
                 old_flags = list(leader.quality_flags)
                 candidate = Verse.from_dict(leader.to_dict())
@@ -2263,6 +2375,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             context=context_by_id.get(leader.id, ""),
                             quality_review=config.quality_review,
                             review_mode=config.review_mode,
+                            cleanup_transcript=bool(
+                                config.is_youtube
+                                and config.youtube_cleanup_transcript),
                         )
                     else:
                         generate_verse(
@@ -2348,6 +2463,15 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             heading = chapter.title_source or chapter.title_devanagari
             if not heading:
                 continue
+            if config.source_language == "telugu" and contains_telugu(heading):
+                chapter.title_translation = heading
+                chapter.title_telugu = heading
+                continue
+            import re as _re
+            if _re.fullmatch(r"Section \d+ \([0-9:]+–[0-9:]+\)", heading):
+                chapter.title_translation = heading
+                chapter.title_telugu = heading
+                continue
             chapter.title_source = heading
             fp = fingerprint({
                 "heading": heading,
@@ -2400,10 +2524,15 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 f"{sum(1 for v in verses if v.chapter_index == c.index)} verses"
                 for c in chapters)
             done_texts = [v.tatparyam for v in verses if v.tatparyam]
-        partial_scope = bool(config.max_verses or len(pages) < total_pages)
+        partial_scope = bool(
+            config.max_verses or len(pages) < total_pages
+            or (youtube is not None and config.sample_mode))
         intro_scope = (
             f"selected portion/sample only: "
-            + ("website" if website is not None
+            + (f"YouTube sample, first {config.youtube_sample_minutes} "
+               "minute(s)" if youtube is not None and config.sample_mode
+               else "YouTube video/playlist" if youtube is not None
+               else "website" if website is not None
                else f"{len(pages)} PDF page(s)")
             + (f", first {config.max_verses} {unit}s" if config.max_verses else "")
             if partial_scope else "full book")
@@ -2415,6 +2544,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "model": config.llm_model, "prompt_version": PROMPT_VERSION}
         if config.source_language != "sanskrit":
             intro_data["source_language"] = config.source_language
+        if youtube is not None:
+            intro_data["source_type"] = "youtube"
+            intro_data["sample_mode"] = bool(config.sample_mode)
         intro_fp = fingerprint(intro_data)
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
         if saved_intro and (saved_intro.get("fingerprint") == intro_fp
@@ -2431,7 +2563,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     done_texts[0] if done_texts else "",
                     done_texts[-1] if done_texts else "",
                     config.source_note or "", scope=intro_scope,
-                    source_language=config.source_language)
+                    source_language=config.source_language,
+                    prose=config.is_prose,
+                    source_type="youtube" if youtube is not None else "")
                 introduction = generate_local(
                     llm, system, prompt, temperature=0.3,
                     max_tokens=1400, context_tokens=8192).strip()
@@ -2452,10 +2586,31 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     report_base = {
         "title": config.book_title,
         "source_language": config.source_language,
-        "pages_processed": pages,
-        "source_type": "website" if website is not None else "pdf",
+        "pages_processed": [] if youtube is not None else pages,
+        "source_type": ("youtube" if youtube is not None
+                        else "website" if website is not None else "pdf"),
         "website_url": (config.website_url or website.get("final_url"))
                        if website is not None else None,
+        "youtube_url": config.youtube_url if youtube is not None else None,
+        "youtube": ({
+            "kind": youtube.get("kind"),
+            "title": youtube.get("title"),
+            "detected_language": youtube.get("detected_language"),
+            "transcript_source": youtube.get("transcript_source"),
+            "transcription_engine": config.youtube_transcription_engine,
+            "transcription_model": config.youtube_transcription_model,
+            "sample_mode": bool(config.sample_mode),
+            "sample_minutes": (config.youtube_sample_minutes
+                               if config.sample_mode else None),
+            "videos": [
+                {**(v.get("metadata") or {}),
+                 "transcript_source": v.get("transcript_source"),
+                 "language": v.get("language"),
+                 "segments": len(v.get("segments") or []),
+                 "error": v.get("error", "")}
+                for v in youtube.get("videos") or []],
+            "failures": youtube.get("failures") or [],
+        } if youtube is not None else None),
         "chapters": len(chapters),
         "verses_found": len(verses),
         "paragraphs_found": len(verses) if config.is_prose else 0,
@@ -2465,7 +2620,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "quality_flagged_verses": flagged_count,
         "quality_rerun_improved_verses": quality_rerun_count,
         "quality_model": config.quality_model,
-        "note": ("Machine-generated Telugu translation is a draft; "
+        "note": ("Machine-generated Telugu translation from a local "
+                 "YouTube audio transcript is a draft; transcription "
+                 "may mishear names/words — verify before publication."
+                 if youtube is not None else
+                 "Machine-generated Telugu translation is a draft; "
                  "verify before publication." if config.is_prose else
                  "Machine-generated meanings are a draft; verify before publication."),
     }

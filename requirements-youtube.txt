@@ -1,0 +1,15 @@
+# YouTube video -> Telugu book (optional, one-time setup).
+# Install into the Telugu Book .venv once, plus ffmpeg on the Mac
+# (brew install ffmpeg). Normal YouTube use after setup is Web-UI-only.
+#
+# yt-dlp fetches ONLY the YouTube URL the user pasted (metadata/audio/
+# captions). Transcription is fully local (Whisper on this machine);
+# the transcription model downloads once on first use (size is shown
+# in the Web UI), then runs offline.
+yt-dlp
+# Portable local transcription engine (CPU int8 on Mac):
+faster-whisper
+# Apple Silicon local transcription engine (preferred when installed):
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
+# Alternative engine, heavier (pulls torch); uncomment only if needed:
+# openai-whisper

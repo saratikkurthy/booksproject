@@ -158,3 +158,26 @@ additional KV-cache memory at the uniform 8192-token context, so the
 realistic benchmark script measures complete verse tasks at worker counts
 up to the cap; do not raise the cap until realistic and real-book runs
 prove a higher setting stable.
+
+
+## YouTube source (2026-12-08)
+
+`youtube.py` is the only module that talks to YouTube, and only for the
+exact URL the user pasted (host/id validated; lookalike/private/local
+hosts rejected). yt-dlp (Python API preferred, CLI fallback) fetches
+metadata/audio, or captions only when the Advanced fast-path option is
+on (default is audio transcription, per Sarat). Local transcription
+prefers mlx-whisper on Apple Silicon, then faster-whisper, then
+openai-whisper; model selectable with first-download size labels.
+Audio is split by ffmpeg into 10-minute chunks; metadata, audio,
+chunks and per-chunk transcripts are checkpointed under
+`checkpoint/youtube/<video-id>/` with fingerprints (engine/model/
+language), so Resume reuses download/transcript and the pipeline
+reuses finished paragraph translations. Sample mode transcribes only
+the first N minutes of the first video. Segmentation: YouTube
+chapters, else time sections; playlist = chapter per video with
+failed videos kept as honest gap chapters. Paragraphs carry
+timestamps/deep links; prose translation (with optional transcript
+cleanup) is used for every spoken language, including Sanskrit and
+Telugu. Cooperative stop is checked during fetch/transcription/
+generation/images. Pre-check uses metadata only.

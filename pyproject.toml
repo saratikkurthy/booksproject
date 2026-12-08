@@ -18,6 +18,7 @@ dependencies = [
 parser = ["sanskrit-parser"]
 deskew = ["opencv-python-headless>=4.9"]
 images = ["diffusers>=0.30", "torch", "transformers", "accelerate", "safetensors"]
+youtube = ["yt-dlp", "faster-whisper", "mlx-whisper; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [project.scripts]
 telugu-book = "telugu_book.cli:main"

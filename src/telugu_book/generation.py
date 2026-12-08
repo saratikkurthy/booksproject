@@ -1068,8 +1068,9 @@ def translate_paragraph(
     review_llm=None,
     attempts: int = 3,
     review_mode: str | None = None,
+    cleanup_transcript: bool = False,
 ) -> None:
-    """Translate one Hindi/English paragraph faithfully into Telugu.
+    """Translate/clean one prose paragraph faithfully into Telugu.
 
     No pratipadartha/tatparyam/vivaranam/bhavam fields are produced in
     prose mode; the Telugu translation is the book body text.
@@ -1104,7 +1105,8 @@ def translate_paragraph(
         text = ""
         try:
             system, prompt = prompts.translate_paragraph(
-                source, language, context=_compact_context(context))
+                source, language, context=_compact_context(context),
+                cleanup_transcript=cleanup_transcript)
             text = _clean_translation(generate_local(
                 llm, system, prompt, temperature=0.15,
                 max_tokens=200, context_tokens=8192))
@@ -1138,7 +1140,8 @@ def translate_paragraph(
                     f"{last}. Return only the complete Telugu translation.")
             system, prompt = prompts.translate_paragraph(
                 source, language, context=_compact_context(context),
-                retry_feedback=feedback)
+                retry_feedback=feedback,
+                cleanup_transcript=cleanup_transcript)
             text = _clean_translation(generate_local(
                 llm, system, prompt, temperature=0.15,
                 max_tokens=min(3000, max(500, len(source) * 2)),
@@ -1175,7 +1178,9 @@ def translate_paragraph(
                      + (f" (flagged: {', '.join(flags)})" if flags else " (full)"))
         try:
             system, prompt = prompts.review_translation(
-                source, verse.translation, language, context=_compact_context(context))
+                source, verse.translation, language,
+                context=_compact_context(context),
+                cleanup_transcript=cleanup_transcript)
             reviewed = _clean_translation(generate_local(
                 review_llm or llm, system, prompt, temperature=0.1,
                 max_tokens=min(3000, max(500, len(source) * 2)),

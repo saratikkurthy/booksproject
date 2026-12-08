@@ -12,6 +12,7 @@ from .config import Config
 from .docx_book import find_libreoffice
 from .images import image_backend_available
 from .llm import LocalLLM, estimate_model_memory_gb, system_memory_gb
+from .youtube import youtube_setup_status
 
 
 @dataclass
@@ -109,6 +110,25 @@ def run_checks(config: Config) -> list[Check]:
     if config.images:
         ok, detail = image_backend_available()
         checks.append(Check("Local image generation", ok, detail, required=False))
+
+    yt = youtube_setup_status()
+    checks.append(Check(
+        "YouTube fetch (yt-dlp)", yt["yt_dlp"],
+        yt["yt_dlp_detail"] if yt["yt_dlp"] else
+        "optional, YouTube books only: install requirements-youtube.txt "
+        "into .venv once", required=False))
+    checks.append(Check(
+        "YouTube audio decode (ffmpeg)", yt["ffmpeg"],
+        yt["ffmpeg_detail"] if yt["ffmpeg"] else
+        "optional, YouTube books only: brew install ffmpeg",
+        required=False))
+    checks.append(Check(
+        "YouTube transcription (local Whisper)", bool(yt["engine"]),
+        f"{yt['engine']} ready; model downloads once on first use"
+        if yt["engine"] else
+        "optional, YouTube books only: install requirements-youtube.txt "
+        "(mlx-whisper on Apple Silicon, else faster-whisper)",
+        required=False))
 
     try:
         config.output_dir.mkdir(parents=True, exist_ok=True)
