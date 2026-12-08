@@ -45,6 +45,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import APP_BUILD
 from .config import (
     DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE, Config,
     normalize_source_language)
@@ -65,6 +66,7 @@ from .website import (assert_public_url, crawl_result_to_website_data,
 from .youtube import (TRANSCRIPTION_MODELS, YouTubeCancelled,
                       fetch_youtube_metadata, parse_youtube_url,
                       youtube_setup_status)
+from .youtube_setup import YouTubeToolsInstaller
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -1102,6 +1104,23 @@ class JobManager:
                 "running": self.job_queue.running_id(),
                 "order": self.job_queue.order()}
 
+    def active_work(self) -> list[str]:
+        """Titles of queued/running jobs or audio generation.
+
+        Used to stop a tools install from changing Python packages /
+        ffmpeg underneath work that is already in progress.
+        """
+        active = [
+            str(job.get("title") or job.get("id") or "book")
+            for job in self.jobs.values()
+            if job.get("status") in {"queued", "running", "downloading"}]
+        for job_id in list(self._audio_stop):
+            job = self.jobs.get(job_id) or {}
+            title = str(job.get("title") or job_id)
+            if title not in active:
+                active.append(title + " (audio)")
+        return active
+
     def queue_move(self, job_id: str, direction: int) -> dict:
         self.job_queue.move(job_id, direction)
         return self.queue_status()
@@ -2128,8 +2147,12 @@ Do not share this code publicly.</p>
 
 
 class WebApp:
-    def __init__(self, data_dir: Path = Path("web-data"), **manager_kwargs):
+    def __init__(self, data_dir: Path = Path("web-data"),
+                 youtube_installer=None, **manager_kwargs):
         self.manager = JobManager(Path(data_dir), **manager_kwargs)
+        # One-click YouTube tools setup; exposed only to localhost.
+        self.youtube_installer = youtube_installer or \
+            YouTubeToolsInstaller()
         self.port = 8765
         self._client_ip_override: str | None = None  # tests simulate LAN
         self._code_lock = threading.Lock()
@@ -2359,6 +2382,34 @@ class WebApp:
                               "& Access)"}, 403)
                 return False
 
+            def require_local_admin(self) -> bool:
+                """Tools installation is localhost/admin only.
+
+                A remote editor/viewer code must never be able to make
+                the Mac download/install packages, even though editors
+                can run books.
+                """
+                if self.is_local and self.role == "admin" and \
+                        role_can(self.role, "install-tools"):
+                    return True
+                self.send_json(
+                    {"error": "Install YouTube tools can only be "
+                              "started on this Mac (localhost). "
+                              "Family/editor/viewer access cannot "
+                              "install tools."}, 403)
+                return False
+
+            def block_if_installing(self) -> bool:
+                """True when a heavy action may proceed."""
+                if not app.youtube_installer.running:
+                    return True
+                self.send_json(
+                    {"error": "YouTube tools are installing. Wait for "
+                              "setup to finish, then start/resume the "
+                              "book.",
+                     "install": app.youtube_installer.state()}, 409)
+                return False
+
             def send_login(self, status=200, error="", retry_after=None):
                 body = LOGIN_HTML.replace(
                     "__ERROR__",
@@ -2437,7 +2488,7 @@ class WebApp:
                         self.wfile.write(body)
                     elif path == "/api/health":
                         query = urllib.parse.parse_qs(parsed.query)
-                        self.send_json(health(
+                        payload = health(
                             backend=(query.get("llm_backend") or ["ollama"])[0],
                             llm_url=(query.get("llm_url") or
                                      ["http://127.0.0.1:11434"])[0],
@@ -2446,7 +2497,21 @@ class WebApp:
                                              or ["sanskrit"])[0],
                             ocr_langs=(query.get("ocr_langs") or [""])[0],
                             image_model=(query.get("image_model")
-                                         or [""])[0]))
+                                         or [""])[0])
+                        payload["can_install_youtube_tools"] = bool(
+                            self.is_local and self.role == "admin")
+                        # Install log/state is shown only on the Mac.
+                        if self.is_local:
+                            payload["youtube_install"] = \
+                                app.youtube_installer.state()
+                        self.send_json(payload)
+                    elif path == "/api/setup/youtube":
+                        if not self.require_local_admin():
+                            return
+                        self.send_json({
+                            "install": app.youtube_installer.state(),
+                            "youtube": youtube_setup_status(),
+                            "can_install": True})
                     elif path == "/api/models":
                         query = urllib.parse.parse_qs(parsed.query)
                         url = (query.get("llm_url") or
@@ -2660,6 +2725,34 @@ class WebApp:
                         role = str(payload.get("role") or "editor")
                         self.send_json({"code": app.regenerate_code(role),
                                         "role": role})
+                    elif path == "/api/setup/youtube/install":
+                        # Browser payload is ignored completely: the
+                        # installer uses fixed argv/requirements only.
+                        self.read_body()
+                        if not self.require_local_admin():
+                            return
+                        active = manager.active_work()
+                        if active:
+                            self.send_json(
+                                {"error": "A book is queued/running "
+                                          f"({active[0]}). Wait for it "
+                                          "to finish or stop it before "
+                                          "installing YouTube tools, so "
+                                          "packages do not change "
+                                          "underneath running work.",
+                                 "install":
+                                     app.youtube_installer.state()},
+                                409)
+                            return
+                        started, state = app.youtube_installer.start()
+                        if not started:
+                            self.send_json(
+                                {"error": "YouTube tools are already "
+                                          "installing. Watch the "
+                                          "install log below.",
+                                 "install": state}, 409)
+                            return
+                        self.send_json({"install": state}, 202)
                     elif path == "/api/precheck/youtube":
                         if not self.require_role("create"):
                             return
@@ -2776,6 +2869,8 @@ class WebApp:
                             r"/api/jobs/([a-f0-9]{12})/audio/generate", path):
                         if not self.require_role("regenerate"):
                             return
+                        if not self.block_if_installing():
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2830,6 +2925,8 @@ class WebApp:
                     elif path == "/api/jobs":
                         if not self.require_role("create"):
                             return
+                        if not self.block_if_installing():
+                            return
                         self.create_job()
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/chat", path):
                         job = self.job_or_404(match.group(1))
@@ -2852,6 +2949,8 @@ class WebApp:
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/add-pages", path):
                         if not self.require_role("start"):
                             return
+                        if not self.block_if_installing():
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2863,6 +2962,8 @@ class WebApp:
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
                         if not self.require_role("resume"):
+                            return
+                        if not self.block_if_installing():
                             return
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -2878,6 +2979,8 @@ class WebApp:
                             path):
                         if not self.require_role("regenerate"):
                             return
+                        if not self.block_if_installing():
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2890,6 +2993,8 @@ class WebApp:
                             r"/api/jobs/([a-f0-9]{12})/regenerate-bhavam",
                             path):
                         if not self.require_role("regenerate"):
+                            return
+                        if not self.block_if_installing():
                             return
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -3033,7 +3138,8 @@ def health(backend: str = "ollama",
            model: str = "", source_language: str = "sanskrit",
            ocr_langs: str = "", image_model: str = "") -> dict:
     """Setup status for the Web UI (the in-browser equivalent of --check)."""
-    checks = []
+    checks = [{"label": "Telugu Book build", "ok": True,
+               "detail": APP_BUILD}]
     for label, command in [("Tesseract", "tesseract"),
                            ("LibreOffice", "soffice")]:
         found = shutil.which(command) or (
@@ -3103,7 +3209,7 @@ def health(backend: str = "ollama",
                    "no mlx-whisper/faster-whisper/openai-whisper "
                    "installed — needed only for YouTube books. "
                    + yt["setup_hint"])})
-    return {"checks": checks, "youtube": yt}
+    return {"checks": checks, "youtube": yt, "build": APP_BUILD}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3304,6 +3410,13 @@ height:calc(100vh - 300px);min-height:340px}
 .loghead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
 .loghead .big{font-size:19px;font-weight:800;color:var(--navy)}
 .logline-error{color:#ffb4ab;font-weight:700}.logline-ok{color:#9fe8bb}
+.setupbanner{border:1.5px solid #ecd27a;background:#fdf6dd;color:#5c4a08;border-radius:14px;padding:13px 15px;margin-top:12px;line-height:1.6}
+.setupbanner.ready{border-color:#bfe3cf;background:#f0faf4;color:#14532d}
+.setupbanner button{margin-top:9px}
+.installbox{border:1px solid var(--line);border-radius:15px;background:#f7f9ff;padding:15px;margin-top:14px}
+.installbox h3{margin:0 0 6px}
+.installprogress{display:flex;align-items:center;gap:12px;margin:12px 0}
+#youtubeInstallLog{overflow:auto;max-height:280px;background:#0d1c33;color:#dbe7fa;border:1px solid #1d3357;border-radius:12px;padding:13px 15px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;margin:12px 0 0}
 /* ---------- book cards ---------- */
 .jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));gap:15px}
 .jobgrid .empty{grid-column:1/-1}
@@ -3471,7 +3584,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
    <label>Transcription model (local Whisper)</label>
    <select id="youtubeTranscriptionModel" data-scope="new" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo" selected>Large v3 Turbo — recommended quality/speed · ~1.6 GB first download</option><option value="large-v3">Large v3 — slowest, best accuracy · ~3.1 GB first download</option></select>
    <p class="helptext">First use downloads the selected transcription model once (size in the label), then it runs locally/offline. Keep the Mac awake. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
-   <div id="youtubeSetupHint" class="muted">Checking YouTube setup (yt-dlp, ffmpeg, local Whisper)…</div></div>
+   <div id="youtubeSetupHint" class="setupbanner" role="status">Checking YouTube setup (yt-dlp, ffmpeg, local Whisper)…</div></div>
 <div class="stephead"><span class="step">2</span>Language &amp; pages / minutes</div>
 <label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
    <option value="sanskrit" selected>Sanskrit — Devanagari verses, pratipadartha, tatparyam, vivaranam</option>
@@ -3698,10 +3811,20 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <h3>Existing images</h3><div id="imageList" class="muted">Select a processed job to list its cover/scene images.</div></div>
 </section>
 <section class="view" id="view-settings" data-view="settings" hidden>
+ <div class="card"><h2>Telugu Book build</h2>
+  <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
  <div class="card"><h2>Defaults for new books</h2>
   <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main · Image model High quality Z-Image-Turbo for new books (existing jobs keep their stored image model until changed). Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
  <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
- <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button></details>
+ <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button>
+ <div class="installbox" id="youtubeInstallBox">
+  <h3>YouTube tools</h3>
+  <p class="muted" style="margin:0">One click installs <b>yt-dlp</b> and <b>local Whisper</b> into this app’s environment and <b>ffmpeg</b> through Homebrew when available. First install downloads packages and can take several minutes; keep the Mac awake. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same failed YouTube job.</p>
+  <div class="installprogress"><div class="bar"><i id="youtubeInstallProgress" style="width:0%"></i></div><span id="youtubeInstallPercent">0%</span></div>
+  <div id="youtubeInstallStatus" class="muted" role="status">Checking YouTube tools…</div>
+  <button id="installYoutubeTools" style="margin-top:12px" disabled>Install YouTube tools</button>
+  <pre id="youtubeInstallLog" aria-label="YouTube tools install log" hidden></pre>
+ </div></details>
  <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
  <div id="accessInfo" class="muted">Checking…</div>
  <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate editor code (full control)</button>
@@ -3715,7 +3838,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
-  <li>YouTube setup: <b>Settings &amp; Access → Setup status</b> shows yt-dlp, ffmpeg and the local Whisper engine. If missing, that one-time setup must be done once (ask Muse); after that YouTube books are Web-UI-only. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
+  <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
   <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
@@ -3727,6 +3850,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <div class="card"><h2>Good to know</h2><p class="muted">Processing is fully local; meanings are machine drafts. Already-processed pages/verses are reused from checkpoints on Resume. Sample a few pages and approve quality before a full book.</p></div>
 </section>
 </main>
+<footer class="muted" style="padding:12px 20px;font-size:12px">Telugu Book build __APP_BUILD__ · fully local processing</footer>
 </div>
 <nav class="bottomnav" aria-label="Quick menu">
 <button type="button" data-go="dashboard"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Home</button>
@@ -3807,6 +3931,7 @@ $('dashActions').innerHTML=sel?(
 document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
+let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
 const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3-turbo',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
@@ -3828,10 +3953,48 @@ $('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url'
 function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';
 $('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');
 if((m==='website'||m==='youtube')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
+function openYoutubeInstall(){showView('settings');$('healthDetails').open=true;setTimeout(()=>{const b=$('installYoutubeTools');if(b){b.scrollIntoView({behavior:'smooth',block:'center'});if(!b.disabled)b.focus()}},80)}
+window.openYoutubeInstall=openYoutubeInstall;
+function renderYoutubeInstall(state){
+ const btn=$('installYoutubeTools'),status=$('youtubeInstallStatus'),log=$('youtubeInstallLog');
+ if(!btn||!status)return;
+ const s=state||{status:'idle',progress:youtubeToolsReady?100:0,message:youtubeToolsReady?'YouTube tools are installed and ready.':'YouTube tools are not installed yet.',log:[]};
+ const p=Math.max(0,Math.min(100,Math.round(s.progress||0)));
+ $('youtubeInstallProgress').style.width=p+'%';$('youtubeInstallPercent').textContent=p+'%';
+ const next=s.next_step?`<br><b>Next:</b> ${esc(s.next_step)}`:'';
+ status.innerHTML=`<span class="${s.status==='succeeded'?'ok':s.status==='failed'?'bad':''}">${esc(s.message||'')}</span>${next}`;
+ const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;
+ btn.disabled=!canInstallYoutubeTools||!!s.running;
+ btn.textContent=s.running?'Installing YouTube tools…':'Install YouTube tools';
+ btn.title=canInstallYoutubeTools?'Install yt-dlp, local Whisper and ffmpeg on this Mac':'Install YouTube tools can only be started on this Mac (localhost)';
+ if(s.running&&!youtubeInstallTimer)youtubeInstallTimer=setInterval(pollYoutubeInstall,1500);
+ if(!s.running&&youtubeInstallTimer){clearInterval(youtubeInstallTimer);youtubeInstallTimer=null}
+}
+async function pollYoutubeInstall(){
+ try{const r=await fetch('/api/setup/youtube');const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'Could not check install status');
+  renderYoutubeInstall(d.install);
+  if(d.install&&!d.install.running){await health();toast(d.install.status==='succeeded'?'YouTube tools installed — Resume the same YouTube job in My Books':'YouTube tools setup needs attention — see install log')}
+ }catch(e){if(youtubeInstallTimer){clearInterval(youtubeInstallTimer);youtubeInstallTimer=null}$('youtubeInstallStatus').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
+}
+async function installYoutubeTools(){
+ if(!canInstallYoutubeTools){alert('Install YouTube tools can only be started on this Mac (localhost).');return}
+ if(!confirm('Install YouTube tools on this Mac?\n\nThis downloads yt-dlp/local Whisper packages and installs ffmpeg through Homebrew when available. It can take several minutes; keep the Mac awake and do not start a book until it finishes.'))return;
+ const btn=$('installYoutubeTools');btn.disabled=true;btn.textContent='Installing YouTube tools…';
+ try{const r=await fetch('/api/setup/youtube/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
+  if(d.install)renderYoutubeInstall(d.install);
+  if(!r.ok)throw new Error(d.error||'Could not start YouTube tools setup');
+  toast('Installing YouTube tools — watch the install log');
+  if(!youtubeInstallTimer)youtubeInstallTimer=setInterval(pollYoutubeInstall,1500);
+ }catch(e){alert(e.message);await health()}
+}
+$('installYoutubeTools').onclick=installYoutubeTools;
 async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model});const r=await fetch('/api/health?'+q);const d=await r.json();
 $('healthDetails').open=d.checks.some(c=>!c.ok&&!c.optional);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label)}</b>${c.optional?' (optional, YouTube only)':''} · ${esc(c.detail)}${c.ok||c.optional?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
 const bad=d.checks.filter(c=>!c.ok&&!c.optional);
-const yt=d.youtube||{};const yh=$('youtubeSetupHint');if(yh)yh.innerHTML=yt.audio_ready?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ YouTube setup incomplete: yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}. ${esc(yt.setup_hint||'See Settings & Access → Setup status.')}`;
+const yt=d.youtube||{};canInstallYoutubeTools=!!d.can_install_youtube_tools;youtubeToolsReady=!!yt.audio_ready;
+const yh=$('youtubeSetupHint');if(yh){yh.classList.toggle('ready',youtubeToolsReady);yh.innerHTML=youtubeToolsReady?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ <b>YouTube tools are not installed yet:</b> yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}.<br>${canInstallYoutubeTools?'Install them in one click, then Resume the same YouTube job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install YouTube tools. Family/editor/viewer access cannot install tools.'}${canInstallYoutubeTools?'<br><button type="button" onclick="openYoutubeInstall()">Open Settings to install YouTube tools</button>':''}`}
+renderYoutubeInstall(d.youtube_install);
 const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
 const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
@@ -4009,6 +4172,7 @@ showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();
 </script></body></html>
 """
+INDEX_HTML = INDEX_HTML.replace("__APP_BUILD__", APP_BUILD)
 
 
 if __name__ == "__main__":

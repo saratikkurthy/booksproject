@@ -181,3 +181,17 @@ timestamps/deep links; prose translation (with optional transcript
 cleanup) is used for every spoken language, including Sanskrit and
 Telugu. Cooperative stop is checked during fetch/transcription/
 generation/images. Pre-check uses metadata only.
+
+One-click setup (`youtube_setup.py`, Settings & Access → Setup
+status → Install YouTube tools) is localhost/admin only; remote
+editor/viewer codes cannot trigger it. It runs fixed argv only (no
+shell, browser payload ignored): the running interpreter's pip with
+the bundled `requirements-youtube.txt`, then `brew install ffmpeg`
+only when ffmpeg is missing and brew exists. Single-flight,
+30-minute subprocess timeouts, sanitized/capped live log, and
+post-install verification (yt_dlp import, Whisper engine import,
+ffmpeg -version). Install is blocked while a book is queued/running,
+and starting/resuming/regenerating work is blocked while installing.
+Setup detection invalidates import caches and checks fixed tool
+locations, so Resume of the same failed YouTube job works after
+install without recreating it or restarting the server.

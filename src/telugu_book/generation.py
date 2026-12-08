@@ -31,7 +31,12 @@ from typing import Callable
 from . import prompts
 from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
-from .prose_text import is_tiny_noncontent, is_very_short_source
+from .prose_text import (
+    clean_telugu_transcript, dominant_script, has_repetition_loop,
+    is_telugu_text,
+    is_tiny_noncontent, is_very_short_source, source_word_count,
+    split_sentences, split_translation_chunks, translation_length_issue,
+    trim_repetition)
 from .quality import bhavam_min_words
 from .glossary import glossary_hints
 from .parser_grounding import parser_hints
@@ -1058,6 +1063,87 @@ def _clean_translation(text: str) -> str:
     return text
 
 
+def _finish_prose(verse, text, progress, checkpoint, source):
+    verse.translation = text
+    verse.telugu = text
+    verse.pratipadartha = []
+    verse.tatparyam = ""
+    verse.summary = ""
+    verse.bhavam = ""
+    verse.status = "done"
+    verse.error = ""
+    if progress:
+        progress(f"translation {source_word_count(source)} -> "
+                 f"{word_count(text)} words")
+    if checkpoint:
+        checkpoint(verse)
+
+
+def _translate_chunk(llm, chunk, language, context, cleanup_transcript,
+                     attempts, progress, depth=0):
+    """Translate one chunk; returns (text, usable_but_flagged)."""
+    last = None
+    last_usable = ""
+    max_tokens = max(220, min(800, int(len(chunk) * 1.4) + 80))
+    for attempt in range(1, attempts + 1):
+        try:
+            feedback = ""
+            if attempt > 1:
+                feedback = (
+                    "IMPORTANT: the previous reply failed validation: "
+                    f"{last}. Return only the complete Telugu translation, "
+                    f"about {source_word_count(chunk)} words (similar "
+                    "length to the source), with no repetition, summary "
+                    "or commentary.")
+            system, prompt = prompts.translate_paragraph(
+                chunk, language, context=_compact_context(context),
+                retry_feedback=feedback,
+                cleanup_transcript=cleanup_transcript)
+            text = trim_repetition(_clean_translation(generate_local(
+                llm, system, prompt, temperature=0.15,
+                max_tokens=max_tokens, context_tokens=8192)))
+            if contains_telugu(text) and word_count(text) >= 2:
+                last_usable = text
+            if not contains_telugu(text) or word_count(text) < 2:
+                raise ValueError("translation is not usable Telugu")
+            if re.search(r"(?:ప్రతిపదార్థం|తాత్పర్యం|వివరణ|భావం)\s*:", text):
+                raise ValueError("translation includes a verse-field heading")
+            if has_repetition_loop(text):
+                raise ValueError("translation contains a repetition loop")
+            issue = translation_length_issue(chunk, text)
+            if issue:
+                raise ValueError(issue)
+            return text, False
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            last = exc
+            if progress and attempt < attempts:
+                progress(f"translation retry {attempt + 1}/{attempts}: {exc}")
+    # Chunk fallback: split smaller once before accepting/ failing.
+    if depth == 0 and len(chunk) > 220:
+        pieces = split_translation_chunks(chunk, limit=210)
+        if len(pieces) > 1:
+            if progress:
+                progress(f"translation chunk fallback: {len(pieces)} "
+                         "smaller chunk(s)")
+            out, flagged = [], False
+            for piece in pieces:
+                text, piece_flagged = _translate_chunk(
+                    llm, piece, language, context, cleanup_transcript,
+                    attempts, progress, depth=depth + 1)
+                out.append(text)
+                flagged = flagged or piece_flagged
+            return " ".join(out), flagged
+    if last_usable:
+        if progress:
+            progress(f"translation accepted best usable Telugu "
+                     f"(flagged: {last})")
+        return last_usable, True
+    raise GenerationError(
+        f"translation failed after {attempts} tries: {last}")
+
+
 def translate_paragraph(
     llm,
     verse: Verse,
@@ -1072,15 +1158,13 @@ def translate_paragraph(
 ) -> None:
     """Translate/clean one prose paragraph faithfully into Telugu.
 
-    No pratipadartha/tatparyam/vivaranam/bhavam fields are produced in
-    prose mode; the Telugu translation is the book body text.
+    Telugu source (selected or dominant Telugu script) is never
+    LLM-rewritten: deterministic cleanup only. Other languages are
+    translated in sentence-boundary chunks with a length-ratio gate.
     """
     source = verse.source_text or verse.devanagari
     language = verse.source_language or "english"
     if is_tiny_noncontent(source):
-        # Separator/number/punctuation block that reached generation
-        # (legacy checkpoint, other segmentation path): preserve as-is
-        # instead of 3 doomed LLM retries and a failed placeholder.
         verse.translation = source.strip()
         verse.telugu = verse.translation
         verse.status = "done"
@@ -1091,83 +1175,88 @@ def translate_paragraph(
         if checkpoint:
             checkpoint(verse)
         return
-    if verse.translation and (contains_telugu(verse.translation)
-                              or is_very_short_source(source)):
+    telugu_source = is_telugu_text(source, language)
+    if not telugu_source:
+        # Label/script mismatch (e.g. language says Telugu but the
+        # paragraph is Tamil-script Whisper output): translate from
+        # the script actually present, never passthrough or fail fast.
+        script_name, script_ratio = dominant_script(source)
+        if script_ratio >= 0.5 and script_name not in {"", "latin"}:
+            language = script_name
+    if verse.translation and not telugu_source and (
+            contains_telugu(verse.translation)
+            or is_very_short_source(source)) and not \
+            translation_length_issue(source, verse.translation) and not \
+            has_repetition_loop(verse.translation):
         verse.telugu = verse.translation
         verse.status = "done"
         verse.error = ""
         return
+    if verse.translation and progress and (
+            telugu_source or translation_length_issue(
+                source, verse.translation)
+            or has_repetition_loop(verse.translation)):
+        progress("previous translation replaced (Telugu-source "
+                 "passthrough / implausible length / repetition repair)")
+    verse.translation = ""
+    if telugu_source:
+        # Mixed Telugu + other-language sentences: keep Telugu sentences
+        # exactly (cleaned), translate only the rest; on failure keep
+        # the original sentence honestly instead of failing the book.
+        sentences = split_sentences(source) or [source.strip()]
+        out = []
+        for sentence in sentences:
+            if is_telugu_text(sentence) or \
+                    is_tiny_noncontent(sentence) or \
+                    is_very_short_source(sentence):
+                out.append(clean_telugu_transcript(sentence))
+                continue
+            try:
+                text, _flagged = _translate_chunk(
+                    llm, sentence, language, context,
+                    cleanup_transcript, attempts, progress)
+                out.append(text)
+            except LLMUnavailableError:
+                raise
+            except Exception as exc:
+                if progress:
+                    progress(f"mixed-language sentence kept as-is ({exc})")
+                out.append(sentence.strip())
+        text = clean_telugu_transcript(" ".join(out))
+        if progress:
+            progress("Telugu source preserved without LLM rewrite "
+                     "(deterministic cleanup only)")
+        _finish_prose(verse, text, progress, checkpoint, source)
+        return
     if is_very_short_source(source):
-        # Short real content ("Yes.", "Om", "Chapter 1"): faithful
-        # Telugu may be one word or an unchanged proper noun, so the
-        # normal >=2-Telugu-word gate must not fail it. One attempt;
-        # empty/unusable reply preserves the source, never fails.
         text = ""
         try:
             system, prompt = prompts.translate_paragraph(
                 source, language, context=_compact_context(context),
                 cleanup_transcript=cleanup_transcript)
-            text = _clean_translation(generate_local(
+            text = trim_repetition(_clean_translation(generate_local(
                 llm, system, prompt, temperature=0.15,
-                max_tokens=200, context_tokens=8192))
+                max_tokens=200, context_tokens=8192)))
         except LLMUnavailableError:
             raise
         except Exception as exc:
             if progress:
                 progress(f"short paragraph kept as-is ({exc})")
-        verse.translation = text or source.strip()
-        verse.telugu = verse.translation
-        verse.pratipadartha = []
-        verse.tatparyam = ""
-        verse.summary = ""
-        verse.bhavam = ""
-        verse.status = "done"
-        verse.error = ""
-        if progress:
-            progress("short paragraph translated/preserved "
-                     "(one-word Telugu accepted)")
-        if checkpoint:
-            checkpoint(verse)
+        _finish_prose(verse, text or source.strip(), progress,
+                      checkpoint, source)
         return
-    last: Exception | None = None
-    last_usable = ""
-    for attempt in range(1, attempts + 1):
-        try:
-            feedback = ""
-            if attempt > 1:
-                feedback = (
-                    "IMPORTANT: the previous reply failed validation: "
-                    f"{last}. Return only the complete Telugu translation.")
-            system, prompt = prompts.translate_paragraph(
-                source, language, context=_compact_context(context),
-                retry_feedback=feedback,
-                cleanup_transcript=cleanup_transcript)
-            text = _clean_translation(generate_local(
-                llm, system, prompt, temperature=0.15,
-                max_tokens=min(3000, max(500, len(source) * 2)),
-                context_tokens=8192))
-            if contains_telugu(text):
-                last_usable = text
-            if not contains_telugu(text) or word_count(text) < 2:
-                raise ValueError("translation is not usable Telugu")
-            if re.search(r"(?:ప్రతిపదార్థం|తాత్పర్యం|వివరణ|భావం)\s*:", text):
-                raise ValueError("translation includes a verse-field heading")
-            verse.translation = text
-            verse.telugu = text
-            break
-        except LLMUnavailableError:
-            raise
-        except Exception as exc:
-            last = exc
-            if progress and attempt < attempts:
-                progress(f"translation retry {attempt + 1}/{attempts}: {exc}")
-    else:
-        if last_usable:
-            verse.translation = last_usable
-            verse.telugu = last_usable
-        else:
-            raise GenerationError(
-                f"translation failed after {attempts} tries: {last}")
+    chunks = split_translation_chunks(source)
+    if len(chunks) > 1 and progress:
+        progress(f"translation in {len(chunks)} chunk(s) "
+                 f"({source_word_count(source)} source words)")
+    parts = []
+    for chunk in chunks:
+        text, _flagged = _translate_chunk(
+            llm, chunk, language, context, cleanup_transcript,
+            attempts, progress)
+        parts.append(text)
+    verse.translation = trim_repetition(" ".join(parts))
+    verse.telugu = verse.translation
     if checkpoint:
         checkpoint(verse)
     review = _resolve_review_mode(review_mode, quality_review)
@@ -1181,25 +1270,21 @@ def translate_paragraph(
                 source, verse.translation, language,
                 context=_compact_context(context),
                 cleanup_transcript=cleanup_transcript)
-            reviewed = _clean_translation(generate_local(
+            reviewed = trim_repetition(_clean_translation(generate_local(
                 review_llm or llm, system, prompt, temperature=0.1,
-                max_tokens=min(3000, max(500, len(source) * 2)),
-                context_tokens=8192))
-            if contains_telugu(reviewed) and word_count(reviewed) >= 2:
+                max_tokens=max(300, min(1600, int(len(source) * 1.4) + 120)),
+                context_tokens=8192)))
+            if contains_telugu(reviewed) and word_count(reviewed) >= 2 \
+                    and not translation_length_issue(source, reviewed) \
+                    and not has_repetition_loop(reviewed):
                 verse.translation = reviewed
                 verse.telugu = reviewed
             elif progress:
-                progress("translation review kept draft")
+                progress("translation review kept draft "
+                         "(reviewed text failed length/repetition check)")
         except LLMUnavailableError:
             raise
         except Exception as exc:
             if progress:
                 progress(f"translation review kept draft: {exc}")
-    verse.pratipadartha = []
-    verse.tatparyam = ""
-    verse.summary = ""
-    verse.bhavam = ""
-    verse.status = "done"
-    verse.error = ""
-    if checkpoint:
-        checkpoint(verse)
+    _finish_prose(verse, verse.translation, progress, checkpoint, source)

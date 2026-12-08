@@ -34,6 +34,7 @@ import html
 import importlib
 import importlib.util
 import json
+import os
 import platform
 import re
 import shutil
@@ -46,7 +47,9 @@ from urllib.parse import parse_qs, urlparse
 
 from .checkpoint import atomic_write_json, fingerprint, sha256_file
 from .models import UNREADABLE, Chapter, Verse
-from .prose_text import is_tiny_noncontent
+from .prose_text import (
+    dominant_script, has_repetition_loop, is_tiny_noncontent,
+    script_counts, trim_repetition)
 
 YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com",
@@ -86,19 +89,20 @@ LANGUAGE_CODES = {
 }
 CODE_TO_LANGUAGE = {v: k for k, v in LANGUAGE_CODES.items()}
 CODE_TO_LANGUAGE.update({
-    "ta": "ta", "kn": "kn", "ml": "ml", "mr": "mr", "bn": "bn",
-    "ur": "ur", "gu": "gu", "pa": "pa", "or": "or", "as": "as",
-    "ne": "ne",
+    "ta": "tamil", "kn": "kannada", "ml": "malayalam",
+    "mr": "marathi", "bn": "bengali", "ur": "urdu",
+    "gu": "gujarati", "pa": "punjabi", "or": "odia",
+    "as": "assamese", "ne": "nepali",
 })
+LANGUAGE_CODES.update({v: k for k, v in CODE_TO_LANGUAGE.items()})
 
 SETUP_GUIDANCE = (
     "One-time YouTube setup is missing on this Mac. Open Settings & "
-    "Access → Setup status to see what is missing. The YouTube tools "
-    "(yt-dlp, ffmpeg and a local Whisper engine from "
-    "requirements-youtube.txt) need to be installed once into the "
-    "Telugu Book environment; ask Muse to do that one-time setup, "
-    "then relaunch Start Telugu Book.command. After setup, YouTube "
-    "books are made from the Web UI only — no command prompt."
+    "Access → Setup status and click Install YouTube tools (on this "
+    "Mac only). That installs yt-dlp and local Whisper into the "
+    "Telugu Book environment and ffmpeg through Homebrew when "
+    "available — no command prompt. When it succeeds, go to My Books "
+    "and Resume the same YouTube job; do not recreate it."
 )
 
 CHUNK_SECONDS = 600  # 10-minute transcription chunks
@@ -215,16 +219,55 @@ def format_duration(seconds: float | int | None) -> str:
     return format_timestamp(seconds)
 
 
+def find_tool(name: str, which=shutil.which) -> str | None:
+    """Find a tool on PATH or in fixed Mac/app locations.
+
+    The Web UI may have been launched from Finder before Homebrew
+    installed ffmpeg, so its PATH may not yet include
+    ``/opt/homebrew/bin``.  Checking fixed locations lets the running
+    server verify/use newly installed tools and Resume a failed
+    YouTube job without recreating it.  Injected ``which`` callables
+    are honoured first (tests).
+    """
+    found = which(name)
+    if found:
+        return found
+    candidates: list[Path] = []
+    try:
+        candidates.append(Path(sys.executable).resolve().parent / name)
+    except Exception:
+        pass
+    candidates.extend([
+        Path("/opt/homebrew/bin") / name,
+        Path("/usr/local/bin") / name,
+        Path.home() / ".local" / "bin" / name,
+    ])
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def youtube_setup_status(which=shutil.which, find_spec=None,
                          system: str | None = None,
                          machine: str | None = None) -> dict:
     """Detect yt-dlp, ffmpeg and the local transcription engine."""
+    # Packages installed by the one-click setup into this running
+    # server's .venv must become visible without recreating jobs.
+    importlib.invalidate_caches()
     find_spec = find_spec or importlib.util.find_spec
     system = system or platform.system()
     machine = machine or platform.machine()
-    yt_dlp_binary = which("yt-dlp")
+    # Default detection also checks fixed install locations; injected
+    # test doubles keep their exact behaviour.
+    lookup = (lambda name: find_tool(name, shutil.which)) \
+        if which is shutil.which else which
+    yt_dlp_binary = lookup("yt-dlp")
     yt_dlp_module = find_spec("yt_dlp") is not None
-    ffmpeg = which("ffmpeg")
+    ffmpeg = lookup("ffmpeg")
     engines = []
     for engine, module in _ENGINE_MODULES.items():
         if find_spec(module) is not None:
@@ -315,24 +358,146 @@ def _clean_segment_text(text: str) -> str:
     return text
 
 
+_CHROME_PHRASES = (
+    "skip navigation", "avatar image", "create", "sign in", "subscribe",
+    "youtube", "watch later", "share", "save", "like", "dislike",
+)
+
+
+def clean_youtube_title(title: str, fallback: str = "") -> str:
+    """Strip YouTube page chrome accidentally captured as a title.
+
+    e.g. 'Skip navigation Create 1 Avatar image Kalika Ashtakam'
+    -> 'Kalika Ashtakam'.  A clean metadata title passes unchanged.
+    """
+    text = _clean_segment_text(title or "")
+    if not text:
+        return _clean_segment_text(fallback or "")
+    low = text.lower()
+    if "skip navigation" in low or "avatar image" in low:
+        for phrase in ("skip navigation", "avatar image"):
+            pos = low.rfind(phrase)
+            if pos >= 0:
+                text = text[pos + len(phrase):].strip(" -|·:0123456789")
+                low = text.lower()
+        # Drop leading chrome words/numbers left behind.
+        words = text.split()
+        while words and (words[0].lower().strip(".,:") in _CHROME_PHRASES
+                         or words[0].isdigit()):
+            words.pop(0)
+        text = " ".join(words).strip()
+    text = re.sub(r"\s*-\s*YouTube\s*$", "", text, flags=re.I).strip()
+    return text or _clean_segment_text(fallback or "") or "YouTube video"
+
+
+_HINT_LANGUAGES = ("telugu", "tamil", "hindi", "kannada", "malayalam",
+                   "marathi", "bengali", "sanskrit", "english")
+
+
+def _explicit_language_mention(text: str) -> str:
+    """Language explicitly named as the content language, or "".
+
+    'In Telugu With Lyrics And Meaning' -> 'telugu'.  A bare mention
+    ('Telugu' anywhere in a title) also counts for titles, which are
+    short and deliberate; callers pass description text separately.
+    """
+    low = f" {(text or '').lower()} "
+    for language in _HINT_LANGUAGES:
+        if f"in {language}" in low or f"{language} lyrics" in low \
+                or f"{language} meaning" in low \
+                or f"language: {language}" in low \
+                or f"language {language}" in low:
+            return language
+    return ""
+
+
+def metadata_language_hint(metadata: dict) -> str:
+    """Spoken-language hint from title/description/channel/metadata.
+
+    'Kalika Ashtakam In Telugu With Lyrics And Meaning' -> 'telugu',
+    so Whisper is not left to mis-detect a Telugu bhajan as Tamil.
+
+    Precedence matters on Resume: a stored metadata checkpoint can
+    carry yt-dlp's ``language: ta`` for a Telugu video.  An explicit
+    title mention therefore beats the stored metadata language code;
+    the code is only a fallback when the title says nothing.
+    """
+    meta = metadata or {}
+    title = str(meta.get("title") or "")
+    hint = _explicit_language_mention(title)
+    if hint:
+        return hint
+    low_title = title.lower()
+    for language in _HINT_LANGUAGES:
+        if re.search(rf"\b{language}\b", low_title):
+            return language
+    text = " ".join(str(meta.get(k) or "") for k in
+                    ("title", "description", "channel"))
+    name, ratio = dominant_script(text)
+    if ratio >= 0.5 and name in CODE_TO_LANGUAGE.values():
+        return name
+    if name == "devanagari" and ratio >= 0.5:
+        return "hindi"
+    hint = _explicit_language_mention(
+        str(meta.get("description") or ""))
+    if hint:
+        return hint
+    code = str(meta.get("language") or "").split("-")[0].lower()
+    if code in CODE_TO_LANGUAGE:
+        return CODE_TO_LANGUAGE[code]
+    return ""
+
+
 def _is_bracket_only(text: str) -> bool:
     return bool(re.fullmatch(r"[\[(][^\])]{1,40}[\])]", text.strip()))
 
 
 def normalize_segments(segments, offset: float = 0.0) -> list[dict]:
-    """Normalise Whisper/caption segments to start/end/text dicts."""
+    """Normalise Whisper/caption segments; drop/trim hallucinations.
+
+    Low-confidence no-speech segments (Whisper quality fields when the
+    engine provides them) and repetition loops (music hallucinations
+    like a syllable repeated for pages) never reach the book.
+    """
     out = []
     for segment in segments or []:
         if isinstance(segment, dict):
             start = segment.get("start", segment.get("start_time", 0))
             end = segment.get("end", segment.get("end_time", start))
             text = segment.get("text", "")
+            quality = {k: segment.get(k) for k in (
+                "avg_logprob", "no_speech_prob", "compression_ratio")}
         else:
             start = getattr(segment, "start", 0)
             end = getattr(segment, "end", start)
             text = getattr(segment, "text", "")
+            quality = {k: getattr(segment, k, None) for k in (
+                "avg_logprob", "no_speech_prob", "compression_ratio")}
         text = _clean_segment_text(text)
         if not text or _is_bracket_only(text):
+            continue
+        try:
+            no_speech = float(quality["no_speech_prob"]) \
+                if quality["no_speech_prob"] is not None else None
+            logprob = float(quality["avg_logprob"]) \
+                if quality["avg_logprob"] is not None else None
+            compression = float(quality["compression_ratio"]) \
+                if quality["compression_ratio"] is not None else None
+        except (TypeError, ValueError):
+            no_speech = logprob = compression = None
+        if no_speech is not None and no_speech > 0.6 and \
+                (logprob is None or logprob < -1.0):
+            continue
+        if compression is not None and compression > 2.4 and \
+                has_repetition_loop(text):
+            text = trim_repetition(text)
+        elif has_repetition_loop(text):
+            trimmed = trim_repetition(text)
+            # A segment that is only a loop is hallucination, not speech.
+            if len(trimmed) < 12 and len(text) > 80:
+                continue
+            text = trimmed
+        if not text:
             continue
         try:
             start_f = float(start or 0) + offset
@@ -341,8 +506,6 @@ def normalize_segments(segments, offset: float = 0.0) -> list[dict]:
             continue
         if end_f < start_f:
             end_f = start_f
-        # Rolling captions repeat/extend the previous cue; keep the
-        # longest version instead of duplicating words in the book.
         if out and (text == out[-1]["text"]
                     or text.startswith(out[-1]["text"] + " ")
                     or out[-1]["text"].startswith(text + " ")):
@@ -350,8 +513,14 @@ def normalize_segments(segments, offset: float = 0.0) -> list[dict]:
                 out[-1]["text"] = text
             out[-1]["end"] = max(out[-1]["end"], end_f)
             continue
-        out.append({"start": round(start_f, 3), "end": round(end_f, 3),
-                    "text": text})
+        entry = {"start": round(start_f, 3), "end": round(end_f, 3),
+                 "text": text}
+        for key, value in (("avg_logprob", logprob),
+                           ("no_speech_prob", no_speech),
+                           ("compression_ratio", compression)):
+            if value is not None:
+                entry[key] = value
+        out.append(entry)
     return out
 
 
@@ -388,7 +557,7 @@ def normalize_metadata(info: dict, ref: YouTubeRef | None = None) -> dict:
         duration = None
     return {
         "id": video_id,
-        "title": _clean_segment_text(info.get("title") or "") or "YouTube video",
+        "title": clean_youtube_title(info.get("title") or ""),
         "channel": _clean_segment_text(
             info.get("channel") or info.get("uploader") or ""),
         "upload_date": _upload_date(info),
@@ -421,8 +590,8 @@ def normalize_playlist(info: dict, ref: YouTubeRef,
     total = len(entries)
     return {
         "id": str((info or {}).get("id") or ref.playlist_id),
-        "title": _clean_segment_text((info or {}).get("title") or "")
-                 or "YouTube playlist",
+        "title": clean_youtube_title(
+            (info or {}).get("title") or "", "YouTube playlist"),
         "channel": _clean_segment_text(
             (info or {}).get("channel") or (info or {}).get("uploader")
             or ""),
@@ -516,7 +685,9 @@ class YtDlpClient:
                  popen=None, which=shutil.which, find_spec=None):
         self._module = module
         self._module_tried = module is not None
-        self.binary = binary if binary is not None else which("yt-dlp")
+        self.binary = binary if binary is not None else (
+            find_tool("yt-dlp", shutil.which)
+            if which is shutil.which else which("yt-dlp"))
         self.popen = popen or subprocess.Popen
         self.find_spec = find_spec or importlib.util.find_spec
 
@@ -524,6 +695,7 @@ class YtDlpClient:
     def module(self):
         if not self._module_tried:
             self._module_tried = True
+            importlib.invalidate_caches()
             if self.find_spec("yt_dlp") is not None:
                 try:
                     self._module = importlib.import_module("yt_dlp")
@@ -793,7 +965,10 @@ class LocalTranscriber:
                     str(audio_path),
                     path_or_hf_repo=f"mlx-community/whisper-{self.model}",
                     language=language_code or None,
-                    word_timestamps=False, verbose=False)
+                    word_timestamps=False, verbose=False,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6, logprob_threshold=-1.0,
+                    compression_ratio_threshold=2.4)
                 return {
                     "segments": normalize_segments(
                         result.get("segments") or [], offset),
@@ -802,14 +977,20 @@ class LocalTranscriber:
             if self.engine == "faster-whisper":
                 segments, info = loaded.transcribe(
                     str(audio_path), language=language_code or None,
-                    vad_filter=True, beam_size=5)
+                    vad_filter=True, beam_size=5,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6, log_prob_threshold=-1.0,
+                    compression_ratio_threshold=2.4)
                 return {
                     "segments": normalize_segments(list(segments), offset),
                     "language": str(getattr(info, "language", "") or ""),
                 }
             result = loaded.transcribe(
                 str(audio_path), language=language_code or None,
-                fp16=False, verbose=False)
+                fp16=False, verbose=False,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6, logprob_threshold=-1.0,
+                compression_ratio_threshold=2.4)
             return {
                 "segments": normalize_segments(
                     result.get("segments") or [], offset),
@@ -903,7 +1084,7 @@ def _split_audio(audio_path: Path, video_dir: Path, duration: float | None,
                     for c in manifest["chunks"]):
         log("YouTube audio chunks checkpoint reused")
         return manifest["chunks"]
-    ffmpeg = ffmpeg or shutil.which("ffmpeg")
+    ffmpeg = ffmpeg or find_tool("ffmpeg")
     if not ffmpeg:
         raise YouTubeError(
             "ffmpeg is missing, so YouTube audio cannot be split/"
@@ -964,6 +1145,13 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
         raise YouTubeError(plain_youtube_error(
             "live stream not started/upcoming premiere"))
     language_code = LANGUAGE_CODES.get(source_language)
+    if not language_code:
+        hint = metadata_language_hint(metadata)
+        if hint:
+            language_code = LANGUAGE_CODES.get(hint)
+            if language_code:
+                log(f"YouTube language hint from title/metadata: {hint} "
+                    "(used for local transcription)")
     duration = metadata.get("duration")
 
     if use_captions:
@@ -1048,23 +1236,60 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
     for position, chunk in enumerate(needed, 1):
         _check_cancelled(cancel_event)
         chunk_path = video_dir / chunk["path"]
-        fp = fingerprint({
+        fp_data = {
             "video_id": video_id, "chunk": chunk["index"],
             "start": chunk["start"], "end": chunk["end"],
             "audio_size": audio_path.stat().st_size,
             "engine": engine, "model": model,
-            "language": language_code or "auto"})
+            "language": language_code or "auto"}
+        fp = fingerprint({**fp_data, "anti_hallucination": 1})
+        legacy_fp = fingerprint(fp_data)
+        # Older checkpoints used language auto even with a metadata hint.
+        legacy_auto_fp = fingerprint({**fp_data, "language": "auto"})
         checkpoint_path = video_dir / f"transcript-chunk-{chunk['index']:04d}.json"
         saved = _read_json(checkpoint_path)
-        if isinstance(saved, dict) and saved.get("fingerprint") == fp \
-                and isinstance(saved.get("segments"), list):
-            chunk_segments = saved["segments"]
+        saved_segments = saved.get("segments") if isinstance(saved, dict) \
+            else None
+        saved_text = " ".join(str(x.get("text") or "")
+                              for x in saved_segments or []
+                              if isinstance(x, dict))
+        counts = script_counts(saved_text)
+        saved_script, saved_ratio = dominant_script(saved_text)
+        expected_script = {
+            "te": "telugu", "ta": "tamil", "hi": "devanagari",
+            "sa": "devanagari", "mr": "devanagari", "kn": "kannada",
+            "ml": "malayalam", "bn": "bengali", "en": "latin",
+        }.get(language_code or "")
+        # Stored-ta repair: title/metadata now hint Telugu (te) but the
+        # checkpointed chunk is Tamil-script (or another Indic script)
+        # Whisper gibberish.  Re-transcribe it with the te hint instead
+        # of reusing it and failing translation paragraph by paragraph.
+        script_mismatch = bool(
+            expected_script and saved_script
+            and saved_script != expected_script
+            and saved_script != "latin"
+            and saved_ratio >= 0.5
+            and counts.get(saved_script, 0) > 40)
+        bad_saved = bool(saved_segments) and (
+            has_repetition_loop(saved_text) or script_mismatch
+            or (language_code == "te" and counts["tamil"] > 40
+                and counts["tamil"] > counts["telugu"] * 2))
+        if isinstance(saved, dict) and saved.get("fingerprint") in {
+                fp, legacy_fp, legacy_auto_fp} \
+                and isinstance(saved_segments, list) and not bad_saved:
+            chunk_segments = normalize_segments(saved_segments)
             detected = detected or str(saved.get("language") or "")
             log(f"Transcribing YouTube audio: chunk {position}/"
                 f"{len(needed)} checkpoint reused "
                 f"({format_timestamp(chunk['start'])}-"
                 f"{format_timestamp(chunk['end'])})")
         else:
+            if bad_saved:
+                log(f"YouTube transcript repair: chunk {position}/"
+                    f"{len(needed)} had a repetition/language problem; "
+                    "re-transcribing it with safer settings"
+                    + (f" and language hint {language_code}"
+                       if language_code else ""))
             percent = int((position - 1) * 100 / max(len(needed), 1))
             log(f"Transcribing YouTube audio: {percent}% "
                 f"(chunk {position}/{len(needed)}, "
@@ -1091,9 +1316,27 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
             "be silent/music-only, or the chosen language/model could "
             "not hear it. Try Source language Auto or a larger "
             "transcription model, then Resume.")
+    hint = metadata_language_hint(metadata)
+    text_all = " ".join(x["text"] for x in segments)
+    script_name, script_ratio = dominant_script(text_all)
+    if hint:
+        # Explicit title/metadata language re-evaluated every run: it
+        # overrides a stored/detected code (e.g. ta) and a mismatched
+        # transcript script.  Paragraph generation still script-checks
+        # each paragraph, so Tamil-script text is never passed through
+        # as Telugu.
+        record_language = LANGUAGE_CODES.get(hint, "")
+        if script_name and script_name != hint and script_ratio >= 0.5:
+            log(f"YouTube language re-evaluated: title/metadata hint "
+                f"{hint} overrides transcript script {script_name} / "
+                f"detected {detected or 'unknown'}")
+    elif script_ratio >= 0.5 and script_name in CODE_TO_LANGUAGE.values():
+        record_language = LANGUAGE_CODES.get(script_name, "")
+    else:
+        record_language = detected.split("-")[0] if detected else ""
     record = {
         "metadata": metadata, "segments": segments,
-        "language": detected.split("-")[0] if detected else "",
+        "language": record_language,
         "transcript_source": "audio",
         "engine": engine, "model": model,
         "sample_truncated": sample_limit is not None,
@@ -1189,6 +1432,8 @@ def load_youtube_book(url: str, work_dir: Path, *,
                 and saved_metadata.get("id") == video_id \
                 and saved_metadata.get("title"):
             metadata = saved_metadata
+            metadata["title"] = clean_youtube_title(
+                metadata.get("title") or "")
             log(f"YouTube metadata checkpoint reused: "
                 f"{metadata['title']!r}")
         else:
@@ -1264,21 +1509,37 @@ def load_youtube_book(url: str, work_dir: Path, *,
         raise YouTubeError(first)
 
     detected_language = source_language
+    language_hint = ""
+    transcript_script = ""
     if source_language == "auto":
+        text = " ".join(s["text"] for v in successful
+                        for s in v["segments"])
+        script_name, script_ratio = dominant_script(text)
+        transcript_script = script_name
+        hints = [metadata_language_hint(v.get("metadata") or {})
+                 for v in successful]
+        hint = max(set([h for h in hints if h]),
+                   key=hints.count) if any(hints) else ""
+        language_hint = hint
         codes = [v.get("language") for v in successful if v.get("language")]
         code = max(set(codes), key=codes.count) if codes else ""
-        if code:
+        if hint:
+            # Re-evaluated from title/metadata on every Resume: a
+            # stored ta detection never survives a Telugu title hint.
+            detected_language = hint
+        elif script_ratio >= 0.5 and script_name in \
+                CODE_TO_LANGUAGE.values():
+            detected_language = script_name
+        elif code:
             detected_language = CODE_TO_LANGUAGE.get(code, code)
+        elif script_name == "devanagari":
+            detected_language = "hindi"
         else:
-            text = " ".join(s["text"] for v in successful
-                            for s in v["segments"][:20])
-            if re.search(r"[\u0c00-\u0c7f]", text):
-                detected_language = "telugu"
-            elif re.search(r"[\u0900-\u097f]", text):
-                detected_language = "hindi"
-            else:
-                detected_language = "english"
-        log(f"YouTube spoken language auto-detected: {detected_language}")
+            detected_language = "english"
+        log(f"YouTube spoken language auto-detected: {detected_language}"
+            + (f" (metadata hint: {hint})" if hint else "")
+            + (f"; transcript script: {script_name}"
+               if script_name else ""))
 
     if playlist:
         source_note = (
@@ -1306,6 +1567,8 @@ def load_youtube_book(url: str, work_dir: Path, *,
         "videos": videos,
         "failures": failures,
         "detected_language": detected_language,
+        "language_hint": language_hint,
+        "transcript_script": transcript_script,
         "source_note": source_note,
         "sample_mode": sample_mode,
         "sample_minutes": sample_minutes if sample_mode else None,

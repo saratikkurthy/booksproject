@@ -32,7 +32,8 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import LEGACY_PROMPT_VERSION, PREPROCESS_VERSION, PROMPT_VERSION
+from . import (APP_BUILD, BUILD_LOG_LINE, LEGACY_PROMPT_VERSION,
+               PREPROCESS_VERSION, PROMPT_VERSION)
 from .checkpoint import CheckpointStore, fingerprint, sha256_file
 from .config import Config
 from .docx_book import LBL_INTRO, build_docx, chapter_label, convert_docx_to_pdf, pdf_outline_pages
@@ -59,7 +60,9 @@ from .pdf_pages import (
     preprocess,
     render_page,
 )
-from .prose_text import is_tiny_noncontent
+from .prose_text import (
+    clean_telugu_transcript, has_repetition_loop, is_telugu_text,
+    is_tiny_noncontent, source_word_count, translation_length_issue)
 from .prompts import (
     book_introduction, cover_prompt, image_caption, image_prompt,
     translate_heading)
@@ -70,8 +73,8 @@ from .website import (crawl_result_to_website_data, crawl_website_chapters,
                       detect_source_language, extract_readable, fetch_website,
                       segment_website)
 from .book_tools import build_glossary
-from .youtube import (YouTubeCancelled, load_youtube_book,
-                      segment_youtube)
+from .youtube import (YouTubeCancelled, clean_youtube_title,
+                      load_youtube_book, segment_youtube)
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -407,7 +410,8 @@ def _generate_image_atomic(generator, prompt: str, target: Path,
 
 
 def _run_image_stage(config, checkpoint, log, llm, image_generator,
-                     verses, introduction: str, unit: str) -> dict:
+                     verses, introduction: str, unit: str,
+                     reuse_existing_images: bool = False) -> dict:
     """Cover/scene images: cached, forced, or single-target.
 
     Failure-isolated and old-image-preserving: a failed new image never
@@ -599,8 +603,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
                 "model": config.image_model, "style": effective_style,
                 "quality": IMAGE_QUALITY_VERSION, "size": "832x1216"})
             meta = checkpoint.read_json("images", "cover.meta.json")
-            cached = bool(existing and meta
-                          and meta.get("fingerprint") == image_fp)
+            cached = bool(existing and (reuse_existing_images or (
+                meta and meta.get("fingerprint") == image_fp)))
         else:
             portrait = (verse.global_index
                         // max(1, config.image_every)) % 4 == 3
@@ -616,8 +620,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
                 "size": f"{width}x{height}", "style": effective_style,
                 "quality": IMAGE_QUALITY_VERSION})
             image_fp = fingerprint(fp_data)
-            cached = bool(existing
-                          and verse.image_fingerprint == image_fp)
+            cached = bool(existing and (reuse_existing_images
+                          or verse.image_fingerprint == image_fp))
         if cached and not force:
             if is_cover:
                 result["cover_image_path"] = existing
@@ -814,6 +818,11 @@ def _finish_book(config, checkpoint, log, chapters, verses,
     docx_path, pdf_path = _build_book(
         config, chapters, verses, introduction,
         image_result["cover_image_path"], log)
+    stale_epub = config.output_dir / f"{config.output_name}.epub"
+    if stale_epub.exists():
+        stale_epub.unlink()
+        log("Previous EPUB removed (book rebuilt); click Make EPUB "
+            "in Downloads for a fresh EPUB")
     violations = [] if config.is_prose else [
         v.id for v in verses
         if v.tatparyam and v.summary
@@ -942,6 +951,7 @@ def _run_images_only(config, checkpoint, log, llm, image_generator) -> dict:
         config, checkpoint, log, llm, image_generator, verses,
         introduction, unit)
     report_base = {
+        "build": APP_BUILD,
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": previous.get("pages_processed") or [],
@@ -1156,6 +1166,7 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
     (config.output_dir / "quality-flags.json").write_text(
         json.dumps(flagged, ensure_ascii=False, indent=2), encoding="utf-8")
     report_base = {
+        "build": APP_BUILD,
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": previous.get("pages_processed") or [],
@@ -1190,6 +1201,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
     if config.bhavam_only:
         config.output_dir.mkdir(parents=True, exist_ok=True)
         log = RunLog(config.output_dir / "run.log", progress_callback)
+        log(BUILD_LOG_LINE)
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
@@ -1205,6 +1217,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         # checkpoints are always resumed (never archived).
         config.output_dir.mkdir(parents=True, exist_ok=True)
         log = RunLog(config.output_dir / "run.log", progress_callback)
+        log(BUILD_LOG_LINE)
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
@@ -1228,6 +1241,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         raise FileNotFoundError(f"Input PDF not found: {config.input_pdf}")
     config.output_dir.mkdir(parents=True, exist_ok=True)
     log = RunLog(config.output_dir / "run.log", progress_callback)
+    log(BUILD_LOG_LINE)
     checkpoint = CheckpointStore(
         config.output_dir / f".checkpoint-{config.output_name}",
         resume=config.resume,
@@ -1362,18 +1376,44 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     if youtube is not None:
         total_pages = 1
         pages = [1]
-        if not config.title and youtube.get("title"):
-            config.title = youtube["title"]
+        youtube_title = clean_youtube_title(youtube.get("title") or "")
+        if not config.title or "skip navigation" in \
+                config.title.lower() or "avatar image" in \
+                config.title.lower():
+            if config.title and youtube_title:
+                log(f"YouTube title cleaned: {config.title!r} -> "
+                    f"{youtube_title!r} (metadata title)")
+            config.title = youtube_title or config.title
+        else:
+            config.title = clean_youtube_title(
+                config.title, youtube_title)
         note = youtube.get("source_note") or ""
         if note and note not in (config.source_note or ""):
             config.source_note = (
                 f"{config.source_note} " if config.source_note else ""
             ) + note
         if config.source_language == "auto":
-            config.source_language = youtube.get(
-                "detected_language") or "english"
+            detected = str(youtube.get("detected_language")
+                           or "english").strip().lower()
+            # Never let a stored Whisper code (ta) become the book's
+            # source language: normalise codes to names, and let an
+            # explicit title/metadata hint override it on every Resume.
+            code_names = {"te": "telugu", "ta": "tamil", "hi": "hindi",
+                          "en": "english", "sa": "sanskrit",
+                          "kn": "kannada", "ml": "malayalam"}
+            detected = code_names.get(detected, detected)
+            hint = str(youtube.get("language_hint") or "").strip().lower()
+            if hint:
+                if detected != hint:
+                    log(f"YouTube language re-evaluated: stored/detected "
+                        f"{detected} overridden by title/metadata hint "
+                        f"{hint} (transcript script: "
+                        f"{youtube.get('transcript_script') or 'unknown'})")
+                detected = hint
+            config.source_language = detected
             log(f"Source language auto-detected: {config.source_language} "
-                "(from the local transcript)")
+                "(re-evaluated from title/metadata hint + transcript "
+                "script on every Resume)")
         log(f"Input: YouTube {config.youtube_url} "
             f"({youtube.get('title')!r}); chapters = YouTube chapters/"
             "time sections, paragraphs = transcript paragraphs"
@@ -1998,6 +2038,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     content_checkpoints[source_text] = saved
 
     generation_cache: dict[str, tuple] = {}
+    prose_repair_count = 0
     pending_generation: dict[str, list[Verse]] = {}
     generation_resolved = 0
     for verse in verses:
@@ -2078,6 +2119,38 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         elif saved:
             log(f"{unit} {verse.global_index}: checkpoint ignored "
                 "(source text/model/settings changed); regenerating")
+        if config.is_prose and saved and (
+                matched_by_content or (
+                    saved.get("generation_fingerprint") in candidate_gen_fps
+                    and saved.get("devanagari") == verse.devanagari)):
+            source_text = verse.source_text or verse.devanagari
+            telugu_source = is_telugu_text(
+                source_text, config.source_language)
+            repair_reason = ""
+            if verse.status == "failed" or checkpoint.is_failed(verse.id):
+                repair_reason = "previously failed"
+            elif verse.translation and translation_length_issue(
+                    source_text, verse.translation):
+                repair_reason = translation_length_issue(
+                    source_text, verse.translation)
+            elif verse.translation and has_repetition_loop(
+                    verse.translation):
+                repair_reason = "translation repetition loop"
+            elif telugu_source and verse.translation and \
+                    verse.translation != clean_telugu_transcript(source_text):
+                repair_reason = "Telugu source was LLM-rewritten"
+            if repair_reason:
+                prose_repair_count += 1
+                log(f"{unit} {verse.global_index}: prose repair "
+                    f"({repair_reason}); redoing only this paragraph, "
+                    "audio/transcript/images/introduction checkpoints "
+                    "are reused")
+                verse.translation = ""
+                verse.telugu = ""
+                verse.status = "pending"
+                verse.error = ""
+                verse.quality_flags = []
+                checkpoint.clear_failed(verse.id)
         save_verse(verse)  # transliteration checkpointed immediately
 
         complete = bool(verse.translation) if config.is_prose else bool(
@@ -2216,7 +2289,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 if config.is_prose:
                     log(f"{unit} {verse.global_index} done "
                         f"({resolved}/{len(verses)} generation complete; "
-                        f"translation {word_count(verse.translation)} words)")
+                        f"translation {source_word_count(verse.source_text)}"
+                        f" -> {word_count(verse.translation)} words)")
                 else:
                     log(f"verse {verse.global_index} done "
                         f"({resolved}/{len(verses)} generation complete; "
@@ -2549,13 +2623,29 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             intro_data["sample_mode"] = bool(config.sample_mode)
         intro_fp = fingerprint(intro_data)
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
-        if saved_intro and (saved_intro.get("fingerprint") == intro_fp
-                            or (tiny_repair and saved_intro.get("text"))):
+        saved_intro_text = str((saved_intro or {}).get("text") or "")
+        intro_garbage = bool(saved_intro_text) and (
+            "skip navigation" in saved_intro_text.lower()
+            or "avatar image" in saved_intro_text.lower()
+            or (config.source_language == "telugu"
+                and ("తమిళ" in saved_intro_text
+                     or "tamil" in saved_intro_text.lower())))
+        if intro_garbage:
+            log("Book introduction regenerated (saved introduction "
+                "mentions garbage title / wrong language)")
+        reuse_intro = bool(saved_intro and saved_intro.get("text")
+                           and not intro_garbage and (
+            saved_intro.get("fingerprint") == intro_fp
+            or ((tiny_repair or (prose_repair_count and youtube is None))
+                and saved_intro.get("fingerprint") != intro_fp)))
+        if reuse_intro:
             introduction = saved_intro.get("text", "")
             log("Book introduction checkpoint reused"
-                + (" (tiny-paragraph repair; not regenerated)"
-                   if tiny_repair
-                   and saved_intro.get("fingerprint") != intro_fp else ""))
+                + (" (prose repair; not regenerated)"
+                   if saved_intro.get("fingerprint") != intro_fp else ""))
+        elif prose_repair_count and youtube is not None and saved_intro:
+            log("Book introduction regenerated (YouTube title/language/"
+                "paragraph repair)")
         else:
             try:
                 system, prompt = book_introduction(
@@ -2580,10 +2670,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # ---- Stage 9: local images, cached, failure-isolated -----------------
     image_result = _run_image_stage(
         config, checkpoint, log, llm, image_generator, verses,
-        introduction, unit)
+        introduction, unit,
+        reuse_existing_images=bool(prose_repair_count))
 
     # ---- Stage 10: DOCX first, LibreOffice PDF, TOC page-number pass -----
     report_base = {
+        "build": APP_BUILD,
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": [] if youtube is not None else pages,

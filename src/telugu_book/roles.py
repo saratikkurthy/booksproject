@@ -58,7 +58,8 @@ _EDITOR_ACTIONS = _VIEWER_ACTIONS | frozenset({
     "create", "upload", "start", "resume", "stop", "delete",
     "regenerate", "edit", "settings", "queue", "notes-write",
 })
-_ADMIN_ACTIONS = _EDITOR_ACTIONS | frozenset({"manage-codes"})
+_ADMIN_ACTIONS = _EDITOR_ACTIONS | frozenset({
+    "manage-codes", "install-tools"})
 PERMISSIONS = {VIEWER: _VIEWER_ACTIONS, EDITOR: _EDITOR_ACTIONS,
                ADMIN: _ADMIN_ACTIONS}
 
@@ -68,6 +69,8 @@ _ACTION_ALIASES = {
     "notes_write": "notes-write", "write-notes": "notes-write",
     "manage_codes": "manage-codes", "codes": "manage-codes",
     "access-codes": "manage-codes", "access_codes": "manage-codes",
+    "install_tools": "install-tools",
+    "install-youtube-tools": "install-tools",
     "reorder": "queue", "cancel": "queue", "enqueue": "queue",
     "regenerate-images": "regenerate", "regenerate-bhavam": "regenerate",
 }
@@ -89,7 +92,9 @@ def can(role: str | None, action: str) -> bool:
 
     Viewer: view, download, chat, search, notes-read.
     Editor: viewer + create/upload/start/resume/stop/delete/regenerate/
-    edit/settings/queue/notes-write. Admin: editor + manage-codes.
+    edit/settings/queue/notes-write. Admin (localhost only): editor +
+    manage-codes/install-tools. Remote editor/viewer codes can never
+    install tools.
     """
     action = _ACTION_ALIASES.get((action or "").strip().lower(),
                                  (action or "").strip().lower())

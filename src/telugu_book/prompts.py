@@ -622,8 +622,10 @@ Rules:
 - Faithful, complete translation: preserve meaning, person, tense,
   negation, questions, dialogue, names, numbers and emphasis. Do not
   summarise, shorten, explain, add commentary or omit sentences.
-- Natural, clear Telugu prose in the same paragraph shape. Keep proper
-  names recognisable in Telugu lipi; keep numbers/dates accurate.
+- Natural, clear Telugu prose in the same paragraph shape and similar
+  length (word count) to the source. Never repeat a sentence, phrase
+  or syllable in a loop. Keep proper names recognisable in Telugu
+  lipi; keep numbers/dates accurate.
 {cleanup_rule}- Output ONLY the Telugu translation, with no heading, label, quotes
   around the whole paragraph, or original-language text.
 {retry_feedback}"""

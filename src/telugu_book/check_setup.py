@@ -115,19 +115,20 @@ def run_checks(config: Config) -> list[Check]:
     checks.append(Check(
         "YouTube fetch (yt-dlp)", yt["yt_dlp"],
         yt["yt_dlp_detail"] if yt["yt_dlp"] else
-        "optional, YouTube books only: install requirements-youtube.txt "
-        "into .venv once", required=False))
+        "optional, YouTube books only: Settings & Access -> Setup "
+        "status -> Install YouTube tools (on the Mac)", required=False))
     checks.append(Check(
         "YouTube audio decode (ffmpeg)", yt["ffmpeg"],
         yt["ffmpeg_detail"] if yt["ffmpeg"] else
-        "optional, YouTube books only: brew install ffmpeg",
+        "optional, YouTube books only: Settings & Access -> Setup "
+        "status -> Install YouTube tools (Homebrew ffmpeg)",
         required=False))
     checks.append(Check(
         "YouTube transcription (local Whisper)", bool(yt["engine"]),
         f"{yt['engine']} ready; model downloads once on first use"
         if yt["engine"] else
-        "optional, YouTube books only: install requirements-youtube.txt "
-        "(mlx-whisper on Apple Silicon, else faster-whisper)",
+        "optional, YouTube books only: Settings & Access -> Setup "
+        "status -> Install YouTube tools (local Whisper)",
         required=False))
 
     try:
