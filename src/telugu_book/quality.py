@@ -10,6 +10,7 @@ wrong, and a flagged verse is only suspicious, not certainly wrong.
 from __future__ import annotations
 
 import difflib
+import math
 import re
 
 from .models import Verse
@@ -25,6 +26,17 @@ _GRAMMAR_LABELS = (
 # itself needs attention, so these go straight to human review.
 SOURCE_FLAGS = {"unreadable source", "source extraction damage",
                 "doubtful reading note"}
+# A short bhavam is fixed by the dedicated Regenerate bhavam action,
+# never by regenerating the whole verse: existing completed verses keep
+# their bhavam on ordinary Resume until that button is clicked.
+NON_RERUN_FLAGS = SOURCE_FLAGS | {"bhavam too short"}
+
+
+def bhavam_min_words(tatparyam: str, vivaranam: str = "") -> int:
+    """Detailed-bhavam floor: at least 40 words, 1.8x tatparyam, and
+    normally at least as long as the vivaranam."""
+    return max(40, math.ceil(word_count(tatparyam) * 1.8),
+               word_count(vivaranam))
 
 
 def _normalise(text: str) -> str:
@@ -116,10 +128,9 @@ def quality_flags(verse: Verse) -> list[str]:
         if similarity > 0.82:
             add("vivaranam mostly copies tatparyam")
 
-    if verse.tatparyam and verse.bhavam:
-        if word_count(verse.tatparyam) > 3 and \
-                word_count(verse.bhavam) >= word_count(verse.tatparyam):
-            add("bhavam not shorter than tatparyam")
+    if verse.bhavam and word_count(verse.bhavam) < bhavam_min_words(
+            verse.tatparyam, verse.summary):
+        add("bhavam too short")
 
     if verse.note:
         add("doubtful reading note")
@@ -128,4 +139,4 @@ def quality_flags(verse: Verse) -> list[str]:
 
 def needs_rerun(flags: list[str]) -> bool:
     """True when regenerating with a denser model could plausibly help."""
-    return any(flag not in SOURCE_FLAGS for flag in flags)
+    return any(flag not in NON_RERUN_FLAGS for flag in flags)

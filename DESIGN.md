@@ -24,8 +24,8 @@
 | `transliteration.py` | Deterministic Devanagari→Telugu table (vowels, consonants, matras, virama, anusvara/visarga/candrabindu, nukta, digits, ॐ); danda and line structure preserved |
 | `llm.py` | Ollama `/api/chat` and llama.cpp `/v1/chat/completions`, stdlib only, retries, uniform 8192-token context to avoid Ollama model reloads, model keep-alive, token/timing stats, JSON extraction/salvage, model-memory estimate + fit warning |
 | `prompts.py` | Separate versioned prompts: OCR correction (changed-line edits with full-page fallback), edit-only verse correction, indexed pratipadartha JSON, syntax/context-aware tatparyam, summary (simple + longer), image scene, caption |
-| `generation.py` | Per-field generation with validation and re-ask: validated token edits, complete pratipadartha token coverage, anti-tautology/grammar-label checks, tatparyam word-list rejection, vivaranam length + anti-copy checks, bhavam shorter than tatparyam |
-| `images.py` | diffusers SD/SDXL, MPS on Apple Silicon, traditional miniature style phrase, DPM++ Karras 28 steps/guidance 6.5, anti-cartoon/CGI negative prompt, atomic save, failure-isolated |
+| `generation.py` | Per-field generation with validation and re-ask: validated token edits, complete pratipadartha token coverage, anti-tautology/grammar-label checks, tatparyam word-list rejection, vivaranam length + anti-copy checks, detailed bhavam floor (≥40 words, ≥1.8× tatparyam, ≥ vivaranam) with best-effort fallback |
+| `images.py` | diffusers presets (Z-Image-Turbo default, FLUX.2-klein, Qwen-Image, SDXL, custom), MPS bf16 DiT/fp16 SDXL routing, Hindu-authentic miniature style/prompts, negative prompt only where supported, atomic save, failure-isolated |
 | `docx_book.py` | Title/draft notice, real TOC field + bookmark hyperlinks, chapter/verse headings, required per-verse order, Telugu complex-script fonts, footer page numbers, LibreOffice conversion, PDF-outline page extraction |
 | `checkpoint.py` | Atomic writes, streamed SHA-256 for 100+ MB inputs, stage fingerprints, failure registry |
 | `pipeline.py` | Orchestration, progress + `run.log`, two-pass TOC page numbers, run report |
@@ -89,8 +89,8 @@ crash cannot leave a half-written checkpoint that looks complete.
    failures, retry mode, progress + run log. ✔
 5. **Local LLM:** Ollama/llama.cpp only, Qwen2.5-32B Q4 default / 14B option,
    separate prompts, chunking, retries, structured JSON validation, no keys. ✔
-6. **Local images:** diffusers SDXL, dedicated cover + scene image about every 12 verses,
-   cached, configurable, skip-on-failure. ✔
+6. **Local images:** diffusers presets, dedicated cover + scene image about every 12 verses,
+   cached, configurable, skip-on-failure; Web UI Regenerate images reuses text checkpoints. ✔
 7. **Configuration:** all listed CLI options incl. `--check`, `--ocr-only`. ✔
 8. **Quality gates:** `--sample`/`--pages`, verse-count report, summary-length
    check, resume test in unit tests, visual sample builder script. ✔

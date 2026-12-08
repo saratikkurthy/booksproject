@@ -3,7 +3,7 @@ versioned (PROMPT_VERSION) without touching pipeline code.
 
 Prompt version 5 follows the Muse Varuna Purana book pattern: original
 Devanagari and Telugu lipi, pratipadartha, tatparyam, context-aware
-vivaranam, short bhavam, and an honesty note only for doubtful readings.
+vivaranam, detailed bhavam description, and an honesty note only for doubtful readings.
 
 Prompt version 16 adds bundled offline glossary hints (common function
 words/pronouns/verbs) to pratipadartha, tatparyam and review prompts.
@@ -46,6 +46,18 @@ def _system_for(source_language: str) -> str:
                 "Never invent or borrow text; mark unreadable source "
                 "plainly.")
     return SYSTEM
+
+
+# Bhavam is the detailed description (Sarat, 2026-12-07), not a short
+# essence: it is normally the longest explanatory field.
+BHAVAM_RULES = """detailed inner meaning/description in Telugu, aim
+  80-150 words in 4-7 sentences for a normal verse (shorter only if the
+  verse itself is very short), at least as long as the vivaranam.
+  Explain the context, the speaker's intent, how the ideas in the verse
+  relate to each other, and the spiritual/philosophical implication and
+  essence. Use only this verse and the supplied same-book context; never
+  invent names, events or facts, never merely copy or rephrase the
+  tatparyam/vivaranam, and never use grammar labels."""
 
 
 def ocr_correction_edits(numbered_lines: str,
@@ -232,7 +244,7 @@ Rules:
   wording (not a copy of tatparyam), at least 1.6x the tatparyam word
   count{min_words}. Only this verse + supplied context; never invent
   speaker, event, motive or outcome.
-- "bhavam": one or two simple sentences, shorter than tatparyam.
+- "bhavam": {BHAVAM_RULES}
 - "note": "" unless a printed reading is doubtful/damaged/impossible;
   then state it is kept exactly as printed, not silently emended.
 - Output ONLY valid JSON:
@@ -336,18 +348,47 @@ Rules:
 {retry_feedback}"""
 
 
-def image_prompt(tatparyam_text: str, summary_text: str) -> tuple[str, str]:
-    return SYSTEM, f"""Describe one visual scene from this verse for an image generator.
+def _image_tradition_rules(source_language: str) -> str:
+    if source_language in {"hindi", "english"}:
+        return """- Preserve the source's own tradition, period, culture and setting
+  exactly as the text states them. Do not force Hindu elements onto a
+  scene that is not Hindu, and do not add another religion's
+  architecture, clothing, symbols or figures unless the source scene
+  itself explicitly requires them. If the source scene is explicitly
+  Hindu, describe it as an ancient Hindu/Indian setting with correct
+  named deity/character appearance, clothing, architecture and ritual
+  objects, without inventing deity attributes."""
+    return """- State explicitly that this is an ancient Hindu/Indian sacred
+  setting. Name the deity or character exactly as in the text and give
+  their correct appearance, attributes, vahana, weapons and clothing
+  only when the text or well-established iconography for that named
+  deity requires them; do not invent deity attributes.
+- Describe Hindu clothing and setting accurately where appropriate:
+  dhoti, angavastram or saree, tilak, sacred thread and rudraksha for
+  rishis/devotees; Hindu temple shikhara or gopuram, diya, lotus,
+  conch and kamandalu only when scene-appropriate.
+- Include no other-religion architecture, clothing, symbols or figures
+  (for example mosque, minaret, church, cathedral, cross, crescent,
+  stained glass, hijab/burqa, priest robe or angel wings, or
+  Buddhist/Jain monk robes/statues) unless the source scene itself
+  explicitly requires them."""
 
-Tatparyam: {tatparyam_text}
+
+def image_prompt(tatparyam_text: str, summary_text: str,
+                 source_language: str = "sanskrit") -> tuple[str, str]:
+    return _system_for(source_language), f"""Describe one visual scene from this verse/paragraph for an image generator.
+
+Meaning: {tatparyam_text}
 Explanation: {summary_text}
 
-Output ONLY one English sentence naming who is present, where they are,
-what physical action is happening, and the period setting. Prefer one
-clear focal subject or a small group, faces visible, hands natural, and
-period-accurate clothing/objects. Avoid abstract concepts, glowing
-effects, crowds, modern objects, and impossible anatomy. No style words,
-no text or letters in the scene."""
+Output ONLY 2-3 detailed English sentences naming who is present, where
+they are, what physical action is happening, their clothing/objects,
+and the period setting. Prefer one clear focal subject or a small
+group, faces visible, hands natural, and period-accurate
+clothing/objects. Avoid abstract concepts, glowing effects, crowds,
+modern objects, and impossible anatomy. No style words, no text or
+letters in the scene.
+{_image_tradition_rules(source_language)}"""
 
 
 def image_caption(summary_text: str) -> tuple[str, str]:
@@ -361,17 +402,19 @@ Output only the Telugu caption, at most 15 words."""
 def bhavam_and_note(verse_devanagari: str, tatparyam_text: str,
                     summary_text: str,
                     retry_feedback: str = "",
-                    source_language: str = "sanskrit") -> tuple[str, str]:
+                    source_language: str = "sanskrit",
+                    context: str = "") -> tuple[str, str]:
     script = "Telugu script" if source_language == "telugu" else "Devanagari"
-    return _system_for(source_language), f"""Write the bhavam (short essence) of this verse in Telugu,
+    return _system_for(source_language), f"""Write the bhavam (detailed description) of this verse in Telugu,
 and an honesty note only if the printed reading is doubtful.
 
 Verse ({script}): {verse_devanagari}
+Context (this book only): {context or "none"}
 Tatparyam: {tatparyam_text}
 Vivaranam: {summary_text}
 
 Rules:
-- Bhavam: one or two simple Telugu sentences, shorter than tatparyam.
+- Bhavam: {BHAVAM_RULES}
 - Note: empty string unless a word/reading in the source is doubtful,
   damaged or grammatically impossible. Then state the printed reading,
   that it is kept exactly as printed, and do not silently emend it.
@@ -410,7 +453,9 @@ Check and fix, for any book:
 - unnatural or incorrect Telugu, copied word lists, repetition.
 Keep correct parts. Tatparyam must be connected prose. Vivaranam must be
 longer than tatparyam and explain in fresh simple Telugu. Bhavam must be
-shorter than tatparyam. Do not add outside-book material.
+the detailed description: {BHAVAM_RULES}
+Do not shrink bhavam below that detailed length. Do not add
+outside-book material.
 
 Output ONLY valid JSON:
 {{"pratipadartha": "word = meaning; word = meaning",
@@ -485,8 +530,10 @@ def cover_prompt(title: str, introduction: str,
 Title: {title}
 Introduction: {introduction[:1200]}
 
-Output ONLY one English sentence naming the {subject}, setting, action
-and mood. No text or letters in the scene."""
+Output ONLY 2-3 detailed English sentences naming the {subject},
+setting, action, clothing/objects and mood. No text or letters in the
+scene.
+{_image_tradition_rules(source_language)}"""
 
 
 def translate_paragraph(source_text: str, source_language: str,

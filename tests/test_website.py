@@ -64,6 +64,9 @@ SANSKRIT_HTML = """<html><head><title>श्लोकाः</title></head><body>
 </main></body></html>"""
 
 
+DETAILED_BHAVAM = " ".join(
+    [f"భావవివరణపదం{i}" for i in range(90)]) + "."
+
 class FakeResponse:
     def __init__(self, body=b"", status=200, headers=None, url=""):
         self._body = io.BytesIO(body)
@@ -403,7 +406,7 @@ class WebsitePipelineTests(unittest.TestCase):
                                  "చెప్పబడింది, దీనివల్ల ముందు "
                                  "జరగబోయే సంఘటనలకు నేపథ్యం "
                                  "ఏర్పడుతుంది.",
-                    "bhavam": "యోధులు యుద్ధానికి కలిశారు.",
+                    "bhavam": DETAILED_BHAVAM,
                     "note": ""}, ensure_ascii=False)
 
         with tempfile.TemporaryDirectory() as tmp:

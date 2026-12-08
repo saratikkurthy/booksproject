@@ -35,6 +35,9 @@ from telugu_book.segmentation import segment_pages
 from telugu_book.transliteration import devanagari_to_telugu, word_count
 
 
+DETAILED_BHAVAM = " ".join(
+    [f"భావవివరణపదం{i}" for i in range(90)]) + "."
+
 class FakeLLM:
     """Deterministic stand-in: proves validation/re-ask without a real model."""
 
@@ -46,7 +49,7 @@ class FakeLLM:
                  max_tokens=None, context_tokens=None):
         self.calls.append(prompt)
         if json_mode and "bhavam" in prompt:
-            return json.dumps({"bhavam": "ధర్మక్షేత్రంలో ఏమి జరిగిందో ప్రశ్న.", "note": ""}, ensure_ascii=False)
+            return json.dumps({"bhavam": DETAILED_BHAVAM, "note": ""}, ensure_ascii=False)
         if json_mode:
             return json.dumps({"w": [
                 [1, "ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో"],
@@ -482,7 +485,7 @@ class ParallelPipelineTests(unittest.TestCase):
                     time.sleep(0.03)
                     if json_mode and "bhavam" in prompt:
                         return json.dumps(
-                            {"bhavam": "ధర్మం గురించిన భావం.", "note": ""},
+                            {"bhavam": DETAILED_BHAVAM, "note": ""},
                             ensure_ascii=False)
                     if json_mode:
                         return json.dumps(
@@ -983,7 +986,7 @@ class GenerationTests(unittest.TestCase):
         ensure_tatparyam(llm, verse)
         self.assertEqual(llm.calls, 2)
 
-    def test_vivaranam_copy_and_long_bhavam_are_reasked(self):
+    def test_vivaranam_copy_and_short_bhavam_are_reasked(self):
         class SummaryLLM:
             def __init__(self):
                 self.calls = 0
@@ -1015,16 +1018,15 @@ class GenerationTests(unittest.TestCase):
                          temperature=0.2, max_tokens=None,
                          context_tokens=None):
                 self.calls += 1
-                bhavam = ("ఋషులు సరస్వతీ తీరంలో యజ్ఞం పూర్తి చేసి "
-                          "వరుణుని ప్రసన్నం చేసుకున్నారు."
-                          if self.calls == 1 else "ఋషుల భక్తి ప్రార్థన.")
+                bhavam = ("ఋషుల భక్తి ప్రార్థన."
+                          if self.calls == 1 else DETAILED_BHAVAM)
                 return json.dumps(
                     {"bhavam": bhavam, "note": ""}, ensure_ascii=False)
 
         bhavam_llm = BhavamLLM()
         ensure_bhavam(bhavam_llm, verse)
         self.assertEqual(bhavam_llm.calls, 2)
-        self.assertEqual(verse.bhavam, "ఋషుల భక్తి ప్రార్థన.")
+        self.assertEqual(verse.bhavam, DETAILED_BHAVAM)
 
     def test_quality_review_revises_and_invalid_review_keeps_draft(self):
         class ReviewLLM:
@@ -1041,7 +1043,7 @@ class GenerationTests(unittest.TestCase):
                     "tatparyam": "కర్తవ్యాన్ని శ్రద్ధగా చేయాలి.",
                     "vivaranam": ("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి "
                                   "తన బాధ్యతను నెరవేర్చినవాడు అవుతాడు."),
-                    "bhavam": "కర్తవ్యం చేయాలి.",
+                    "bhavam": DETAILED_BHAVAM,
                 }, ensure_ascii=False)
 
         verse = Verse(
@@ -1050,7 +1052,7 @@ class GenerationTests(unittest.TestCase):
                            WordMeaning("కర్మ", "పని")],
             tatparyam="ధర్మం గురించి చెప్పబడింది.",
             summary="ధర్మం గురించి ఇక్కడ వివరంగా చెప్పబడింది.",
-            bhavam="ధర్మం ముఖ్యం.")
+            bhavam=DETAILED_BHAVAM)
         review_verse_fields(ReviewLLM(), verse)
         self.assertEqual(verse.pratipadartha[0].meaning, "కర్తవ్యం")
         review_verse_fields(ReviewLLM(valid=False), verse)
@@ -1365,7 +1367,7 @@ class QualityFlagTests(unittest.TestCase):
                          context_tokens=None):
                 if json_mode and "bhavam" in prompt:
                     return json.dumps(
-                        {"bhavam": "ధర్మం గురించిన భావం.", "note": ""},
+                        {"bhavam": DETAILED_BHAVAM, "note": ""},
                         ensure_ascii=False)
                 if json_mode:
                     return json.dumps({"w": [
@@ -1451,7 +1453,7 @@ class SingleCallGenerationTests(unittest.TestCase):
                           "యుద్ధం మొదలైన తరువాత ఏమి జరిగిందో "
                           "వివరంగా చెప్పమని అతడు కోరుతున్నాడు. "
                           "ఈ ప్రశ్నతో సంవాదం ప్రారంభమవుతుంది."),
-            "bhavam": "ఏమి జరిగిందో ప్రశ్న.",
+            "bhavam": DETAILED_BHAVAM,
             "note": "",
         }, ensure_ascii=False)
 
@@ -1512,7 +1514,7 @@ class SingleCallGenerationTests(unittest.TestCase):
                     "vivaranam": ("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి "
                                   "తన బాధ్యతను నెరవేర్చినవాడు అవుతాడు. "
                                   "అదే ఈ శ్లోకం యొక్క సారాంశం."),
-                    "bhavam": "కర్తవ్యం చేయాలి.",
+                    "bhavam": DETAILED_BHAVAM,
                 }, ensure_ascii=False)
 
         clean = dict(
@@ -1521,7 +1523,7 @@ class SingleCallGenerationTests(unittest.TestCase):
             tatparyam="కర్తవ్యాన్ని శ్రద్ధగా చేయాలి అని చెప్పబడింది.",
             summary=("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి తన "
                      "బాధ్యతను నెరవేర్చినవాడు అవుతాడు. అదే సారాంశం."),
-            bhavam="కర్తవ్యం చేయాలి.")
+            bhavam=DETAILED_BHAVAM)
         llm = ReviewLLM()
         generate_verse(llm, self._verse(**clean), review_mode="flagged")
         self.assertEqual(llm.calls, 0)  # clean verse: no review call

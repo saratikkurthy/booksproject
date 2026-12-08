@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from .check_setup import print_checks, run_checks
-from .config import Config
+from .config import Config, DEFAULT_IMAGE_MODEL, DEFAULT_IMAGE_STYLE
 from .pipeline import run_pipeline
 
 
@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("input_pdf", nargs="?", type=Path, help="Scanned (or digital) source PDF")
     p.add_argument("--web", action="store_true",
                    help="Start the local web interface + chatbot (all progress in browser)")
-    p.add_argument("--host", default="0.0.0.0", help="Web UI bind address (LAN, access-code protected)")
+    p.add_argument("--host", default="0.0.0.0", help="Web UI bind address (LAN/private Tailscale, access-code protected)")
     p.add_argument("--port", type=int, default=64765, help="Web UI port")
     p.add_argument("--web-data-dir", type=Path, default=Path("web-data"),
                    help="Web UI jobs/outputs folder")
@@ -86,10 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--image-frequency", choices=["scene", "chapter", "verse", "section"], default="scene")
     p.add_argument("--image-every", type=int, default=12,
                    help="Scene images about every N verses")
-    p.add_argument("--image-model", default="stabilityai/stable-diffusion-xl-base-1.0")
+    p.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL)
     p.add_argument("--image-size", type=int, default=1024)
-    p.add_argument("--image-style",
-                   default="traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark")
+    p.add_argument("--image-style", default=DEFAULT_IMAGE_STYLE)
     p.add_argument("--summary-min-words", type=int, default=None,
                    help="Minimum summary words (always also longer than tatparyam)")
     p.add_argument("--generation-mode", choices=["single", "multi"],
