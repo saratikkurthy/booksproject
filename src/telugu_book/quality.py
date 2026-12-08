@@ -14,6 +14,7 @@ import math
 import re
 
 from .models import Verse
+from .prose_text import is_tiny_noncontent, is_very_short_source
 from .pdf_pages import extraction_damage
 from .transliteration import contains_telugu, word_count
 
@@ -53,6 +54,8 @@ def quality_flags(verse: Verse) -> list[str]:
     if verse.is_unreadable:
         return ["unreadable source"]
     if verse.kind == "paragraph" or verse.source_language in {"hindi", "english"}:
+        if is_tiny_noncontent(verse.source_text or verse.devanagari):
+            return []  # separator/number block: preserved, not a failure
         # Prose mode has no verse fields to miss; only the translation
         # itself (and damaged Hindi source) can be flagged.
         if verse.source_language == "hindi" and extraction_damage(
@@ -66,7 +69,9 @@ def quality_flags(verse: Verse) -> list[str]:
         else:
             if PLACEHOLDER in translation:
                 add("placeholder meaning")
-            if not contains_telugu(translation):
+            if not contains_telugu(translation) and not is_very_short_source(
+                    verse.source_text or verse.devanagari):
+                # A short proper noun/name may stay unchanged.
                 add("translation not Telugu")
         if verse.note:
             add("doubtful reading note")

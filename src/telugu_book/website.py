@@ -29,6 +29,7 @@ import urllib.request
 from html.parser import HTMLParser
 
 from .models import Chapter, Verse
+from .prose_text import is_tiny_noncontent
 from .transliteration import devanagari_to_telugu
 
 MAX_WEBSITE_BYTES = 5 * 1024 * 1024
@@ -622,13 +623,19 @@ def extract_readable(html: str, url: str = "") -> dict:
             continue
         for unit in _split_verse_block(text):
             unit = unit.strip()
-            if len(unit) < 3:
+            if len(unit) < 3 and not (
+                    unit and not is_tiny_noncontent(unit)):
+                continue
+            if is_tiny_noncontent(unit):
+                # Separator/number/punctuation block between paragraphs:
+                # not content. Short real words (Yes./Om) are kept.
                 continue
             verse_like = "॥" in unit or "||" in unit or bool(
                 _NUMBERED_END_RE.match(unit.splitlines()[-1].strip()))
             # Drop exact duplicate chrome/cards, but never a repeated
-            # verse: refrains repeat legitimately in scripture.
-            if not verse_like and unit in seen:
+            # verse or short dialogue: refrains and "Yes." repeat
+            # legitimately in a book.
+            if not verse_like and len(unit) > 14 and unit in seen:
                 continue
             seen.add(unit)
             cleaned.append({"kind": "paragraph", "level": 0,
@@ -750,6 +757,8 @@ def segment_website(blocks: list[dict], title: str,
             continue
         own = 0
         for paragraph in section["paragraphs"]:
+            if is_tiny_noncontent(paragraph):
+                continue
             chunks = (_split_long(paragraph, max_chars=1600)
                       if len(paragraph) > 1600 else [paragraph])
             for chunk in chunks:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 
 from .models import UNREADABLE, Chapter, Verse
+from .prose_text import is_separator_block, is_tiny_noncontent
 from .transliteration import (
     contains_devanagari, contains_telugu, devanagari_to_telugu)
 
@@ -906,7 +907,9 @@ def segment_prose_pages(
 
     def add_paragraph(text: str, page: int | None) -> None:
         text = text.strip()
-        if not text:
+        if not text or is_tiny_noncontent(text):
+            # Separators / standalone numbers / punctuation-only blocks
+            # are not paragraphs; short real words are kept.
             return
         if UNREADABLE in text and text != UNREADABLE:
             parts = text.split(UNREADABLE)
@@ -972,6 +975,12 @@ def segment_prose_pages(
                 continue
             if re.fullmatch(r"[0-9०-९]{1,4}", line):
                 continue  # printed page number
+            if is_separator_block(line):
+                flush()  # *** / --- ends the paragraph; not content
+                previous_line = ""
+                continue
+            if is_tiny_noncontent(line):
+                continue  # punctuation/number fragment, not a paragraph
             if _is_prose_heading(line, source_language):
                 flush()
                 current = ensure_chapter(page_no)

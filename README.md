@@ -234,7 +234,13 @@ an empty/bot-check 202 is retried once, then reported clearly (no
 CAPTCHA bypass). Pages that need JavaScript or login may extract little
 or no text. For a website, **Sample mode** means the first 12
 paragraphs and Pages is ignored; to process more of the page later,
-Resume the same job with a larger Maximum paragraphs.
+Resume the same job with a larger Maximum paragraphs. Separator blocks
+(`***`, `---`), standalone numbers and punctuation-only fragments between
+paragraphs are not paragraphs and never become failed translations; short
+real dialogue ("Yes.", "Om") is kept and one-word Telugu is accepted.
+Resuming a job created before this fix repairs it: successful
+translations, images and the introduction are reused, and the failed
+tiny blocks disappear from the rebuilt book.
 
 ### Exact Web UI samples
 

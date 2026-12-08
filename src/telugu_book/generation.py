@@ -31,6 +31,7 @@ from typing import Callable
 from . import prompts
 from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
+from .prose_text import is_tiny_noncontent, is_very_short_source
 from .quality import bhavam_min_words
 from .glossary import glossary_hints
 from .parser_grounding import parser_hints
@@ -1075,10 +1076,56 @@ def translate_paragraph(
     """
     source = verse.source_text or verse.devanagari
     language = verse.source_language or "english"
-    if verse.translation and contains_telugu(verse.translation):
+    if is_tiny_noncontent(source):
+        # Separator/number/punctuation block that reached generation
+        # (legacy checkpoint, other segmentation path): preserve as-is
+        # instead of 3 doomed LLM retries and a failed placeholder.
+        verse.translation = source.strip()
         verse.telugu = verse.translation
         verse.status = "done"
         verse.error = ""
+        if progress:
+            progress("tiny non-content paragraph preserved as-is "
+                     "(no translation needed)")
+        if checkpoint:
+            checkpoint(verse)
+        return
+    if verse.translation and (contains_telugu(verse.translation)
+                              or is_very_short_source(source)):
+        verse.telugu = verse.translation
+        verse.status = "done"
+        verse.error = ""
+        return
+    if is_very_short_source(source):
+        # Short real content ("Yes.", "Om", "Chapter 1"): faithful
+        # Telugu may be one word or an unchanged proper noun, so the
+        # normal >=2-Telugu-word gate must not fail it. One attempt;
+        # empty/unusable reply preserves the source, never fails.
+        text = ""
+        try:
+            system, prompt = prompts.translate_paragraph(
+                source, language, context=_compact_context(context))
+            text = _clean_translation(generate_local(
+                llm, system, prompt, temperature=0.15,
+                max_tokens=200, context_tokens=8192))
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            if progress:
+                progress(f"short paragraph kept as-is ({exc})")
+        verse.translation = text or source.strip()
+        verse.telugu = verse.translation
+        verse.pratipadartha = []
+        verse.tatparyam = ""
+        verse.summary = ""
+        verse.bhavam = ""
+        verse.status = "done"
+        verse.error = ""
+        if progress:
+            progress("short paragraph translated/preserved "
+                     "(one-word Telugu accepted)")
+        if checkpoint:
+            checkpoint(verse)
         return
     last: Exception | None = None
     last_usable = ""

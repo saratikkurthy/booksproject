@@ -59,6 +59,7 @@ from .pdf_pages import (
     preprocess,
     render_page,
 )
+from .prose_text import is_tiny_noncontent
 from .prompts import (
     book_introduction, cover_prompt, image_caption, image_prompt,
     translate_heading)
@@ -1684,6 +1685,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     )
 
     # ---- Stage 4+5: segmentation + deterministic transliteration ---------
+    # Remember the previous segmentation before overwriting it: a job
+    # segmented before tiny separator/number blocks were dropped has
+    # extra failed paragraphs, and removing them shifts paragraph ids.
+    # That specific Resume repair reuses successful checkpoints by exact
+    # source text (below) instead of redoing finished translations.
+    old_segmentation = checkpoint.read_json("segmentation.json")
     if website is not None:
         chapters, verses = segment_website(
             website.get("blocks", []), website.get("title", ""),
@@ -1709,6 +1716,19 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
          "verses": [v.to_dict() for v in verses]},
         "segmentation.json",
     )
+    old_verses = (old_segmentation.get("verses")
+                  if isinstance(old_segmentation, dict) else None) or []
+    tiny_old = [v for v in old_verses if isinstance(v, dict)
+                and is_tiny_noncontent(
+                    v.get("source_text") or v.get("devanagari") or "")]
+    tiny_repair = bool(config.is_prose and tiny_old
+                       and len(verses) < len(old_verses))
+    if tiny_repair:
+        log(f"Tiny-paragraph repair: {len(tiny_old)} separator/number "
+            f"block(s) from the previous segmentation are no longer "
+            f"paragraphs ({len(old_verses)} -> {len(verses)}); successful "
+            "translations/images/introduction are reused by source text, "
+            "failed tiny blocks are not retried")
 
     # Verse-level OCR correction: page correction often leaves single
     # character errors that then corrupt every meaning. Correct each
@@ -1799,6 +1819,32 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     def save_verse(verse: Verse) -> None:
         checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
 
+    # Successful prose checkpoints by exact source text, for the
+    # tiny-paragraph Resume repair only (ids shifted when separator
+    # blocks were dropped; the translation itself is unchanged).
+    content_checkpoints: dict[str, dict] = {}
+    if tiny_repair:
+        verses_dir = checkpoint.path("verses")
+        if verses_dir.exists():
+            for path in sorted(verses_dir.glob("*.json")):
+                saved = checkpoint.read_json("verses", path.name)
+                if not isinstance(saved, dict):
+                    continue
+                source_text = saved.get("source_text") or saved.get(
+                    "devanagari") or ""
+                translation = saved.get("translation") or saved.get(
+                    "telugu") or ""
+                if (not source_text or saved.get("status") == "failed"
+                        or not translation
+                        or saved.get("source_language")
+                        not in (config.source_language, None, "")):
+                    continue
+                previous = content_checkpoints.get(source_text)
+                if previous is None or (
+                        saved.get("image_path")
+                        and not previous.get("image_path")):
+                    content_checkpoints[source_text] = saved
+
     generation_cache: dict[str, tuple] = {}
     pending_generation: dict[str, list[Verse]] = {}
     generation_resolved = 0
@@ -1839,9 +1885,19 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             for review_flag in (True, False)]
         saved = checkpoint.read_json("verses", f"{verse.id}.json") if config.resume else None
         kept_from_previous_model = False
-        if (saved
+        matched_by_content = False
+        if tiny_repair and not (
+                saved
                 and saved.get("generation_fingerprint") in candidate_gen_fps
                 and saved.get("devanagari") == verse.devanagari):
+            by_content = content_checkpoints.get(verse.source_text)
+            if by_content is not None:
+                saved = by_content
+                matched_by_content = True
+        if (saved
+                and (matched_by_content or (
+                    saved.get("generation_fingerprint") in candidate_gen_fps
+                    and saved.get("devanagari") == verse.devanagari))):
             restored = Verse.from_dict(saved)
             kept_from_previous_model = (
                 saved.get("generation_fingerprint") != gen_fp)
@@ -1875,6 +1931,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         complete = bool(verse.translation) if config.is_prose else bool(
             verse.pratipadartha and verse.tatparyam
             and verse.summary and verse.bhavam)
+        if complete and tiny_repair:
+            # A failed marker at this id may belong to a dropped tiny
+            # block from the old segmentation, not to this paragraph.
+            checkpoint.clear_failed(verse.id)
         if complete:
             generation_cache[gen_fp] = (
                 [WordMeaning(w.word, w.meaning) for w in verse.pratipadartha],
@@ -1909,6 +1969,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if complete and not (config.retry_failed and checkpoint.is_failed(verse.id)):
             kept = " (completed with previous model; kept)" \
                 if kept_from_previous_model else ""
+            if matched_by_content:
+                kept = " (by source text after tiny-paragraph repair)"
             generation_resolved += 1
             log(f"{unit} {verse.global_index}/{len(verses)} done "
                 f"({generation_resolved}/{len(verses)} generation complete; "
@@ -2310,9 +2372,13 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             intro_data["source_language"] = config.source_language
         intro_fp = fingerprint(intro_data)
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
-        if saved_intro and saved_intro.get("fingerprint") == intro_fp:
+        if saved_intro and (saved_intro.get("fingerprint") == intro_fp
+                            or (tiny_repair and saved_intro.get("text"))):
             introduction = saved_intro.get("text", "")
-            log("Book introduction checkpoint reused")
+            log("Book introduction checkpoint reused"
+                + (" (tiny-paragraph repair; not regenerated)"
+                   if tiny_repair
+                   and saved_intro.get("fingerprint") != intro_fp else ""))
         else:
             try:
                 system, prompt = book_introduction(

@@ -20,6 +20,7 @@ import zipfile
 from pathlib import Path
 
 from .models import Chapter, Verse
+from .prose_text import is_tiny_noncontent
 
 # Telugu UI labels
 LBL_TOC = "విషయ సూచిక"
@@ -416,6 +417,9 @@ def build_docx(
                 if verse.is_unreadable:
                     para(LBL_UNREADABLE_PROSE, italic=True)
                     continue
+                if is_tiny_noncontent(
+                        verse.source_text or verse.devanagari):
+                    continue  # separator/number block: not book content
                 translation = verse.translation or verse.telugu
                 if verse.status == "failed" and not translation:
                     para(LBL_FAILED_PROSE, italic=True)
