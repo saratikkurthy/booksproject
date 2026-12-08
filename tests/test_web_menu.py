@@ -27,7 +27,7 @@ class WebMenuTests(unittest.TestCase):
         self.assertIn('id="sidebar"', INDEX_HTML)
 
     def test_dashboard_cards(self):
-        for element_id in ("dashTotal", "dashRunning", "dashDone",
+        for element_id in ("dashTotal", "dashUnits", "dashImages",
                            "dashFailed", "dashSelected", "dashJobs"):
             self.assertIn(f'id="{element_id}"', INDEX_HTML, element_id)
         self.assertIn("function renderDashboard()", INDEX_HTML)

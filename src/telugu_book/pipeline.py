@@ -66,7 +66,10 @@ from .prompts import (
 from .quality import needs_rerun, quality_flags
 from .segmentation import segment_pages
 from .transliteration import contains_telugu, devanagari_to_telugu, word_count
-from .website import detect_source_language, extract_readable, fetch_website, segment_website
+from .website import (crawl_result_to_website_data, crawl_website_chapters,
+                      detect_source_language, extract_readable, fetch_website,
+                      segment_website)
+from .book_tools import build_glossary
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -719,7 +722,10 @@ def _build_book(config, chapters, verses, introduction: str,
                    subtitle=config.subtitle or "",
                    source_note=config.source_note or "",
                    introduction=introduction, cover_image=cover_image_path,
-                   source_language=config.source_language)
+                   source_language=config.source_language,
+                   glossary_entries=(build_glossary(chapters, verses)
+                                     if getattr(config, 'include_glossary', True)
+                                     else None))
         convert_docx_to_pdf(tmp_docx, tmp_pdf,
                             telugu_font=config.telugu_font)
         outline = pdf_outline_pages(tmp_pdf) if tmp_pdf.exists() else {}
@@ -740,7 +746,10 @@ def _build_book(config, chapters, verses, introduction: str,
                        source_note=config.source_note or "",
                        introduction=introduction,
                        cover_image=cover_image_path,
-                       source_language=config.source_language)
+                       source_language=config.source_language,
+                   glossary_entries=(build_glossary(chapters, verses)
+                                     if getattr(config, 'include_glossary', True)
+                                     else None))
             convert_docx_to_pdf(tmp_docx, tmp_pdf,
                                 telugu_font=config.telugu_font)
             log(f"TOC page numbers updated from PDF outline: {toc_pages}")
@@ -1217,42 +1226,78 @@ def _load_website(config, log) -> dict:
     """Extracted website blocks: reuse the saved extraction on Resume,
     fetch (SSRF-guarded) only when it is missing or unusable.
 
-    A 0-block / empty-text checkpoint (e.g. saved before div/br
-    extraction existed) is invalidated and refetched on Resume instead
-    of failing forever with "no readable text".
+    Multi-chapter crawl (config.website_crawl): same-site chapter links
+    are crawled into one book; per-chapter blocks are checkpointed in
+    website.json so Resume refetches only missing/failed chapters.
+    A 0-block checkpoint is invalidated and refetched on Resume.
     """
+    saved = None
     if config.input_website and config.input_website.exists():
         try:
-            data = json.loads(
+            saved = json.loads(
                 config.input_website.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            data = None
-        if data and data.get("blocks") and str(
-                data.get("text") or "").strip():
-            log(f"Website extraction checkpoint reused: "
-                f"{data.get('title')!r} "
-                f"({len(data.get('blocks', []))} block(s))")
-            return data
-        if config.website_url:
-            log("Website extraction checkpoint has 0 readable block(s); "
-                "invalidating it and fetching the page again")
-        elif data is not None:
-            return data
+            saved = None
+    usable = bool(saved and saved.get("blocks")
+                  and str(saved.get("text") or "").strip())
+    crawl = bool(getattr(config, "website_crawl", False))
+    if usable and not (crawl and saved.get("crawl_failures")):
+        log(f"Website extraction checkpoint reused: "
+            f"{saved.get('title')!r} "
+            f"({len(saved.get('blocks', []))} block(s))")
+        return saved
     if not config.website_url:
+        if saved is not None and not crawl:
+            return saved
         raise FileNotFoundError(
             f"Website extraction not found: {config.input_website}")
-    log(f"Fetching website: {config.website_url}")
-    fetched = fetch_website(config.website_url)
-    data = extract_readable(fetched["html"], fetched["final_url"])
-    data.update({"url": fetched["url"], "final_url": fetched["final_url"]})
+    if crawl:
+        log(f"Crawling website chapters from: {config.website_url} "
+            f"(max {config.website_max_chapters} chapters, same site)")
+        cache = (saved or {}).get("crawl_cache") or None
+        known = (saved or {}).get("crawl_discovered") or None
+        def _crawl_progress(event):
+            kind = event.get("kind") or event.get("type") or ""
+            if kind in {"chapter", "cached", "failure"}:
+                log(f"Website chapter {event.get('index')}/"
+                    f"{event.get('total')}: {event.get('title') or ''} "
+                    f"[{kind}]")
+            return True
+        result = crawl_website_chapters(
+            config.website_url,
+            max_chapters=config.website_max_chapters,
+            cache=cache, known_chapters=known,
+            progress_callback=_crawl_progress)
+        data = crawl_result_to_website_data(result)
+        data["crawl_cache"] = result.get("chapters") or []
+        data["crawl_discovered"] = result.get("discovered") or []
+        data["crawl_failures"] = result.get("failures") or []
+        data["crawl_warnings"] = result.get("warnings") or []
+        for failure in data["crawl_failures"]:
+            log(f"Website chapter failed (kept as gap, Resume retries): "
+                f"{failure.get('title') or failure.get('url')}: "
+                f"{failure.get('error')}")
+        log(f"Website crawl: {len(data['crawl_cache'])} chapter(s), "
+            f"{len(data['blocks'])} readable block(s), "
+            f"{len(data['crawl_failures'])} failed chapter(s)")
+    else:
+        if saved is not None and config.input_website and \
+                config.input_website.exists():
+            log("Website extraction checkpoint has 0 readable block(s); "
+                "invalidating it and fetching the page again")
+        log(f"Fetching website: {config.website_url}")
+        fetched = fetch_website(config.website_url)
+        data = extract_readable(fetched["html"], fetched["final_url"])
+        data.update({"url": fetched["url"],
+                     "final_url": fetched["final_url"]})
+        log(f"Website fetched: {data['title']!r}, "
+            f"{len(data['blocks'])} readable block(s), "
+            f"{len(data['text'])} chars")
     if config.input_website:
         config.input_website.parent.mkdir(parents=True, exist_ok=True)
         config.input_website.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8")
-    log(f"Website fetched: {data['title']!r}, "
-        f"{len(data['blocks'])} readable block(s), "
-        f"{len(data['text'])} chars")
     return data
 
 

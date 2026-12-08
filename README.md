@@ -531,3 +531,37 @@ has a Web UI equivalent above. Server launch settings (host/port/data
 folder) and the CLI output folder are the only non-UI items: in the Web
 UI the job folder and downloads are managed for you, and Setup status
 replaces the CLI setup check.
+
+## Enhancements (2026-12-08)
+
+All six are in the Web UI; processing stays fully local.
+
+1. **Multi-chapter website books** — New Book → Webpage → tick
+   *Multi-chapter website book* (set Maximum website chapters). Same-site
+   chapter links (index/sidebar/next-chapter) are crawled in order into one
+   job with dedupe, same-host/path guards, SSRF checks on every page,
+   robots.txt respect and a politeness delay. Per-chapter checkpoints are
+   saved in `website.json`; Resume refetches only missing/failed chapters.
+   Single-page mode remains when unticked.
+2. **EPUB + audio narration** — Downloads → *Make EPUB* (cover, TOC,
+   chapters, images, glossary appendix, Telugu fonts) and *Generate audio*
+   (chapter-wise Telugu narration, local only: macOS Telugu voice via
+   `say` if installed, else Piper with a local Telugu model; if neither,
+   the UI shows setup guidance — never cloud). Audio chapters are
+   checkpointed, playable/downloadable in the UI, stoppable/resumable.
+3. **Search, glossary & notes** — Review → *Search whole book* (all fields
+   + family notes), *Glossary* (auto-built from pratipadartha, also an
+   appendix in PDF/Word/EPUB when enabled in New Book), per-verse notes/
+   comments with your name and bookmarks.
+4. **Book queue** — Dashboard → Book queue. Books run one at a time in
+   order; reorder (↑/↓) or remove queued books. The queue survives
+   restarting the server; queued books resume automatically.
+5. **Pre-check preview** — New Book → *Pre-check before starting* for a PDF
+   file or webpage: pages/chapters, estimated verses/paragraphs, text-layer
+   /OCR warnings, estimated time range, sample recommendation. No
+   generation happens in pre-check.
+6. **Family roles** — Settings & Access (on the Mac): editor code = full
+   control (the existing code keeps working); *Generate view-only code* =
+   browse/download/search/chat only, cannot start/stop/delete/regenerate/
+   edit. Localhost is always admin. Regenerating a code invalidates old
+   logins for that role.

@@ -92,6 +92,9 @@ class Config:
     # with input_pdf in practice; website wins when both are set.
     input_website: Path | None = None
     website_url: str | None = None
+    website_crawl: bool = False  # crawl same-site chapter links into one book
+    website_max_chapters: int = 60
+    include_glossary: bool = True  # pratipadartha glossary appendix
     output_dir: Path = Path("output")
     output_name: str = "telugu-book"
     title: str | None = None
@@ -269,6 +272,8 @@ class Config:
             raise ValueError("--image-every must be between 1 and 100")
         if not 256 <= self.image_size <= 2048:
             raise ValueError("--image-size must be between 256 and 2048")
+        if not 1 <= self.website_max_chapters <= 500:
+            raise ValueError("Website max chapters must be between 1 and 500")
         if not 1 <= self.workers <= 64:
             raise ValueError("--workers must be between 1 and 64")
         if self.summary_min_words is not None and not (
