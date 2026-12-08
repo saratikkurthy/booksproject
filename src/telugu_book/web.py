@@ -48,7 +48,16 @@ from .config import (
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
 from .pipeline import PipelineCancelled, run_pipeline
-from .website import assert_public_url, extract_readable, fetch_website
+from .audio import build_chapter_text, synthesize_chapter, tts_status
+from .book_tools import NotesStore, build_glossary, search_book
+from .epub_book import write_epub
+from .job_queue import JobQueue
+from .models import Chapter, Verse
+from .precheck import analyze_pdf, analyze_website_blocks, estimate_time
+from .roles import RoleStore, can as role_can
+from .website import (assert_public_url, crawl_result_to_website_data,
+                      crawl_website_chapters, extract_readable,
+                      fetch_website, preview_website_chapters)
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -527,6 +536,9 @@ def _default_web_options() -> dict:
         "devanagari_font": cfg.devanagari_font,
         "retry_failed": True,
         "fresh_restart": False,
+        "website_crawl": False,
+        "website_max_chapters": 60,
+        "include_glossary": True,
     }
 
 
@@ -677,6 +689,13 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "retry_failed": _bool_from(merged["retry_failed"], "Retry failed"),
         "fresh_restart": _bool_from(
             merged["fresh_restart"], "Fresh restart"),
+        "website_crawl": _bool_from(
+            merged.get("website_crawl", False), "Multi-chapter website"),
+        "website_max_chapters": _int_from(
+            merged.get("website_max_chapters", 60),
+            "Maximum website chapters", 1, 500),
+        "include_glossary": _bool_from(
+            merged.get("include_glossary", True), "Glossary appendix"),
     }
     # Legacy jobs stored only quality_review: False meant no review.
     # New UI sends review_mode; keep the bool in sync either way.
@@ -790,11 +809,15 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         retry_failed=options["retry_failed"],
         ocr_only=options["ocr_only"],
         max_verses=options["max_verses"],
+        website_crawl=options["website_crawl"],
+        website_max_chapters=options["website_max_chapters"],
+        include_glossary=options["include_glossary"],
     )
 
 
 class JobManager:
-    def __init__(self, data_dir: Path, pipeline_runner=None, llm_factory=None):
+    def __init__(self, data_dir: Path, pipeline_runner=None, llm_factory=None,
+                 auto_start_queue: bool = True):
         self.data_dir = Path(data_dir)
         self.jobs_dir = self.data_dir / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -806,7 +829,14 @@ class JobManager:
         self.jobs: dict[str, dict] = {}
         self._stop_events: dict[str, threading.Event] = {}
         self._subscribers: dict[str, list[queue.Queue]] = {}
+        self.job_queue = JobQueue(self.data_dir)
+        self._queue_worker: threading.Thread | None = None
+        self._audio_stop: dict[str, threading.Event] = {}
         self._load_existing()
+        # Restart survival: queued jobs stay queued and resume in order.
+        self.job_queue.prune(set(self.jobs))
+        if auto_start_queue and self.job_queue.queued_ids():
+            self._ensure_queue_worker()
 
     # -- persistence -------------------------------------------------------
     def job_dir(self, job_id: str) -> Path:
@@ -830,7 +860,10 @@ class JobManager:
             except Exception:
                 job["options"] = job.get("options") or {}
             job.setdefault("operation", "process")
-            if job.get("status") in {"queued", "running", "downloading"}:
+            if job.get("status") == "queued" and \
+                    job["id"] in self.job_queue.queued_ids():
+                job["detail"] = "Queued (waiting its turn)"
+            elif job.get("status") in {"queued", "running", "downloading"}:
                 job["status"] = "interrupted"
                 job["detail"] = ("Server restarted during processing. "
                                  "Press Resume to continue from checkpoints.")
@@ -857,6 +890,8 @@ class JobManager:
             out["options"] = job.get("options") or {}
         out["chat_messages"] = len(job.get("chat", []))
         out["downloads"] = self._downloads(job)
+        out["queue_position"] = self.job_queue.position(job["id"])
+        out["queued"] = job["id"] in self.job_queue.queued_ids()
         return out
 
     def _downloads(self, job: dict) -> list[dict]:
@@ -865,6 +900,7 @@ class JobManager:
         candidates = [
             ("Telugu book (PDF)", f"{name}.pdf"),
             ("Telugu book (Word)", f"{name}.docx"),
+            ("Telugu book (EPUB)", f"{name}.epub"),
             ("Run report", f"{name}.report.json"),
             ("Quality flags", "quality-flags.json"),
             ("Corrected text", f"{name}.corrected.txt"),
@@ -954,9 +990,189 @@ class JobManager:
         return job
 
     def start(self, job: dict, uploaded_bytes: bytes | None = None) -> None:
-        thread = threading.Thread(
-            target=self._process, args=(job, uploaded_bytes), daemon=True)
-        thread.start()
+        """Queue the job; one heavy job runs at a time, in queue order."""
+        if uploaded_bytes is not None:
+            (self.job_dir(job["id"]) / "input.pdf").write_bytes(uploaded_bytes)
+        job["status"] = "queued"
+        self.job_queue.enqueue(job["id"])
+        self._save(job)
+        self._ensure_queue_worker()
+
+    def _ensure_queue_worker(self) -> None:
+        if self._queue_worker is not None and self._queue_worker.is_alive():
+            return
+        self._queue_worker = threading.Thread(
+            target=self._queue_loop, daemon=True)
+        self._queue_worker.start()
+
+    def _queue_loop(self) -> None:
+        while True:
+            job_id = self.job_queue.next_queued()
+            if not job_id:
+                return
+            job = self.jobs.get(job_id)
+            if job is None:
+                self.job_queue.cancel(job_id)
+                continue
+            if self.job_queue.mark_started(job_id) != job_id:
+                return
+            try:
+                self._process(job, None)
+            finally:
+                self.job_queue.mark_finished(job_id)
+
+    def queue_status(self) -> dict:
+        return {"queued": self.job_queue.queued_ids(),
+                "running": self.job_queue.running_id(),
+                "order": self.job_queue.order()}
+
+    def queue_move(self, job_id: str, direction: int) -> dict:
+        self.job_queue.move(job_id, direction)
+        return self.queue_status()
+
+    def queue_cancel(self, job_id: str) -> dict:
+        if not self.job_queue.cancel(job_id):
+            raise ValueError("Only a queued (not running) job can be "
+                             "removed from the queue")
+        job = self.jobs.get(job_id)
+        if job is not None and job.get("status") == "queued":
+            job["status"] = "interrupted"
+            self.emit(job, "status",
+                      "Removed from queue; Resume to run it later",
+                      stage="queued", progress=job.get("progress", 0))
+        return self.queue_status()
+
+    # -- processed-book helpers: search/glossary/notes/EPUB/audio -------
+    def load_book(self, job: dict):
+        checkpoint = self._checkpoint_dir(job)
+        seg_path = checkpoint / "segmentation.json"
+        if not seg_path.exists():
+            raise ValueError("No processed book yet; process/resume first")
+        segmentation = json.loads(seg_path.read_text(encoding="utf-8"))
+        chapters = [Chapter.from_dict(c)
+                    for c in segmentation.get("chapters") or []]
+        verses = []
+        for segment in segmentation.get("verses") or []:
+            saved_path = checkpoint / "verses" / f"{segment.get('id')}.json"
+            saved = None
+            if saved_path.exists():
+                try:
+                    saved = json.loads(saved_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    saved = None
+            verse = Verse.from_dict(saved or segment)
+            # Scene image checkpoint path for EPUB embedding.
+            img = checkpoint / "images" / f"{verse.id}.png"
+            if img.exists() and not verse.image_path:
+                verse.image_path = str(img)
+            verses.append(verse)
+        cover = checkpoint / "images" / "cover.png"
+        introduction = ""
+        intro_path = checkpoint / "introduction.json"
+        if intro_path.exists():
+            try:
+                introduction = str(json.loads(
+                    intro_path.read_text(encoding="utf-8")).get("text") or "")
+            except (OSError, json.JSONDecodeError, AttributeError):
+                pass
+        return chapters, verses, (str(cover) if cover.exists() else ""), introduction
+
+    def search(self, job: dict, query: str) -> list[dict]:
+        chapters, verses, _cover, _intro = self.load_book(job)
+        notes = NotesStore(self.job_dir(job["id"])).list_notes()
+        return search_book(chapters, query, notes, verses=verses, limit=100)
+
+    def glossary(self, job: dict) -> list[dict]:
+        chapters, verses, _cover, _intro = self.load_book(job)
+        return build_glossary(chapters, verses)
+
+    def make_epub(self, job: dict) -> dict:
+        chapters, verses, cover, introduction = self.load_book(job)
+        options = job.get("options") or {}
+        name = options.get("output_name") or "telugu-book"
+        out = self.job_dir(job["id"]) / "output" / f"{name}.epub"
+        write_epub(chapters, verses, out,
+                   title=job.get("title") or "Telugu Book",
+                   subtitle=options.get("subtitle") or "",
+                   cover_image=cover,
+                   glossary_entries=(build_glossary(chapters, verses)
+                                     if options.get("include_glossary", True)
+                                     else None),
+                   source_note=options.get("source_note") or "",
+                   introduction=introduction,
+                   source_language=options.get("source_language")
+                   or "sanskrit",
+                   show_devanagari=bool(options.get("show_devanagari", True)))
+        self.emit(job, "status", f"EPUB ready: {out.name}",
+                  stage="done", progress=100)
+        return {"name": out.name, "size": out.stat().st_size}
+
+    def audio_status(self, job: dict) -> dict:
+        audio_dir = self.job_dir(job["id"]) / "output" / "audio"
+        files = []
+        if audio_dir.is_dir():
+            for path in sorted(audio_dir.glob("chapter-*.*")):
+                if path.suffix.lower() in {".wav", ".aiff", ".mp3"}:
+                    files.append({"name": path.name,
+                                  "size": path.stat().st_size,
+                                  "url": f"/api/jobs/{job['id']}/audio/"
+                                         f"{path.name}"})
+        return {"tts": tts_status(), "files": files,
+                "generating": job["id"] in self._audio_stop}
+
+    def generate_audio(self, job: dict, force: bool = False) -> None:
+        status = tts_status()
+        if not status.get("available"):
+            raise ValueError(
+                "No local Telugu text-to-speech found. "
+                + str(status.get("setup_hint") or ""))
+        if job["id"] in self._audio_stop:
+            raise ValueError("Audio generation is already running")
+        chapters, verses, _cover, _intro = self.load_book(job)
+        stop = threading.Event()
+        self._audio_stop[job["id"]] = stop
+        def work():
+            try:
+                audio_dir = self.job_dir(job["id"]) / "output" / "audio"
+                audio_dir.mkdir(parents=True, exist_ok=True)
+                by_chapter: dict[int, list] = {}
+                for verse in verses:
+                    by_chapter.setdefault(verse.chapter_index, []).append(verse)
+                done = 0
+                for chapter in chapters:
+                    if stop.is_set():
+                        self.emit(job, "status",
+                                  "Audio generation stopped; finished "
+                                  "chapters are kept", stage="done",
+                                  progress=100)
+                        return
+                    text = build_chapter_text(
+                        chapter, by_chapter.get(chapter.index, []),
+                        source_language=(job.get("options") or {}).get(
+                            "source_language") or "sanskrit")
+                    if not text.strip():
+                        continue
+                    out = audio_dir / f"chapter-{chapter.index:02d}.wav"
+                    synthesize_chapter(text, out, force=force)
+                    done += 1
+                    self.emit(job, "status",
+                              f"Audio chapter {done}/{len(chapters)} ready: "
+                              f"{out.name}", stage="done", progress=100)
+                self.emit(job, "done",
+                          f"Audio narration ready ({done} chapter(s))",
+                          stage="done", progress=100)
+            except Exception as exc:
+                self.emit(job, "error", f"Audio failed: {exc}",
+                          stage="done", progress=100)
+            finally:
+                self._audio_stop.pop(job["id"], None)
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop_audio(self, job: dict) -> None:
+        event = self._audio_stop.get(job["id"])
+        if event is None:
+            raise ValueError("Audio generation is not running")
+        event.set()
 
     def _switch_model(self, job: dict, model: str | None) -> str:
         """Switch model for unfinished work, keeping completed checkpoints."""
@@ -1323,11 +1539,28 @@ class JobManager:
                                 and str(saved.get("text") or "").strip())
                         except (OSError, json.JSONDecodeError):
                             checkpoint_usable = False
+                    crawl = bool((job.get("options") or {}).get(
+                        "website_crawl"))
+                    if crawl and extraction_path.exists():
+                        try:
+                            saved_crawl = json.loads(
+                                extraction_path.read_text(encoding="utf-8"))
+                            if saved_crawl.get("crawl_failures"):
+                                checkpoint_usable = False
+                        except (OSError, json.JSONDecodeError):
+                            checkpoint_usable = False
                     if checkpoint_usable:
                         self.emit(job, "progress",
                                   "Website extraction reused from "
                                   "checkpoint (page not fetched again)",
                                   stage="download", progress=8)
+                    elif crawl:
+                        # Pipeline crawls chapters with per-chapter
+                        # checkpoints; Resume refetches only missing.
+                        self.emit(job, "progress",
+                                  "Multi-chapter website: crawling "
+                                  "same-site chapter links into one book",
+                                  stage="download", progress=2)
                     else:
                         if extraction_path.exists():
                             self.emit(
@@ -1706,13 +1939,16 @@ def access_urls(port: int) -> dict[str, list[str]]:
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Telugu Book — access code</title>
-<style>body{font-family:system-ui,sans-serif;margin:40px auto;max-width:360px;
-padding:0 20px}input{width:100%;padding:12px;font-size:18px;text-align:center;
+<style>body{font-family:system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;
+background:radial-gradient(700px 400px at 20% 0%,rgba(91,61,240,.45),transparent),linear-gradient(150deg,#101d4d,#3157d5 60%,#5b3df0);color:#17203a}
+.card{background:#fff;border-radius:24px;padding:30px;width:min(400px,100%);box-shadow:0 24px 60px rgba(0,0,0,.35)}
+h1{margin:.2rem 0;color:#101d4d}
+input{width:100%;padding:13px;font-size:18px;text-align:center;border:1.5px solid #d7deee;border-radius:12px;
 letter-spacing:2px;text-transform:uppercase;box-sizing:border-box}
-button{width:100%;padding:12px;margin-top:12px;font-size:16px;cursor:pointer}
+button{width:100%;padding:13px;margin-top:12px;font-size:16px;cursor:pointer;border:0;border-radius:12px;font-weight:800;color:#101d4d;background:linear-gradient(145deg,#ecd27a,#c9a227)}
 .bad{color:#b3261e}
-</style></head>
-<h2>Telugu Book</h2>
+</style></head><body><div class="card">
+<h1>Telugu Book</h1>
 <p>Enter the access code shown in Settings &amp; Access in the Web UI
 on the Mac.</p>
 __ERROR__
@@ -1722,7 +1958,7 @@ __ERROR__
 <button type="submit">Open</button></form>
 <p>Use only on the same Wi-Fi or your family's private Tailscale network.
 Do not share this code publicly.</p>
-</body></html>"""
+</div></body></html>"""
 
 
 class WebApp:
@@ -1735,6 +1971,19 @@ class WebApp:
         # client IP -> {"failures": int, "locked_until": monotonic seconds}
         self._login_failures: dict[str, dict[str, float]] = {}
         self._access_code = self._load_or_create_code()
+        # Family roles: existing single code = editor (full control);
+        # optional viewer code (hashed) = view/download/chat only.
+        # Localhost is always admin. Legacy plaintext editor code file
+        # is kept so the code Sarat already shared keeps working and
+        # stays visible in Settings on the Mac.
+        self.role_store = RoleStore(
+            self.manager.data_dir, migrate_legacy=False)
+        try:
+            if self.role_store.verify_code(self._access_code) != "editor":
+                self.role_store.set_code("editor", self._access_code)
+        except Exception:
+            pass
+        self._secret = self._load_or_create_secret()
 
     # -- access code -------------------------------------------------------
     @property
@@ -1767,10 +2016,73 @@ class WebApp:
         with self._code_lock:
             return self._access_code
 
-    def regenerate_code(self) -> str:
+    def regenerate_code(self, role: str = "editor") -> str:
+        role = (role or "editor").strip().lower()
+        if role == "viewer":
+            return self.role_store.regenerate_code("viewer")
+        if role != "editor":
+            raise ValueError("Role must be viewer or editor")
         with self._code_lock:
             self._access_code = self._save_code(_new_access_code())
+            self.role_store.set_code("editor", self._access_code)
             return self._access_code
+
+    def _load_or_create_secret(self) -> str:
+        path = self.manager.data_dir / "server-secret.json"
+        try:
+            secret = json.loads(path.read_text(encoding="utf-8"))["secret"]
+            if isinstance(secret, str) and len(secret) >= 32:
+                return secret
+        except Exception:
+            pass
+        secret = secrets.token_hex(32)
+        self.manager.data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"secret": secret}), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(path)
+        return secret
+
+    def role_for_code(self, supplied: str) -> str | None:
+        if self.check_code(supplied):
+            return "editor"
+        return self.role_store.verify_code(supplied or "")
+
+    def cookie_for_role(self, role: str) -> str:
+        fingerprint = ""
+        try:
+            fingerprint = self.role_store.code_fingerprint(role) or ""
+        except Exception:
+            pass
+        token = hmac.new(self._secret.encode(),
+                         f"{role}:{fingerprint}".encode(),
+                         hashlib.sha256).hexdigest()
+        return f"{role}.{token}"
+
+    def role_for(self, client_ip: str,
+                 cookie_header: str | None) -> str | None:
+        if _is_loopback(client_ip):
+            return "admin"
+        value = ""
+        for part in (cookie_header or "").split(";"):
+            name, _, val = part.strip().partition("=")
+            if name == ACCESS_COOKIE:
+                value = val
+        if not value:
+            return None
+        if "." in value:
+            role, _, _token = value.partition(".")
+            if role in {"viewer", "editor"} and hmac.compare_digest(
+                    value, self.cookie_for_role(role)):
+                return role
+            return None
+        # Legacy cookie from before roles: editor.
+        if hmac.compare_digest(value, _cookie_token(self.access_code)):
+            return "editor"
+        return None
 
     def check_code(self, supplied: str) -> bool:
         supplied = re.sub(r"[^A-Za-z0-9]", "", supplied or "").upper()
@@ -1821,16 +2133,7 @@ class WebApp:
             self._login_failures.pop(client_ip, None)
 
     def authorized(self, client_ip: str, cookie_header: str | None) -> bool:
-        if _is_loopback(client_ip):
-            return True
-        token = ""
-        for part in (cookie_header or "").split(";"):
-            name, _, value = part.strip().partition("=")
-            if name == ACCESS_COOKIE:
-                token = value
-        return bool(token) and hmac.compare_digest(
-            token, _cookie_token(self.access_code))
-
+        return self.role_for(client_ip, cookie_header) is not None
 
     def handler_class(self):
         manager = self.manager
@@ -1875,6 +2178,20 @@ class WebApp:
             def is_authorized(self) -> bool:
                 return app.authorized(self.client_ip,
                                       self.headers.get("Cookie"))
+
+            @property
+            def role(self) -> str | None:
+                return app.role_for(self.client_ip,
+                                    self.headers.get("Cookie"))
+
+            def require_role(self, action: str) -> bool:
+                if role_can(self.role or "", action):
+                    return True
+                self.send_json(
+                    {"error": "View-only access: this action needs the "
+                              "editor code (ask on the Mac in Settings "
+                              "& Access)"}, 403)
+                return False
 
             def send_login(self, status=200, error="", retry_after=None):
                 body = LOGIN_HTML.replace(
@@ -1938,6 +2255,9 @@ class WebApp:
                     if path == "/api/access":
                         port = self.server.server_address[1]
                         payload = {"local": self.is_local,
+                                   "role": self.role,
+                                   "viewer_code_set": app.role_store.has_code(
+                                       "viewer"),
                                    **access_urls(port)}
                         if self.is_local:  # code only ever shown on the Mac
                             payload["code"] = app.access_code
@@ -2010,6 +2330,57 @@ class WebApp:
                         job = self.job_or_404(match.group(1))
                         if job:
                             self.send_json({"images": manager.images(job)})
+                    elif path == "/api/queue":
+                        self.send_json(manager.queue_status())
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/search", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            query = (urllib.parse.parse_qs(parsed.query)
+                                     .get("q") or [""])[0]
+                            self.send_json(
+                                {"results": manager.search(job, query)})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/glossary", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            self.send_json(
+                                {"glossary": manager.glossary(job)})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/notes", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            store = NotesStore(manager.job_dir(job["id"]))
+                            self.send_json({"notes": store.list_notes()})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/audio", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            self.send_json(manager.audio_status(job))
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/audio/([^/]+)", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            name = Path(urllib.parse.unquote(
+                                match.group(2))).name
+                            audio_path = (manager.job_dir(job["id"])
+                                          / "output" / "audio" / name)
+                            if not audio_path.is_file() or \
+                                    audio_path.suffix.lower() not in {
+                                        ".wav", ".aiff", ".mp3"}:
+                                self.send_json(
+                                    {"error": "Audio not available"}, 404)
+                            else:
+                                body = audio_path.read_bytes()
+                                self.send_response(200)
+                                self.send_header(
+                                    "Content-Type",
+                                    mimetypes.guess_type(name)[0]
+                                    or "audio/wav")
+                                self.send_header("Content-Length",
+                                                 str(len(body)))
+                                self.end_headers()
+                                self.wfile.write(body)
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/download/([^/]+)", path):
                         job = self.job_or_404(match.group(1))
@@ -2080,7 +2451,8 @@ class WebApp:
                             self.client_ip)
                         if remaining:
                             self.send_login_lockout(remaining)
-                        elif app.check_code((form.get("code") or [""])[0]):
+                        elif (login_role := app.role_for_code(
+                                (form.get("code") or [""])[0])):
                             app.clear_login_failures(self.client_ip)
                             forwarded_proto = (
                                 self.headers.get("X-Forwarded-Proto") or ""
@@ -2092,7 +2464,7 @@ class WebApp:
                             self.send_header(
                                 "Set-Cookie",
                                 f"{ACCESS_COOKIE}="
-                                f"{_cookie_token(app.access_code)}; "
+                                f"{app.cookie_for_role(login_role)}; "
                                 "Path=/; HttpOnly; SameSite=Lax; "
                                 f"Max-Age=2592000{secure}")
                             self.end_headers()
@@ -2114,8 +2486,155 @@ class WebApp:
                         if not self.is_local:
                             self.send_json({"error": "Only on the Mac"}, 403)
                             return
-                        self.send_json({"code": app.regenerate_code()})
+                        payload = {}
+                        try:
+                            payload = json.loads(self.read_body() or b"{}")
+                        except Exception:
+                            payload = {}
+                        role = str(payload.get("role") or "editor")
+                        self.send_json({"code": app.regenerate_code(role),
+                                        "role": role})
+                    elif path == "/api/precheck/website":
+                        if not self.require_role("create"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        url = str(payload.get("url") or "").strip()
+                        if not url:
+                            raise ValueError("Paste a website URL first")
+                        assert_public_url(url)
+                        crawl = bool(payload.get("website_crawl"))
+                        max_chapters = _int_from(
+                            payload.get("website_max_chapters", 60),
+                            "Maximum website chapters", 1, 500)
+                        if crawl:
+                            preview = preview_website_chapters(
+                                url, max_chapters=max_chapters)
+                            chapters = preview.get("chapters") or []
+                            analysis = analyze_website_blocks(
+                                [], chapters=[{"heading": c.get("title"),
+                                               "paragraphs": []}
+                                              for c in chapters])
+                            analysis["chapters_preview"] = chapters
+                            analysis["warnings"] = list(
+                                analysis.get("warnings") or []) + list(
+                                preview.get("warnings") or [])
+                        else:
+                            fetched = fetch_website(url)
+                            data = extract_readable(
+                                fetched["html"], fetched["final_url"])
+                            analysis = analyze_website_blocks(
+                                data.get("blocks") or [])
+                            analysis["title"] = data.get("title")
+                        units = analysis.get("estimated_units") or 0
+                        analysis["time_estimate"] = estimate_time(
+                            units, model=payload.get("model"),
+                            workers=_workers_from(payload.get("workers", 4)))
+                        self.send_json({"precheck": analysis})
+                    elif path == "/api/precheck/pdf":
+                        if not self.require_role("create"):
+                            return
+                        content_type = self.headers.get("Content-Type", "")
+                        body = self.read_body()
+                        if not content_type.startswith("multipart/form-data"):
+                            raise ValueError("Choose a PDF file first")
+                        fields, files = parse_multipart(body, content_type)
+                        if "pdf" not in files:
+                            raise ValueError("Choose a PDF file first")
+                        _filename, data = files["pdf"]
+                        if not data.startswith(b"%PDF-"):
+                            raise ValueError("Selected file is not a PDF")
+                        import tempfile as _tempfile
+                        with _tempfile.NamedTemporaryFile(
+                                suffix=".pdf", delete=False) as tmp:
+                            tmp.write(data)
+                            tmp_path = Path(tmp.name)
+                        try:
+                            analysis = analyze_pdf(
+                                tmp_path, pages=fields.get("pages") or None)
+                        finally:
+                            tmp_path.unlink(missing_ok=True)
+                        units = analysis.get("estimated_units") or 0
+                        analysis["time_estimate"] = estimate_time(
+                            units, model=fields.get("model"),
+                            workers=_workers_from(fields.get("workers", 4)))
+                        self.send_json({"precheck": analysis})
+                    elif match := re.fullmatch(
+                            r"/api/queue/([a-f0-9]{12})/(move|cancel)", path):
+                        if not self.require_role("queue"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        if match.group(2) == "move":
+                            result = manager.queue_move(
+                                match.group(1),
+                                int(payload.get("direction") or -1))
+                        else:
+                            result = manager.queue_cancel(match.group(1))
+                        self.send_json(result)
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/epub", path):
+                        if not self.require_role("regenerate"):
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            self.send_json({"epub": manager.make_epub(job)})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/audio/generate", path):
+                        if not self.require_role("regenerate"):
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            manager.generate_audio(
+                                job, force=bool(payload.get("force")))
+                            self.send_json(manager.audio_status(job))
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/audio/stop", path):
+                        if not self.require_role("stop"):
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            manager.stop_audio(job)
+                            self.send_json({"stopping": True})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/notes", path):
+                        if not self.require_role("notes-write"):
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            store = NotesStore(manager.job_dir(job["id"]))
+                            action = str(payload.get("action") or "add")
+                            if action == "add":
+                                note = store.add_note(
+                                    str(payload.get("verse_id") or ""),
+                                    str(payload.get("text") or ""),
+                                    author=str(payload.get("author")
+                                               or "Family"),
+                                    bookmark=bool(payload.get("bookmark")))
+                                self.send_json({"note": note})
+                            elif action == "bookmark":
+                                note = store.set_bookmark(
+                                    str(payload.get("verse_id") or ""),
+                                    bool(payload.get("bookmark", True)),
+                                    author=str(payload.get("author")
+                                               or "Family"))
+                                self.send_json({"note": note})
+                            elif action == "update":
+                                note = store.update_note(
+                                    str(payload.get("id") or ""),
+                                    text=payload.get("text"),
+                                    author=payload.get("author"),
+                                    bookmark=payload.get("bookmark"))
+                                self.send_json({"note": note})
+                            elif action == "delete":
+                                deleted = store.delete_note(
+                                    str(payload.get("id") or ""))
+                                self.send_json({"deleted": deleted})
+                            else:
+                                raise ValueError("Unknown notes action")
                     elif path == "/api/jobs":
+                        if not self.require_role("create"):
+                            return
                         self.create_job()
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/chat", path):
                         job = self.job_or_404(match.group(1))
@@ -2124,6 +2643,8 @@ class WebApp:
                             result = manager.chat(job, payload.get("question", ""))
                             self.send_json(result)
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/review", path):
+                        if not self.require_role("edit"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             if job["status"] in {"queued", "running", "downloading"}:
@@ -2134,6 +2655,8 @@ class WebApp:
                                 str(payload.get("verse_id") or ""), payload)
                             self.send_json({"saved": True, "edit": edit})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/add-pages", path):
+                        if not self.require_role("start"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2144,6 +2667,8 @@ class WebApp:
                                 options=payload.get("options") or payload)
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
+                        if not self.require_role("resume"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2156,6 +2681,8 @@ class WebApp:
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/regenerate-images",
                             path):
+                        if not self.require_role("regenerate"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2167,6 +2694,8 @@ class WebApp:
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/regenerate-bhavam",
                             path):
+                        if not self.require_role("regenerate"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2177,15 +2706,20 @@ class WebApp:
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/stop", path):
+                        if not self.require_role("stop"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             manager.stop(job)
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/delete", path):
+                        if not self.require_role("delete"):
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             if job["status"] in {"queued", "running", "downloading"}:
                                 raise ValueError("Cannot delete a running job")
+                            manager.job_queue.cancel(job["id"])
                             manager.jobs.pop(job["id"], None)
                             shutil.rmtree(manager.job_dir(job["id"]),
                                           ignore_errors=True)
@@ -2356,238 +2890,347 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
 
 INDEX_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Telugu Book — Local Web UI + Chatbot</title>
 <style>
-:root{color-scheme:light;--navy:#10233f;--navy2:#1c3d6e;--navy3:#2a5298;--gold:#c9a227;--gold2:#ecd27a;--goldsoft:#fdf6dd;
---bg:#f5f2ea;--card:#fffdf8;--ink:#1b2637;--muted:#6b7689;--line:#e6e0d2;--line2:#d8d2c2;--bad:#b3261e;--ok:#177245;--warn:#9a6a00;
---radius:18px;--radius-s:12px;--shadow:0 1px 2px rgba(16,35,63,.05),0 10px 30px -12px rgba(16,35,63,.16);
---shadow-lift:0 2px 4px rgba(16,35,63,.06),0 18px 40px -14px rgba(16,35,63,.25)}
+:root{color-scheme:light;
+--navy:#101d4d;--navy2:#1b2f73;--blue:#3157d5;--violet:#5b3df0;--gold:#c9a227;--gold2:#ecd27a;--goldsoft:#fdf6dd;
+--bg:#eef2ff;--card:#ffffff;--ink:#17203a;--muted:#66708c;--line:#e3e8f5;--line2:#d7deee;
+--bad:#b3261e;--ok:#128a52;--warn:#92600a;
+--r:20px;--r-s:12px;--shadow:0 6px 22px rgba(20,35,90,.08);--shadow-lift:0 14px 34px -12px rgba(20,35,90,.28)}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans Telugu","Noto Sans",sans-serif;background:radial-gradient(1100px 500px at 85% -10%,#efe3bd33,transparent 60%),var(--bg);color:var(--ink);line-height:1.55;font-size:15.5px;-webkit-font-smoothing:antialiased}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Telugu","Noto Sans",sans-serif;
+background:linear-gradient(180deg,#e7edff,#f7f8fc 260px);color:var(--ink);line-height:1.55;font-size:15.5px;-webkit-font-smoothing:antialiased}
 h1,h2,h3{letter-spacing:-.01em}button,input,select,textarea{font:inherit}
 ::selection{background:var(--gold2)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:22px;margin-bottom:16px;box-shadow:var(--shadow)}
-h2{font-size:18px;margin:0 0 8px;color:var(--navy);font-weight:750}
-.step{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,var(--gold),var(--gold2));color:var(--navy);font-size:13px;font-weight:800;margin-right:9px;vertical-align:-6px;box-shadow:0 3px 8px -2px rgba(201,162,39,.7)}
-.stephead{font-weight:750;color:var(--navy);margin:22px 0 6px;font-size:15.5px;display:flex;align-items:center}
-.stephead:first-of-type{margin-top:10px}
-label{display:block;font-size:12.5px;font-weight:650;letter-spacing:.02em;color:#4a5872;margin:14px 0 6px}
-input,select,textarea{width:100%;padding:11px 13px;border:1.5px solid var(--line2);border-radius:var(--radius-s);background:#fff;color:var(--ink);min-height:44px;transition:border-color .15s,box-shadow .15s}
-input::placeholder,textarea::placeholder{color:#a3abbc}
-input:hover,select:hover,textarea:hover{border-color:#c4bda6}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--gold);box-shadow:0 0 0 3px rgba(201,162,39,.22)}
-input[type=file]{padding:9px 12px;background:#fbf9f2}
-input:disabled,select:disabled,textarea:disabled{background:#f1eee4;color:var(--muted)}
-button{background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff;border:0;border-radius:var(--radius-s);padding:11px 18px;font-weight:700;cursor:pointer;min-height:44px;box-shadow:0 6px 16px -8px rgba(16,35,63,.65);transition:transform .12s,box-shadow .12s,filter .12s}
-button:hover{filter:brightness(1.14);transform:translateY(-1px)}button:active{transform:translateY(0)}
-button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid rgba(201,162,39,.55);outline-offset:2px}
-button.secondary{background:#fff;color:var(--navy);border:1.5px solid #c3cddd;box-shadow:none}
-button.secondary:hover{border-color:var(--navy2);background:#f4f7fc;filter:none}
-button:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
-#process{width:100%;background:linear-gradient(135deg,#b98f14,var(--gold) 45%,var(--gold2));color:var(--navy);font-size:17px;font-weight:800;padding:15px;margin-top:18px;border-radius:14px;box-shadow:0 12px 26px -10px rgba(201,162,39,.85)}
-.row{display:flex;gap:12px;align-items:end}.row>*{flex:1;min-width:0}
-.check{display:flex;gap:10px;align-items:center;margin-top:13px;color:var(--ink);font-size:14px;font-weight:550;cursor:pointer}
-.check input{width:19px;height:19px;min-height:0;accent-color:var(--navy2);flex:0 0 auto;cursor:pointer}
-.tabs{display:flex;gap:6px;background:#ece8db;border-radius:14px;padding:5px;margin:12px 0}
-.tabs button{flex:1;background:transparent;color:var(--muted);border:0;padding:10px 6px;min-height:40px;box-shadow:none}
-.tabs button:hover{transform:none;color:var(--navy)}
-.tabs button.active{background:#fff;color:var(--navy);box-shadow:0 2px 8px rgba(16,35,63,.14)}
-.bar{height:13px;background:#e9e4d4;border-radius:99px;overflow:hidden;flex:1;box-shadow:inset 0 1px 3px rgba(16,35,63,.12)}
-.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--navy2),var(--navy3) 55%,var(--gold));transition:width .45s ease}
-.minibar{height:6px;background:#e9e4d4;border-radius:99px;overflow:hidden;margin-top:9px}
-.minibar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--navy2),var(--gold))}
-.stages{display:flex;flex-wrap:wrap;gap:7px;margin:14px 0}
-.stage{border:1px solid var(--line);border-radius:99px;padding:5px 12px;font-size:12px;font-weight:600;color:var(--muted);background:#fbf9f2}
-.stage.active{border-color:var(--gold);color:var(--navy);font-weight:800;background:var(--goldsoft);box-shadow:0 0 0 3px rgba(201,162,39,.16)}
-.stage.done{border-color:#bfe3cf;color:var(--ok);background:#f0faf4}
-#log{overflow:auto;background:linear-gradient(180deg,#0d1c33,#0a1628);color:#dbe7fa;border:1px solid #1d3357;border-radius:14px;padding:16px 18px;font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;box-shadow:inset 0 2px 14px rgba(0,0,0,.35)}
-.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:12px}
-.jobgrid .empty{grid-column:1/-1}
-.job{border:1.5px solid var(--line);border-radius:14px;padding:13px 15px;cursor:pointer;background:#fff;transition:border-color .15s,box-shadow .15s,transform .12s;min-width:0}
-.job:hover{border-color:var(--gold);box-shadow:var(--shadow);transform:translateY(-1px)}
-.job.selected{border-color:var(--gold);background:linear-gradient(180deg,#fdf8e7,#fbf3d9);box-shadow:inset 4px 0 0 var(--gold),0 0 0 1px var(--gold),var(--shadow)}
-.jobhead{display:flex;align-items:center;gap:9px}
-.jobtitle{flex:1;min-width:0;color:var(--navy);font-size:15.5px;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.jobpct{flex:0 0 auto;font-weight:800;color:var(--navy);font-size:13px;min-width:40px;text-align:right}
-.jobmeta{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.chip{display:inline-flex;align-items:center;max-width:100%;background:#f0ecdd;color:#5b6577;border:1px solid #e6dfc9;border-radius:99px;padding:2px 9px;font-size:11.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.chip.model{max-width:190px;background:#e9eef7;border-color:#d5deee;color:var(--navy2)}
-.jobbar{display:flex;align-items:center;gap:10px;margin-top:11px}
-.jobbar .minibar{flex:1;margin-top:0}
-.jobtools{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:14px}
-.jobtools input[type=search]{flex:1 1 220px;margin:0}
-.filterchips{display:flex;flex-wrap:wrap;gap:6px}
-.filterchip{background:#fff;color:var(--muted);border:1.5px solid var(--line2);border-radius:99px;padding:6px 13px;font-size:12.5px;font-weight:700;box-shadow:none}
-.filterchip:hover{border-color:var(--gold);color:var(--navy);transform:none;filter:none}
-.filterchip.active{background:linear-gradient(145deg,var(--gold2),var(--gold));border-color:var(--gold);color:var(--navy)}
-.filterchip .fcount{opacity:.65;font-weight:800;margin-left:4px}
-.badge{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:2px 11px;font-size:11.5px;font-weight:750;letter-spacing:.02em;text-transform:capitalize}
-.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-.badge.running,.badge.queued,.badge.downloading{background:#e3ecfd;color:var(--navy2)}
-.badge.running::before{animation:pulse 1.2s ease-in-out infinite}
-.badge.done{background:#e2f4e9;color:var(--ok)}.badge.failed,.badge.error{background:#fde8e6;color:var(--bad)}.badge.interrupted{background:#fdf0d3;color:#92600a}
-.badge.idle{background:#efece2;color:var(--muted)}
-@keyframes pulse{50%{opacity:.25}}
-.muted{color:var(--muted);font-size:13.5px}.bad{color:var(--bad)}.ok{color:var(--ok)}
-.empty{border:1.5px dashed var(--line2);border-radius:14px;padding:26px 18px;text-align:center;color:var(--muted);background:#fbf9f2}
-#chat{overflow:auto;display:flex;flex-direction:column;gap:12px;padding:6px 2px}
-.msg{padding:12px 15px;border-radius:16px;max-width:90%;white-space:pre-wrap;line-height:1.6;box-shadow:0 2px 8px -4px rgba(16,35,63,.18)}
-.msg.user{align-self:flex-end;background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff;border-bottom-right-radius:5px}
-.msg.assistant{align-self:flex-start;background:#fff;border:1px solid var(--line);border-bottom-left-radius:5px}
-.sources{font-size:12px;color:var(--muted);margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}
-a{color:var(--navy2);font-weight:650}
-details{border-top:1px solid var(--line);padding:10px 0}summary{cursor:pointer;font-weight:700;color:var(--navy);padding:2px 0}
-details.advanced,details.compact{border:1px solid var(--line);border-radius:14px;padding:12px 16px;margin-top:16px;background:#fcfaf3}
-details.advanced h3{font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:20px 0 2px;color:var(--navy2)}
-details.compact{margin:0 0 14px;background:var(--card);box-shadow:var(--shadow)}
-details.review-card{border:1px solid var(--line);border-radius:14px;padding:12px 16px;margin:10px 0;background:#fff;transition:border-color .15s,box-shadow .15s}
-details.review-card:hover{border-color:var(--gold);box-shadow:var(--shadow)}
-details.review-card[open]{border-color:#c3cddd;box-shadow:var(--shadow)}
-.verse{white-space:pre-wrap;line-height:1.7}
-.pill{display:inline-block;background:#e9eef7;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:700;color:var(--navy);margin-right:6px}
-#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:12px}
-#downloads a{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px;text-decoration:none;color:var(--navy);box-shadow:var(--shadow);transition:border-color .15s,transform .12s}
-#downloads a:hover{border-color:var(--gold);transform:translateY(-1px)}
-#downloads .dlsize{margin-left:auto;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap}
-.panel[hidden]{display:none}
+[hidden]{display:none!important}
+/* ---------- app shell ---------- */
 .app{min-height:100vh}
-.sidebar{position:fixed;inset:0 auto 0 0;width:262px;background:linear-gradient(185deg,#16294b,var(--navy) 45%,#0a1830);color:#fff;display:flex;flex-direction:column;padding:22px 14px 16px;z-index:40;transition:width .2s,transform .25s;box-shadow:6px 0 30px -18px rgba(10,24,48,.8)}
-.brand{display:flex;gap:13px;align-items:center;padding:2px 8px 20px;border-bottom:1px solid rgba(255,255,255,.13);margin-bottom:16px}
-.brandmark{width:50px;height:50px;flex:0 0 auto;border-radius:15px;background:linear-gradient(145deg,var(--gold2),var(--gold) 60%,#a87f10);color:var(--navy);display:flex;align-items:center;justify-content:center;box-shadow:0 10px 22px -8px rgba(201,162,39,.9),inset 0 1px 0 rgba(255,255,255,.55)}
-.brand h1{margin:0;font-size:22px;font-weight:800}.brand .gold{color:var(--gold2)}
-.brandsub{color:#a9bddd;font-size:11.5px;margin-top:3px;letter-spacing:.05em;text-transform:uppercase;font-weight:650}
-.menu{display:flex;flex-direction:column;gap:4px}
-.navitem{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:transparent;color:#c9d6ee;border:0;border-radius:12px;padding:11px 12px;font-weight:600;box-shadow:none;position:relative}
-.navitem:hover{background:rgba(255,255,255,.08);color:#fff;transform:none;filter:none}
-.navitem.active{background:linear-gradient(135deg,rgba(201,162,39,.28),rgba(201,162,39,.14));color:#ffe9a8;box-shadow:inset 3px 0 0 var(--gold)}
-.navicon{width:24px;height:24px;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:15px;border-radius:8px;background:rgba(255,255,255,.08)}
+.sidebar{position:fixed;inset:0 auto 0 0;width:258px;z-index:40;display:flex;flex-direction:column;
+background:linear-gradient(180deg,#101d4d,#1b2f73 70%,#243a86);color:#fff;padding:22px 16px 16px;
+box-shadow:8px 0 34px -20px rgba(16,29,77,.75);transition:width .2s,transform .25s}
+.brand{display:flex;gap:13px;align-items:center;padding:2px 6px 20px;border-bottom:1px solid rgba(255,255,255,.14);margin-bottom:18px}
+.brandmark{width:50px;height:50px;flex:0 0 auto;border-radius:15px;display:flex;align-items:center;justify-content:center;
+background:linear-gradient(145deg,var(--gold2),var(--gold) 60%,#a87f10);color:var(--navy);
+box-shadow:0 10px 22px -8px rgba(201,162,39,.9),inset 0 1px 0 rgba(255,255,255,.55)}
+.brand h1{margin:0;font-size:22px;font-weight:800;line-height:1.1}.brand .gold{color:var(--gold2)}
+.brandsub{color:#b9c6f5;font-size:11px;margin-top:4px;letter-spacing:.07em;text-transform:uppercase;font-weight:700}
+.menu{display:flex;flex-direction:column;gap:5px}
+.navitem{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:transparent;color:#dbe4ff;
+border:0;border-radius:13px;padding:11px 13px;font-weight:600;min-height:47px;cursor:pointer;transition:background .15s,color .15s}
+.navitem:hover{background:#26397e;color:#fff}
+.navitem.active{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;box-shadow:0 8px 18px -8px rgba(0,0,0,.55)}
+.navicon{width:26px;height:26px;flex:0 0 auto;display:flex;align-items:center;justify-content:center;border-radius:8px;background:rgba(255,255,255,.09)}
+.navicon svg,.bicon svg,.srcicon svg,.staticon svg{width:17px;height:17px}
 .navitem.active .navicon{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
-.sidefoot{margin-top:auto;color:#8fa3c6;font-size:12px;line-height:1.65;padding:14px 10px 2px;border-top:1px solid rgba(255,255,255,.13)}
-.content{margin-left:262px;transition:margin .2s;min-height:100vh}
-.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;background:rgba(245,242,234,.88);backdrop-filter:blur(10px);padding:13px 26px;border-bottom:1px solid var(--line)}
+.sidefoot{margin-top:auto;color:#a9bddd;font-size:12px;line-height:1.65;padding:16px 8px 2px;border-top:1px solid rgba(255,255,255,.14)}
+.sidehealth{display:flex;align-items:center;gap:8px;color:#dbe4ff;font-weight:650;margin-bottom:5px}
+.sidehealth::before{content:"";width:9px;height:9px;border-radius:50%;background:#43d68a;box-shadow:0 0 0 4px rgba(67,214,138,.18);flex:0 0 auto}
+.sidehealth.bad::before{background:#ff8a80;box-shadow:0 0 0 4px rgba(255,138,128,.18)}
+.content{margin-left:258px;min-height:100vh;transition:margin .2s}
+.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:14px;
+background:rgba(238,242,255,.92);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+padding:13px 28px;border-bottom:1px solid var(--line)}
 #menuToggle{background:#fff;color:var(--navy);border:1.5px solid var(--line2);width:44px;padding:9px 0;font-size:17px;box-shadow:none;flex:0 0 auto}
-#pageTitle{font-size:21px;font-weight:800;color:var(--navy);line-height:1.15}
-.topsub{color:var(--muted);font-size:12.5px;margin-top:1px}
-#topJobPill{margin-left:auto;display:none;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-radius:99px;padding:6px 14px 6px 10px;font-size:12.5px;font-weight:650;color:var(--navy);box-shadow:var(--shadow);max-width:46vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-main{display:block;max-width:1160px;margin:0 auto;padding:26px 26px 44px}
-.view[hidden]{display:none}.view.narrow{max-width:800px;margin:0 auto}
-.viewhead{margin:0 0 16px}.viewhead p{margin:0;font-size:14.5px}
-.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:16px}
-.stat{position:relative;overflow:hidden;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:20px;transition:transform .12s,box-shadow .12s}
-.stat:hover{transform:translateY(-2px);box-shadow:var(--shadow-lift)}
-.stat::before{content:"";position:absolute;inset:0 auto 0 0;width:5px;background:linear-gradient(180deg,var(--navy2),var(--gold))}
-.stat .staticon{position:absolute;top:14px;right:16px;width:38px;height:38px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:17px;background:#eef2f9;color:var(--navy2)}
-.stat span{display:block;font-size:36px;font-weight:850;color:var(--navy);line-height:1}
-.stat label{margin:8px 0 0;font-size:12.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
-.helpsteps{line-height:1.8;padding-left:22px;margin:8px 0}
-#log{height:calc(100vh - 300px);min-height:340px}
-#chat{height:calc(100vh - 445px);min-height:280px}
+#pageTitle{font-size:22px;font-weight:800;color:var(--navy);line-height:1.15}
+.topsub{color:var(--muted);font-size:12.5px;margin-top:2px}
+#topJobPill{margin-left:auto;display:none;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);
+border-radius:99px;padding:6px 15px 6px 9px;font-size:12.5px;font-weight:650;color:var(--navy);box-shadow:var(--shadow);
+max-width:38vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topnew{margin-left:0;flex:0 0 auto}
+#topJobPill + .topnew{margin-left:0}
+main{display:block;max-width:1180px;margin:0 auto;padding:26px 28px 48px;width:100%}
+.view[hidden]{display:none}.view{animation:fade .18s ease}.view.narrow{max-width:860px;margin:0 auto}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
 .scrim{display:none}
-body.nav-collapsed .sidebar{width:82px}body.nav-collapsed .content{margin-left:82px}
+body.nav-collapsed .sidebar{width:84px}body.nav-collapsed .content{margin-left:84px}
 body.nav-collapsed .brandtext,body.nav-collapsed .navlabel,body.nav-collapsed .sidefoot{display:none}
-body.nav-collapsed .navitem{justify-content:center;padding:11px 0}body.nav-collapsed .brand{justify-content:center;padding-left:0;padding-right:0}
-@media(max-width:900px){.sidebar{transform:translateX(-106%);width:272px;box-shadow:0 0 50px rgba(0,0,0,.4)}
-body.nav-open .sidebar{transform:none}.content{margin-left:0!important}
-body.nav-open .scrim{display:block;position:fixed;inset:0;background:rgba(10,20,40,.5);z-index:35;backdrop-filter:blur(2px)}
-main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-columns:repeat(2,1fr);gap:11px}
-.card{padding:17px}#topJobPill{display:none!important}.row{flex-wrap:wrap}.row>*{flex:1 1 140px}
-#log{height:calc(100vh - 300px);min-height:300px}#chat{height:320px}.msg{max-width:94%}
-.bottomnav{display:flex!important}}
-.bottomnav{display:none;position:fixed;left:10px;right:10px;bottom:10px;z-index:45;background:rgba(16,35,63,.96);backdrop-filter:blur(10px);border-radius:20px;padding:7px;box-shadow:0 18px 40px -12px rgba(10,24,48,.65)}
-.bottomnav button{flex:1;background:transparent;color:#c9d6ee;border:0;box-shadow:none;border-radius:14px;padding:8px 2px;min-height:52px;font-size:10.5px;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:3px}
-.bottomnav button .bicon{font-size:17px;line-height:1}
-.bottomnav button:hover{transform:none;filter:none;color:#fff}
-.bottomnav button.active{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
-
-.hero{background:linear-gradient(135deg,#10233f,#1d3a68 60%,#7a5c08);color:#fff;border-radius:20px;padding:26px;margin-bottom:16px;box-shadow:var(--shadow-lift)}
-.hero h2{color:#fff;font-size:27px;margin:0 0 6px}.hero p{color:#d7e2f4;margin:0 0 18px;max-width:640px;line-height:1.55}
-.hero .primary{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:16px;padding:14px 26px;border-radius:14px}
-.nextstep{background:#fdf8e7;border:1.5px solid #e8d9a0;border-radius:14px;padding:14px 16px;margin-top:12px;line-height:1.55}
+body.nav-collapsed .navitem{justify-content:center;padding:11px 0}
+body.nav-collapsed .brand{justify-content:center;padding-left:0;padding-right:0}
+/* ---------- cards & type ---------- */
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:24px;margin-bottom:18px;box-shadow:var(--shadow);min-width:0}
+.card>h2:first-child{margin-top:0}
+h2{font-size:18px;margin:0 0 10px;color:var(--navy);font-weight:750}
+h3{color:var(--navy)}
+.muted{color:var(--muted);font-size:13.5px}.bad{color:var(--bad)}.ok{color:var(--ok)}
 .helptext{color:var(--muted);font-size:13px;line-height:1.55;margin:6px 0 0}
-.field-error{display:none;background:#fde8e6;color:var(--bad);border-radius:12px;padding:12px 14px;margin-top:14px;font-weight:650}
-.summarybox{background:#f4f7fc;border:1.5px solid #d5deee;border-radius:14px;padding:14px 16px;margin-top:16px;line-height:1.65}
-.summarybox b{color:var(--navy)}
-.sourcecards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;background:none;padding:0}
-.sourcecards button{background:#fff;border:2px solid var(--line2);border-radius:16px;padding:16px 12px;text-align:left;color:var(--ink);min-height:96px}
-.sourcecards button .srctitle{display:block;font-size:16px;font-weight:800;color:var(--navy);margin-bottom:5px}
+a{color:var(--blue);font-weight:650}
+.empty{border:1.5px dashed var(--line2);border-radius:16px;padding:30px 18px;text-align:center;color:var(--muted);background:#f7f9ff;line-height:1.7}
+.pill{display:inline-block;background:#e3ebff;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:700;color:#2446b8;margin-right:6px}
+/* ---------- hero & stats ---------- */
+.hero{position:relative;overflow:hidden;color:#fff;border-radius:24px;padding:30px;margin-bottom:18px;
+background:radial-gradient(620px 300px at 92% -20%,rgba(236,210,122,.5),transparent 60%),
+linear-gradient(135deg,#101d4d,#3157d5 58%,#5b3df0);box-shadow:0 20px 44px -16px rgba(16,29,77,.55)}
+.hero::after{content:"";position:absolute;right:-70px;bottom:-120px;width:300px;height:300px;border-radius:50%;
+border:42px solid rgba(255,255,255,.07);pointer-events:none}
+.hero-grid{position:relative;z-index:1;display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:26px;align-items:center}
+.hero h2{color:#fff;font-size:30px;margin:0 0 8px;line-height:1.15}
+.hero p{color:#d7e2f4;margin:0 0 20px;max-width:520px;line-height:1.6}
+.hero .primary,.primary{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:16px;font-weight:800;
+padding:14px 26px;border-radius:14px;border:0;cursor:pointer;box-shadow:0 12px 26px -10px rgba(201,162,39,.9)}
+.heropanel{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.22);border-radius:18px;padding:18px 20px;backdrop-filter:blur(6px)}
+.heropanel .herolabel{font-size:11.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--gold2);margin-bottom:7px}
+#dashSelected{color:#fff;font-size:15px;line-height:1.55}
+#dashSelected b{font-size:17px}
+.herobar{display:flex;align-items:center;gap:12px;margin:13px 0 4px}
+.herobar .bar{background:rgba(255,255,255,.22);box-shadow:none}
+.herobar .bar i{background:linear-gradient(90deg,var(--gold2),var(--gold))}
+#dashProgressText{font-weight:850;font-size:15px;min-width:44px;text-align:right}
+.nextstep{background:rgba(253,246,221,.14);border:1px solid rgba(236,210,122,.45);color:#fdf3d0;
+border-radius:13px;padding:11px 14px;margin-top:12px;line-height:1.55;font-size:14px}
+#dashActions{display:flex;flex-wrap:wrap;gap:9px;margin-top:14px}
+#dashActions button{min-height:42px;padding:9px 17px;border-radius:11px}
+#dashActions button:not(.secondary){background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+#dashActions button.secondary{background:rgba(255,255,255,.12);color:#fff;border:1.5px solid rgba(255,255,255,.4)}
+#dashHealth{color:#c9d6f2;margin-top:13px}
+.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:18px}
+.stat{position:relative;overflow:hidden;background:#fff;border:1px solid var(--line);border-top:4px solid var(--blue);
+border-radius:var(--r);box-shadow:var(--shadow);padding:20px;transition:transform .12s,box-shadow .12s}
+.stat:hover{transform:translateY(-2px);box-shadow:var(--shadow-lift)}
+.stat.gold{border-top-color:var(--gold)}.stat.green{border-top-color:#1a9e62}.stat.red{border-top-color:#e05252}
+.stat .staticon{position:absolute;top:15px;right:16px;width:38px;height:38px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:#eef3ff;color:var(--blue)}
+.stat.gold .staticon{background:var(--goldsoft);color:#a87f10}
+.stat.green .staticon{background:#e6f6ee;color:var(--ok)}
+.stat.red .staticon{background:#fdecea;color:var(--bad)}
+.stat span{display:block;font-size:34px;font-weight:850;color:var(--navy);line-height:1}
+.stat label{display:block;margin:9px 0 0;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+/* ---------- forms & buttons ---------- */
+label{display:block;font-size:12.5px;font-weight:650;letter-spacing:.02em;color:#46536e;margin:15px 0 6px}
+input,select,textarea{width:100%;padding:11px 13px;border:1.5px solid var(--line2);border-radius:var(--r-s);
+background:#fff;color:var(--ink);min-height:45px;transition:border-color .15s,box-shadow .15s}
+input::placeholder,textarea::placeholder{color:#a3abbc}
+input:hover,select:hover,textarea:hover{border-color:#bcc9e6}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(49,87,213,.18)}
+input[type=file]{padding:9px 12px;background:#f7f9ff}
+input:disabled,select:disabled,textarea:disabled{background:#f1f3f9;color:var(--muted)}
+button{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;border:0;border-radius:var(--r-s);
+padding:11px 18px;font-weight:700;cursor:pointer;min-height:45px;box-shadow:0 6px 16px -8px rgba(49,87,213,.7);
+transition:transform .12s,box-shadow .12s,filter .12s}
+button:hover{filter:brightness(1.1);transform:translateY(-1px)}button:active{transform:translateY(0)}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid rgba(201,162,39,.6);outline-offset:2px}
+button.secondary{background:#fff;color:var(--navy);border:1.5px solid var(--line2);box-shadow:none}
+button.secondary:hover{border-color:var(--blue);background:#f4f7ff;filter:none}
+button:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
+#process{width:100%;background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:17px;
+font-weight:850;padding:15px;border-radius:14px;box-shadow:0 12px 26px -10px rgba(201,162,39,.9)}
+.row{display:flex;gap:12px;align-items:end}.row>*{flex:1;min-width:0}
+.check{display:flex;gap:10px;align-items:center;margin-top:14px;color:var(--ink);font-size:14px;font-weight:550;cursor:pointer;
+background:#f7f9ff;border:1px solid var(--line);border-radius:12px;padding:11px 13px}
+.check input{width:19px;height:19px;min-height:0;accent-color:var(--blue);flex:0 0 auto;cursor:pointer}
+.loghead .check{background:none;border:0;padding:0}
+/* ---------- wizard ---------- */
+.wizardsteps{display:flex;gap:0;margin:2px 0 8px}
+.wizardsteps span{flex:1;display:flex;align-items:center;gap:9px;color:var(--muted);font-size:13px;font-weight:700;padding:0 4px}
+.wizardsteps span b{display:flex;align-items:center;justify-content:center;width:30px;height:30px;flex:0 0 auto;border-radius:50%;
+background:#e3ebff;color:#2446b8;font-size:13.5px;box-shadow:0 0 0 4px #eef3ff}
+.wizardsteps span:not(:last-child)::after{content:"";flex:1;height:2px;background:linear-gradient(90deg,var(--gold),var(--line2));border-radius:2px;margin:0 6px}
+.stephead{font-weight:800;color:var(--navy);margin:26px 0 4px;font-size:16.5px;display:flex;align-items:center;
+padding-top:20px;border-top:1px solid var(--line)}
+.stephead:first-of-type{margin-top:8px;padding-top:6px;border-top:0}
+.step{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;
+background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:13.5px;font-weight:850;
+margin-right:10px;flex:0 0 auto;box-shadow:0 4px 10px -3px rgba(201,162,39,.8)}
+.tabs{display:flex;gap:6px;background:#e8edfb;border-radius:15px;padding:5px;margin:12px 0}
+.sourcecards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;background:none;padding:0;margin:14px 0 4px}
+.sourcecards button{background:#fff;border:2px solid var(--line2);border-radius:17px;padding:18px 16px;text-align:left;
+color:var(--ink);min-height:118px;box-shadow:var(--shadow)}
+.sourcecards button:hover{border-color:#bcc9e6;transform:translateY(-2px);filter:none}
+.srcicon{display:flex;align-items:center;justify-content:center;width:42px;height:42px;border-radius:13px;
+background:#eef3ff;color:var(--blue);margin-bottom:11px}
+.srcicon svg{width:20px;height:20px}
+.sourcecards button .srctitle{display:block;font-size:16px;font-weight:800;color:var(--navy);margin-bottom:4px}
 .sourcecards button .srcdesc{display:block;font-size:12.5px;color:var(--muted);line-height:1.45;font-weight:550}
-.sourcecards button.active{border-color:var(--gold);background:#fdf8e7;box-shadow:0 0 0 3px rgba(201,162,39,.2)}
-.wizardsteps{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 6px}
-.wizardsteps span{background:#ece8db;color:var(--muted);border-radius:99px;padding:7px 14px;font-size:13px;font-weight:750}
-.wizardsteps span b{color:var(--navy)}
-.jobactions{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
-.jobactions button,.jobactions a.btn{min-height:42px;padding:9px 15px;border-radius:11px;font-weight:750;text-decoration:none;display:inline-flex;align-items:center}
-.jobactions a.btn{background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff}
-.jobmenu{border:0;padding:0;margin-left:auto}.jobmenu summary{list-style:none;background:#fff;border:1.5px solid #c3cddd;border-radius:11px;padding:9px 14px;min-height:42px}
-.jobmenu .menulinks{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-.jobmenu .menulinks button{min-height:38px;padding:7px 12px;font-size:13px}
-.loghead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.sourcecards button.active{border-color:var(--gold);background:linear-gradient(180deg,#fffdf4,#fdf6dd);
+box-shadow:0 0 0 3px rgba(201,162,39,.22),var(--shadow)}
+.sourcecards button.active .srcicon{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+.stickybar{position:sticky;bottom:14px;margin-top:20px;background:rgba(255,255,255,.94);backdrop-filter:blur(8px);
+border:1.5px solid var(--line2);border-radius:17px;padding:16px;box-shadow:0 18px 40px -16px rgba(20,35,90,.4);z-index:5}
+.summarybox{background:#f4f7ff;border:1.5px solid #d5deee;border-radius:13px;padding:13px 15px;line-height:1.65;margin-bottom:12px}
+.summarybox b{color:var(--navy)}
+.field-error{display:none;background:#fde8e6;color:var(--bad);border-radius:12px;padding:12px 14px;margin-bottom:12px;font-weight:650}
+details{border-top:1px solid var(--line);padding:10px 0}
+summary{cursor:pointer;font-weight:700;color:var(--navy);padding:2px 0}
+details.advanced,details.compact{border:1px solid var(--line);border-radius:15px;padding:14px 18px;margin-top:18px;background:#fbfcff}
+details.advanced h3{font-size:12.5px;letter-spacing:.07em;text-transform:uppercase;margin:22px 0 2px;color:var(--blue)}
+details.compact{margin:0 0 18px;background:#fff;box-shadow:var(--shadow)}
+/* ---------- progress ---------- */
+.bar{height:13px;background:#e6ebf7;border-radius:99px;overflow:hidden;flex:1;box-shadow:inset 0 1px 3px rgba(16,29,77,.14)}
+.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--blue),var(--violet) 55%,var(--gold));transition:width .45s ease}
+.minibar{height:6px;background:#e6ebf7;border-radius:99px;overflow:hidden;margin-top:9px}
+.minibar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--blue),var(--gold))}
+.stages{display:flex;flex-wrap:wrap;gap:7px;margin:15px 0}
+.stage{border:1px solid var(--line);border-radius:99px;padding:5px 13px;font-size:12px;font-weight:600;color:var(--muted);background:#f7f9ff}
+.stage.active{border-color:var(--gold);color:var(--navy);font-weight:800;background:var(--goldsoft);box-shadow:0 0 0 3px rgba(201,162,39,.18)}
+.stage.done{border-color:#bfe3cf;color:var(--ok);background:#f0faf4}
+#log{overflow:auto;background:linear-gradient(180deg,#0d1c33,#0a1628);color:#dbe7fa;border:1px solid #1d3357;
+border-radius:15px;padding:17px 19px;font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;
+white-space:pre-wrap;word-break:break-word;box-shadow:inset 0 2px 14px rgba(0,0,0,.35);
+height:calc(100vh - 300px);min-height:340px}
+.loghead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
 .loghead .big{font-size:19px;font-weight:800;color:var(--navy)}
 .logline-error{color:#ffb4ab;font-weight:700}.logline-ok{color:#9fe8bb}
+/* ---------- book cards ---------- */
+.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));gap:15px}
+.jobgrid .empty{grid-column:1/-1}
+.job{position:relative;border:1.5px solid var(--line);border-radius:17px;padding:17px;cursor:pointer;background:#fff;
+box-shadow:var(--shadow);transition:border-color .15s,box-shadow .15s,transform .12s;min-width:0;overflow:hidden}
+.job::before{content:"";position:absolute;inset:0 auto 0 0;width:5px;background:linear-gradient(180deg,var(--blue),var(--gold));opacity:.55}
+.job:hover{border-color:var(--gold);box-shadow:var(--shadow-lift);transform:translateY(-2px)}
+.job.selected{border-color:var(--gold);background:linear-gradient(180deg,#fffdf4,#fdf8e7);box-shadow:0 0 0 1px var(--gold),var(--shadow)}
+.jobhead{display:flex;align-items:center;gap:12px}
+.jobcover{width:46px;height:58px;flex:0 0 auto;border-radius:5px 9px 9px 5px;display:flex;align-items:center;justify-content:center;
+font-size:21px;font-weight:850;color:var(--gold2);background:linear-gradient(150deg,#1b2f73,#3157d5 65%,#7a5c08);
+box-shadow:inset 4px 0 0 rgba(236,210,122,.75),0 8px 16px -8px rgba(16,29,77,.6)}
+.jobtitlewrap{flex:1;min-width:0}
+.jobtitle{display:block;color:var(--navy);font-size:15.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.jobstatus{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.jobpct{flex:0 0 auto;font-weight:850;color:var(--navy);font-size:13px;min-width:40px;text-align:right}
+.jobmeta{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.chip{display:inline-flex;align-items:center;max-width:100%;background:#f0f3fc;color:#5b6577;border:1px solid #e3e8f5;
+border-radius:99px;padding:2px 10px;font-size:11.5px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chip.model{max-width:190px;background:#e3ebff;border-color:#cfddfb;color:#2446b8}
+.jobbar{display:flex;align-items:center;gap:10px;margin-top:12px}
+.jobbar .minibar{flex:1;margin-top:0}
+.jobtools{display:flex;flex-wrap:wrap;align-items:center;gap:11px;margin-bottom:16px}
+.jobtools input[type=search]{flex:1 1 230px;margin:0}
+.filterchips{display:flex;flex-wrap:wrap;gap:6px}
+.filterchip{background:#fff;color:var(--muted);border:1.5px solid var(--line2);border-radius:99px;padding:7px 14px;
+font-size:12.5px;font-weight:700;box-shadow:none;min-height:38px}
+.filterchip:hover{border-color:var(--gold);color:var(--navy);transform:none;filter:none}
+.filterchip.active{background:linear-gradient(145deg,var(--gold2),var(--gold));border-color:var(--gold);color:var(--navy)}
+.filterchip .fcount{opacity:.65;font-weight:850;margin-left:4px}
+.badge{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:3px 11px;
+font-size:11.5px;font-weight:750;letter-spacing:.02em;text-transform:capitalize}
+.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.badge.running,.badge.queued,.badge.downloading{background:#e3ecfd;color:var(--blue)}
+.badge.running::before{animation:pulse 1.2s ease-in-out infinite}
+.badge.done{background:#e2f4e9;color:var(--ok)}
+.badge.failed,.badge.error{background:#fde8e6;color:var(--bad)}
+.badge.interrupted{background:#fdf0d3;color:#92600a}
+.badge.idle{background:#eef1f8;color:var(--muted)}
+@keyframes pulse{50%{opacity:.25}}
+.jobactions{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+.jobactions button,.jobactions a.btn{min-height:42px;padding:9px 16px;border-radius:11px;font-weight:750;
+text-decoration:none;display:inline-flex;align-items:center;gap:7px}
+.jobactions a.btn{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);box-shadow:0 8px 18px -9px rgba(201,162,39,.9)}
+.jobmenu{border:0;padding:0;margin-left:auto}
+.jobmenu summary{list-style:none;background:#fff;border:1.5px solid var(--line2);border-radius:11px;padding:9px 15px;min-height:42px}
+.jobmenu summary::-webkit-details-marker{display:none}
+.jobmenu .menulinks{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;justify-content:flex-end}
+.jobmenu .menulinks button{min-height:38px;padding:7px 12px;font-size:13px}
+/* ---------- downloads / review / chat / settings ---------- */
+#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(250px,100%),1fr));gap:13px}
+#downloads a{display:flex;align-items:center;gap:11px;background:#fff;border:1px solid var(--line);border-radius:15px;
+padding:15px 16px;text-decoration:none;color:var(--navy);box-shadow:var(--shadow);transition:border-color .15s,transform .12s}
+#downloads a:hover{border-color:var(--gold);transform:translateY(-2px)}
+.dlicon{width:38px;height:38px;flex:0 0 auto;border-radius:11px;display:flex;align-items:center;justify-content:center;
+background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-weight:850}
+#downloads .dlsize{margin-left:auto;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap}
+details.review-card{border:1px solid var(--line);border-radius:15px;padding:13px 17px;margin:11px 0;background:#fff;
+transition:border-color .15s,box-shadow .15s}
+details.review-card:hover{border-color:var(--gold);box-shadow:var(--shadow)}
+details.review-card[open]{border-color:#bcc9e6;box-shadow:var(--shadow)}
+.verse{white-space:pre-wrap;line-height:1.7}
+#chat{overflow:auto;display:flex;flex-direction:column;gap:12px;padding:6px 2px;height:calc(100vh - 445px);min-height:280px}
+.msg{padding:12px 15px;border-radius:17px;max-width:88%;white-space:pre-wrap;line-height:1.6;box-shadow:0 2px 8px -4px rgba(16,29,77,.2)}
+.msg.user{align-self:flex-end;background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff;border-bottom-right-radius:5px}
+.msg.assistant{align-self:flex-start;background:#f7f9ff;border:1px solid var(--line);border-bottom-left-radius:5px}
+.sources{font-size:12px;color:var(--muted);margin-top:8px;padding-top:7px;border-top:1px solid var(--line)}
 .copyrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
 .copyrow button{min-height:38px;padding:7px 13px;font-size:13px}
-#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--navy);color:#fff;border-radius:14px;padding:13px 20px;font-weight:700;box-shadow:0 18px 40px -12px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.25s;z-index:80;max-width:92vw;text-align:center}
+.helpsteps{line-height:1.85;padding-left:22px;margin:8px 0}
+.helpsteps li::marker{color:var(--gold);font-weight:850}
+#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--navy);color:#fff;
+border-radius:14px;padding:13px 20px;font-weight:700;box-shadow:0 18px 40px -12px rgba(0,0,0,.5);opacity:0;
+pointer-events:none;transition:.25s;z-index:80;max-width:92vw;text-align:center}
 #toast.show{opacity:1;transform:translateX(-50%)}
-@media(max-width:700px){.sourcecards{grid-template-columns:1fr}.sourcecards button{min-height:0}.hero{padding:20px}.hero h2{font-size:23px}.statgrid{grid-template-columns:repeat(2,1fr)}}
+.bottomnav{display:none;position:fixed;left:10px;right:10px;bottom:10px;z-index:45;
+background:rgba(16,29,77,.97);backdrop-filter:blur(10px);border-radius:21px;padding:7px;
+box-shadow:0 18px 40px -12px rgba(10,24,48,.65)}
+.bottomnav button{flex:1;background:transparent;color:#c9d6f2;border:0;box-shadow:none;border-radius:15px;
+padding:8px 2px;min-height:54px;font-size:10.5px;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:3px}
+.bottomnav button .bicon{display:flex;line-height:1}
+.bottomnav button:hover{transform:none;filter:none;color:#fff}
+.bottomnav button.active{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+/* ---------- responsive ---------- */
+@media(max-width:1020px){.hero-grid{grid-template-columns:1fr;gap:18px}.statgrid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:900px){
+.sidebar{transform:translateX(-106%);width:274px;box-shadow:0 0 50px rgba(0,0,0,.4)}
+body.nav-open .sidebar{transform:none}.content{margin-left:0!important}
+body.nav-open .scrim{display:block;position:fixed;inset:0;background:rgba(10,20,40,.5);z-index:35;backdrop-filter:blur(2px)}
+main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border-radius:17px}
+#topJobPill{display:none!important}.topnew{margin-left:auto;padding:10px 14px}
+.row{flex-wrap:wrap}.row>*{flex:1 1 140px}
+#log{height:calc(100vh - 320px);min-height:300px}#chat{height:320px}.msg{max-width:94%}
+.bottomnav{display:flex!important}.stickybar{bottom:88px}}
+@media(max-width:700px){
+.sourcecards{grid-template-columns:1fr}.sourcecards button{min-height:0;padding:15px}
+.hero{padding:22px 19px;border-radius:20px}.hero h2{font-size:24px}
+.wizardsteps span{font-size:11.5px}.wizardsteps span b{width:26px;height:26px}
+.stat{padding:16px}.stat span{font-size:27px}.stat .staticon{width:32px;height:32px}
+.topsub{display:none}#pageTitle{font-size:19px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <div class="app">
 <aside class="sidebar" id="sidebar">
  <div class="brand"><div class="brandmark" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2.2-7-2.2v13.2c2.8 0 5.2.7 7 2.2 1.8-1.5 4.2-2.2 7-2.2V3.8c-2.8 0-5.2.7-7 2.2z"/><path d="M12 6v13.2"/></svg></div><div class="brandtext"><h1>Telugu <span class="gold">Book</span></h1><div class="brandsub">Local book studio</div></div></div>
  <nav class="menu" aria-label="Main menu">
-  <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon">▦</span><span class="navlabel">Dashboard</span></button>
-  <button type="button" class="navitem" data-nav="new"><span class="navicon">＋</span><span class="navlabel">New Book</span></button>
-  <button type="button" class="navitem" data-nav="jobs"><span class="navicon">▤</span><span class="navlabel">My Books</span></button>
-  <button type="button" class="navitem" data-nav="log"><span class="navicon">☰</span><span class="navlabel">Progress</span></button>
-  <button type="button" class="navitem" data-nav="review"><span class="navicon">✎</span><span class="navlabel">Review</span></button>
-  <button type="button" class="navitem" data-nav="chat"><span class="navicon">◐</span><span class="navlabel">Chat</span></button>
-  <button type="button" class="navitem" data-nav="downloads"><span class="navicon">↓</span><span class="navlabel">Downloads</span></button>
-  <button type="button" class="navitem" data-nav="settings"><span class="navicon">⚙</span><span class="navlabel">Settings &amp; Access</span></button>
-  <button type="button" class="navitem" data-nav="help"><span class="navicon">?</span><span class="navlabel">Help</span></button>
+  <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
+  <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
+  <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
+  <button type="button" class="navitem" data-nav="log"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span class="navlabel">Progress</span></button>
+  <button type="button" class="navitem" data-nav="review"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></span><span class="navlabel">Review</span></button>
+  <button type="button" class="navitem" data-nav="chat"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span><span class="navlabel">Chat</span></button>
+  <button type="button" class="navitem" data-nav="downloads"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5"/><path d="M4 21h16"/></svg></span><span class="navlabel">Downloads</span></button>
+  <button type="button" class="navitem" data-nav="settings"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg></span><span class="navlabel">Settings &amp; Access</span></button>
+  <button type="button" class="navitem" data-nav="help"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.6-3 4"/><path d="M12 17h.01"/></svg></span><span class="navlabel">Help</span></button>
  </nav>
- <div class="sidefoot">Runs locally on this Mac.<br>Same Wi-Fi / private Tailscale access in Settings.</div>
+ <div class="sidefoot"><div class="sidehealth" id="sideHealth">Checking setup…</div>Runs locally on this Mac.<br>Same Wi-Fi / private Tailscale access in Settings.</div>
 </aside>
 <div class="scrim" id="scrim"></div>
 <div class="content">
  <div class="topbar"><button type="button" id="menuToggle" aria-label="Toggle menu">☰</button>
-  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
+  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div><button type="button" class="topnew" data-go="new">＋ New Book</button></div>
 <main>
 <section class="view" id="view-dashboard" data-view="dashboard">
- <div class="hero"><h2>Make a Telugu book</h2>
- <p>Choose a Sanskrit, Telugu, Hindi or English book or webpage. Everything runs locally on this Mac — just follow the three steps.</p>
- <button type="button" class="primary" data-go="new">＋ Start a New Book</button></div>
+ <div class="hero"><div class="hero-grid">
+  <div><h2>Make a Telugu book</h2>
+  <p>Choose a Sanskrit, Telugu, Hindi or English book or webpage. Everything runs locally on this Mac — just follow the three steps.</p>
+  <button type="button" class="primary" data-go="new">＋ Start a New Book</button></div>
+  <div class="heropanel"><div class="herolabel">Your current book</div>
+   <div id="dashSelected">No book selected yet.</div>
+   <div class="herobar"><div class="bar"><i id="dashProgressFill" style="width:0%"></i></div><span id="dashProgressText">0%</span></div>
+   <div id="dashNext" class="nextstep">Tap <b>Start a New Book</b>, or pick a book below.</div>
+   <div id="dashActions"></div>
+   <p class="helptext" id="dashHealth">Checking setup…</p></div>
+ </div></div>
  <div class="statgrid">
-  <div class="stat"><div class="staticon" aria-hidden="true">▤</div><span id="dashTotal">0</span><label>Total jobs</label></div>
-  <div class="stat"><div class="staticon" aria-hidden="true">▶</div><span id="dashRunning">0</span><label>Running</label></div>
-  <div class="stat"><div class="staticon" aria-hidden="true">✓</div><span id="dashDone">0</span><label>Done</label></div>
-  <div class="stat"><div class="staticon" aria-hidden="true">!</div><span id="dashFailed">0</span><label>Failed</label></div>
+  <div class="stat"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></div><span id="dashTotal">0</span><label>Books / jobs</label></div>
+  <div class="stat gold"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></div><span id="dashUnits">0</span><label>Verses / paragraphs</label></div>
+  <div class="stat red"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg></div><span id="dashFailed">0</span><label>Failed / flagged</label></div>
+  <div class="stat green"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div><span id="dashImages">0</span><label>Images</label></div>
  </div>
- <div class="card"><h2>Your current book</h2><div id="dashSelected" class="muted">No book selected yet.</div>
-  <div id="dashNext" class="nextstep">Tap <b>Start a New Book</b> above, or pick a book below.</div>
-  <div class="row" style="margin-top:14px" id="dashActions"></div>
-  <p class="helptext" id="dashHealth">Checking setup…</p></div>
+ <div class="card"><h2>Book queue</h2><p class="muted">Books run one at a time, in this order. Reorder or remove queued books; the queue survives restarting the server.</p><div id="queueList" class="muted">Queue is empty.</div></div>
  <div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
  <div class="card">
   <div class="wizardsteps" aria-label="Three steps"><span><b>1</b> Choose source</span><span><b>2</b> Language &amp; pages</span><span><b>3</b> Model, images &amp; start</span></div>
   <div class="stephead" style="margin-top:0"><span class="step">1</span>Where is your book?</div>
-  <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srctitle">📄 PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
-  <button id="tabUrl"><span class="srctitle">🔗 PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
-  <button id="tabWebsite"><span class="srctitle">🌐 Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
+  <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></span><span class="srctitle">PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
+  <button id="tabUrl"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></span><span class="srctitle">PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
+  <button id="tabWebsite"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span><span class="srctitle">Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
   <div id="localPane"><label>PDF from this computer</label><p class="helptext">Scanned or digital PDF. Large books are fine.</p>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
   <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label><p class="helptext">Use this for a PDF link — not a normal webpage. For a webpage, choose Webpage above.</p>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
   <div id="websitePane" hidden><label>Public website / article URL</label>
    <input id="websiteUrl" placeholder="https://example.com/article">
+   <label class="check"><input id="websiteCrawl" data-scope="new" data-option="website_crawl" type="checkbox"> <b>Multi-chapter website book</b> — follow same-site chapter links (index/sidebar/next chapter) into one book</label>
+   <label>Maximum website chapters</label><input id="websiteMaxChapters" data-scope="new" data-option="website_max_chapters" type="number" value="60" min="1" max="500">
    <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Telugu-script page → Telugu verse mode, Devanagari page → Hindi, otherwise English), Hindi/English, Sanskrit for Devanagari verse mode, or Telugu for Telugu-script Sanskrit verses. Pages are ignored; use Maximum verses/paragraphs / Sample mode.</p></div>
 <div class="stephead"><span class="step">2</span>Language &amp; pages</div>
 <label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
@@ -2608,6 +3251,9 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Speed (parallel workers)</label><p class="helptext">Recommended: <b>4</b>. Higher is not always faster and can overload the model.</p><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <label class="check"><input id="images" data-scope="new" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
   <label class="check"><input id="correction" data-scope="new" data-option="ocr_correction" type="checkbox" checked> Local-LLM OCR correction</label>
+  <label class="check"><input id="includeGlossary" data-scope="new" data-option="include_glossary" type="checkbox" checked> Include glossary appendix (from pratipadartha) in PDF/Word/EPUB</label>
+  <div class="row" style="margin:10px 0"><button type="button" class="secondary" id="precheckBtn">Pre-check before starting</button></div>
+  <div id="precheckResult" class="muted" style="margin:8px 0"></div>
   <label class="check"><input id="ForceOcr" data-scope="new" data-option="force_ocr" type="checkbox"> <b>Force OCR</b> — tick for Varuna / damaged Devanagari text layer (ignore digital text, OCR every page)</label>
   <details class="advanced"><summary>Advanced options</summary>
   <p class="muted">Every processing option is here. Defaults are sensible; changing some options on Resume redoes only the affected checkpoints (for example OCR settings redo OCR, model settings redo generation).</p>
@@ -2647,11 +3293,11 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <h3>Resume behaviour</h3>
   <label class="check"><input id="RetryFailed" data-scope="new" data-option="retry_failed" type="checkbox" checked> Retry failed pages/verses/images</label>
   </details>
-  <div class="summarybox" id="startSummary">Your choices will appear here before you start.</div>
+  <div class="stickybar"><div class="summarybox" id="startSummary">Your choices will appear here before you start.</div>
   <div class="field-error" id="wizardError" role="alert"></div>
   <p class="muted">Tip: sample a few pages first, check the result, then run the full book. You can stop and Resume later — finished work is kept.</p>
     <button id="process" style="width:100%">▶ Start making my Telugu book</button>
-  <div id="uploadProgress" class="muted" style="margin-top:8px"></div>
+  <div id="uploadProgress" class="muted" style="margin-top:8px"></div></div>
  </div>
 </section>
 <section class="view" id="view-jobs" data-view="jobs" hidden>
@@ -2748,6 +3394,10 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 <section class="view" id="view-review" data-view="review" hidden>
  <div class="panel" id="panel-review"><div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted">Edit any field, tick Reviewed, Save review, then Resume to rebuild Word/PDF with your edits. Draft checkpoints are not overwritten.</p>
   <input id="verseSearch" placeholder="Search verses/paragraphs, meanings, page… (type a flag e.g. placeholder)">
+  <div class="row" style="margin-top:10px"><button type="button" class="secondary" id="bookSearchBtn">Search whole book</button><button type="button" class="secondary" id="glossaryBtn">Glossary</button><input id="noteAuthor" placeholder="Your name (for notes)" style="max-width:220px"></div>
+  <div id="bookSearchResults" class="muted" style="margin-top:10px"></div>
+  <div id="glossaryList" class="muted" style="margin-top:10px"></div>
+  <div id="notesList" class="muted" style="margin-top:10px"></div>
   <div id="verses" class="muted" style="margin-top:10px">Verses appear after processing.</div></div></div>
 </section>
 <section class="view narrow" id="view-chat" data-view="chat" hidden>
@@ -2762,6 +3412,10 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 <section class="view" id="view-downloads" data-view="downloads" hidden>
  <div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted" style="margin-top:6px">Telugu PDF, Word document, report and source files appear here when available.</p>
  <div id="downloads" style="margin:12px 0"><span class="muted">No downloads yet — select or process a job.</span></div></div>
+ <div class="card"><h2>EPUB &amp; audio narration</h2>
+ <p class="muted">EPUB for phone/e-reader (cover, TOC, chapters, images, glossary). Audio is chapter-wise Telugu narration generated <b>locally only</b> (macOS Telugu voice or Piper if installed — never cloud).</p>
+ <div class="row"><button type="button" id="makeEpub">Make EPUB</button><button type="button" class="secondary" id="genAudio">Generate audio</button><button type="button" class="secondary" id="stopAudio">Stop audio</button></div>
+ <div id="audioList" class="muted" style="margin-top:10px">Select a processed book.</div></div>
  <div class="card"><h2>Regenerate bhavam for this processed book</h2>
  <p class="muted">Bhavam is now the <b>detailed description</b> (aim 80–150 words, at least as long as vivaranam), not a short essence. Existing completed verses keep their old bhavam on ordinary Resume until you click here. Regenerating reuses OCR, correction, segmentation, pratipadartha, tatparyam, vivaranam and image checkpoints — <b>only bhavam is regenerated</b> — and Word/PDF are rebuilt. Previous bhavam/book are kept if generation fails. Watch progress in <b>Live Log</b>; Stop keeps completed verses and clicking Regenerate bhavam again resumes the remaining verses. Longer bhavam means more output tokens, so this takes longer per verse than the old short bhavam.</p>
  <label>Model for bhavam regeneration</label><select id="regenBhavamModel" data-model-role="model"></select>
@@ -2789,8 +3443,11 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
  <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button></details>
  <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
  <div id="accessInfo" class="muted">Checking…</div>
- <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate access code</button>
- <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the access code has full job control. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
+ <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate editor code (full control)</button>
+ <button class="secondary" id="regenViewerCode" style="margin-top:10px">Generate view-only code</button>
+ <p class="muted"><b>Family roles:</b> editor code = full control. View-only code = browse, download, search and chat only — cannot start/stop/delete/regenerate/edit. This Mac is always admin. Codes are shown only here on the Mac, once when generated.</p>
+ <div id="roleCodeOut" class="muted"></div>
+ <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the editor code has full job control; view-only code cannot change anything. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
@@ -2810,13 +3467,12 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 </main>
 </div>
 <nav class="bottomnav" aria-label="Quick menu">
-<button type="button" data-go="dashboard"><span class="bicon">▦</span>Home</button>
-<button type="button" data-go="new"><span class="bicon">＋</span>New</button>
-<button type="button" data-go="jobs"><span class="bicon">▤</span>Jobs</button>
-<button type="button" data-go="log"><span class="bicon">☰</span>Log</button>
-<button type="button" data-go="chat"><span class="bicon">◐</span>Chat</button>
+<button type="button" data-go="dashboard"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Home</button>
+<button type="button" data-go="new"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>New</button>
+<button type="button" data-go="jobs"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>Books</button>
+<button type="button" data-go="log"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span>Progress</button>
+<button type="button" data-go="chat"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span>Chat</button>
 </nav>
-</div>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
@@ -2854,7 +3510,7 @@ const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span cl
 const r=j.report||{};const counts=r.verses_found?chip(`${r.verses_found} verses/paragraphs`)+chip(r.failed_verses?`${r.failed_verses} failed`:'0 failed')+chip(r.quality_flagged_verses?`${r.quality_flagged_verses} flagged`:''):'';
 const pdf=(j.downloads||[]).find(d=>/\.pdf$/i.test(d.name));
 let primary='';
-if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">⬇ Download PDF</a>`;
+if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">↓ Download PDF</a>`;
 else if(['running','queued','downloading'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('log')">View progress</button>`;
 else if(['interrupted','failed','error'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Resume…</button>`;
 else primary=`<button type="button" class="secondary" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Open</button>`;
@@ -2863,22 +3519,27 @@ const menu=`<details class="jobmenu" onclick="event.stopPropagation()"><summary>
 <button type="button" class="secondary" onclick="selectJob('${j.id}');showView('chat')">Chat</button>
 <button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Regenerate images / bhavam</button>
 <button type="button" class="secondary" onclick="selectJob('${j.id}');showView('review')">Review</button></div></details>`;
+const initial=esc((j.title||'B').trim().charAt(0).toUpperCase()||'B');
 return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
-<div class="jobhead"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>${badge(j.status)}</div>
-<div class="helptext">${esc(plainStatus(j))}</div>
+<div class="jobhead"><div class="jobcover" aria-hidden="true">${initial}</div>
+<div class="jobtitlewrap"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>
+<div class="jobstatus">${esc(plainStatus(j))}</div></div>${badge(j.status)}</div>
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
 <div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'webpage':'pages '+(o.pages||'full book'))}${counts}${chip(model,'model',model)}</div>
 <div class="jobactions">${primary}${menu}</div></div>`}
-function renderDashboard(){const running=jobs.filter(j=>['queued','running','downloading'].includes(j.status)).length;
-$('dashTotal').textContent=jobs.length;$('dashRunning').textContent=running;
-$('dashDone').textContent=jobs.filter(j=>j.status==='done').length;
-$('dashFailed').textContent=jobs.filter(j=>['failed','error','interrupted'].includes(j.status)).length;
+function renderDashboard(){$('dashTotal').textContent=jobs.length;
+const sum=k=>jobs.reduce((a,j)=>a+((j.report||{})[k]||0),0);
+$('dashUnits').textContent=sum('verses_found');
+$('dashFailed').textContent=sum('failed_verses')+sum('quality_flagged_verses');
+$('dashImages').textContent=sum('images_generated_or_reused');
 const sel=jobs.find(j=>j.id===selected);
 $('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> — ${esc(plainStatus(sel))}${sel.detail?' · '+esc(sel.detail):''}`:'No book selected yet.';
 $('dashNext').innerHTML=nextStepText(sel);
+const dp=sel?Math.round(sel.progress||0):0;
+$('dashProgressFill').style.width=dp+'%';$('dashProgressText').textContent=dp+'%';
 $('dashActions').innerHTML=sel?(
  ['running','queued','downloading'].includes(sel.status)?'<button type="button" data-go="log">View progress</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
- sel.status==='done'?'<button type="button" data-go="downloads">⬇ Download book</button><button type="button" class="secondary" data-go="chat">Chat about this book</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
+ sel.status==='done'?'<button type="button" data-go="downloads">↓ Download book</button><button type="button" class="secondary" data-go="chat">Chat about this book</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
  '<button type="button" data-go="jobs">Resume this book…</button><button type="button" class="secondary" data-go="log">View progress</button>')
  :'<button type="button" data-go="new">＋ New Book</button>';
 document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
@@ -2907,7 +3568,9 @@ $('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggl
 if(m==='website'&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
 async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model});const r=await fetch('/api/health?'+q);const d=await r.json();
 $('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}${c.ok?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
-const bad=d.checks.filter(c=>!c.ok);const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
+const bad=d.checks.filter(c=>!c.ok);
+const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
+const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
@@ -2934,10 +3597,10 @@ $('jobs').innerHTML=list.length?list.map(j=>jobCard(j,false)).join(''):
 document.querySelectorAll('[data-job-filter]').forEach(b=>b.onclick=()=>{jobFilter=b.dataset.jobFilter;renderJobs()});
 $('jobSearch').oninput=e=>{jobQuery=e.target.value.trim().toLowerCase();renderJobs()};
 async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
-populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();
+populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();loadQueue();
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length)selectJob(jobs[0].id)}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
-renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();connectEvents(id);loadJobs()};
+renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
@@ -2947,7 +3610,7 @@ $('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span
 const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
-$('downloads').innerHTML=(j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span aria-hidden="true">⬇</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>';
+$('downloads').innerHTML=(j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>';
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
@@ -2976,12 +3639,12 @@ $('log').innerHTML+=logLine(e);
 if($('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight}
 function connectEvents(id){if(events)events.close();events=new EventSource('/api/jobs/'+id+'/events');
 events.onmessage=ev=>{const d=JSON.parse(ev.data);renderJob(d.job);if(d.event.kind!=='status')appendLog(d.event);
-if(d.job.status==='done'){loadVerses();loadImages();loadJobs()}}}
+if(d.job.status==='done'){loadVerses();loadImages();loadJobs();loadAudio();if(window.Notification&&Notification.permission==='granted')new Notification('Telugu book ready',{body:d.job.title})}}}
 async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/verses`);
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const teluguSource=f.source_language==='telugu';const prose=!teluguSource&&(f.translation||f.kind==='paragraph'||f.source_language==='hindi'||f.source_language==='english');const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${prose?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const teluguSource=f.source_language==='telugu';const prose=!teluguSource&&(f.translation||f.kind==='paragraph'||f.source_language==='hindi'||f.source_language==='english');const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${prose?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span><div class="row" style="margin-top:8px"><input id="note-${esc(v.id)}" placeholder="Add a note / comment…"><button class="secondary" onclick="addNote('${esc(v.id)}')">Add note</button><button class="secondary" onclick="toggleBookmark('${esc(v.id)}')">Bookmark</button></div></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
@@ -3044,7 +3707,41 @@ $('accessInfo').innerHTML=
 `<div class="copyrow" style="margin-top:14px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(d.code)}');toast('Access code copied')">Copy code</button></div>`}catch(e){}}
 $('regenCode').onclick=async()=>{if(!confirm('Regenerate access code? Other devices must enter the new code.'))return;
 await fetch('/api/access/regenerate',{method:'POST'});loadAccess()};
+
+// -- Enhancements: queue, pre-check, search/glossary/notes, EPUB/audio, roles --
+async function loadQueue(){try{const r=await fetch('/api/queue');const d=await r.json();const q=d.queued||[];
+$('queueList').innerHTML=q.length?q.map((id,i)=>{const j=jobs.find(x=>x.id===id);return `<div class="copyrow"><span>${i+1}. ${esc(j?j.title:id)} ${d.running===id?'(running)':''}</span><button type="button" class="secondary" onclick="queueMove('${id}',-1)">↑</button><button type="button" class="secondary" onclick="queueMove('${id}',1)">↓</button><button type="button" class="secondary" onclick="queueCancel('${id}')">Remove</button></div>`}).join(''):'Queue is empty. New books you start will wait here if another book is running.'}catch(e){}}
+window.queueMove=async(id,dir)=>{await fetch(`/api/queue/${id}/move`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({direction:dir})});loadQueue();loadJobs()};
+window.queueCancel=async id=>{const r=await fetch(`/api/queue/${id}/cancel`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(!r.ok)alert(d.error);loadQueue();loadJobs()};
+$('precheckBtn').onclick=async()=>{const o=options();const out=$('precheckResult');out.textContent='Pre-checking (no generation)…';
+try{let d;if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('websiteUrl').value.trim(),website_crawl:o.website_crawl,website_max_chapters:o.website_max_chapters,model:o.model,workers:o.workers})});d=await r.json();if(!r.ok)throw Error(d.error)}
+else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
+else{out.textContent='Pre-check works for a PDF file or Webpage source.';return}
+const p=d.precheck||{};const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
+out.innerHTML=`<b>Pre-check:</b> ${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||p.sample_recommendation.reason||''):''}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
+$('bookSearchBtn').onclick=async()=>{if(!selected)return;const q=$('verseSearch').value.trim();const r=await fetch(`/api/jobs/${selected}/search?q=${encodeURIComponent(q)}`);const d=await r.json();
+$('bookSearchResults').innerHTML=r.ok?((d.results||[]).length?d.results.map(x=>`<div><b>${esc(x.label||x.verse_id)}</b> · ${esc(x.field_label||x.field)} — ${esc(x.snippet||'')}</div>`).join(''):'No matches.'):'Search failed: '+esc(d.error||'')};
+$('glossaryBtn').onclick=async()=>{if(!selected)return;const r=await fetch(`/api/jobs/${selected}/glossary`);const d=await r.json();
+$('glossaryList').innerHTML=r.ok?('<b>Glossary ('+(d.glossary||[]).length+')</b><br>'+(d.glossary||[]).slice(0,300).map(g=>`${esc(g.word)} = ${esc(g.meaning)} (${esc(g.count)})`).join('<br>')):'Glossary failed: '+esc(d.error||'')};
+async function loadNotes(){if(!selected)return;try{const r=await fetch(`/api/jobs/${selected}/notes`);const d=await r.json();
+$('notesList').innerHTML=(d.notes||[]).length?'<b>Notes & bookmarks</b><br>'+d.notes.map(n=>`${n.bookmark?'🔖 ':''}<b>${esc(n.author)}</b> · ${esc(n.verse_id)} — ${esc(n.text||'')}`).join('<br>'):''}catch(e){}}
+window.addNote=async verseId=>{const text=$('note-'+verseId).value.trim();if(!text)return;const author=$('noteAuthor').value.trim()||localStorage.getItem('noteAuthor')||'Family';localStorage.setItem('noteAuthor',author);
+const r=await fetch(`/api/jobs/${selected}/notes`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'add',verse_id:verseId,text,author})});const d=await r.json();if(!r.ok){alert(d.error);return}toast('Note saved');loadNotes()};
+window.toggleBookmark=async verseId=>{const author=$('noteAuthor').value.trim()||'Family';const r=await fetch(`/api/jobs/${selected}/notes`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'bookmark',verse_id:verseId,bookmark:true,author})});const d=await r.json();if(!r.ok){alert(d.error);return}toast('Bookmarked');loadNotes()};
+$('makeEpub').onclick=async()=>{if(!selected){alert('Select a processed book first');return}const r=await fetch(`/api/jobs/${selected}/epub`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}toast('EPUB ready in Downloads');loadJobs()};
+async function loadAudio(){if(!selected)return;try{const r=await fetch(`/api/jobs/${selected}/audio`);const d=await r.json();const t=d.tts||{};
+$('audioList').innerHTML=(t.available?`Local Telugu voice ready (${esc(t.engine)}).`:'No local Telugu voice found. '+esc(t.setup_hint||''))+'<br>'+((d.files||[]).length?d.files.map(f=>`<div>${esc(f.name)} <audio controls preload="none" src="${esc(f.url)}"></audio> <a href="${esc(f.url)}" download>Download</a></div>`).join(''):'No audio chapters yet.')}catch(e){}}
+$('genAudio').onclick=async()=>{if(!selected)return;if(window.Notification&&Notification.permission==='default')Notification.requestPermission();const r=await fetch(`/api/jobs/${selected}/audio/generate`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(!r.ok){alert(d.error);return}toast('Generating audio locally…');loadAudio()};
+$('stopAudio').onclick=async()=>{if(!selected)return;const r=await fetch(`/api/jobs/${selected}/audio/stop`,{method:'POST'});const d=await r.json();if(!r.ok)alert(d.error);else toast('Stopping audio after current chapter')};
+$('regenViewerCode').onclick=async()=>{if(!confirm('Generate a view-only code? Family with it can browse/download/chat but cannot change anything.'))return;
+const r=await fetch('/api/access/regenerate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'viewer'})});const d=await r.json();
+$('roleCodeOut').innerHTML=r.ok?`View-only code: <b style="letter-spacing:2px">${esc(d.code)}</b> — share privately with family.`:'Failed: '+esc(d.error||'')};
+
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();
 </script></body></html>
 """
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

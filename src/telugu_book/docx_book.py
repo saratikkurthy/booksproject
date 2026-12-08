@@ -31,6 +31,7 @@ LBL_TATPARYAM = "తాత్పర్యం"
 LBL_SUMMARY = "వివరణ"
 LBL_BHAVAM = "భావం"
 LBL_NOTE = "గమనిక"
+LBL_GLOSSARY = "పదకోశం (Glossary)"
 LBL_UNREADABLE = "[మూలంలో ఈ శ్లోకం చదవలేకపోయాము / verse text not readable in source]"
 LBL_FAILED = "[ఈ శ్లోకం అర్థం తయారుకాలేదు — retry చేయండి / generation failed, please retry]"
 LBL_DRAFT = (
@@ -218,6 +219,7 @@ def build_docx(
     introduction: str = "",
     cover_image: str = "",
     source_language: str = "sanskrit",
+    glossary_entries=None,
 ) -> Path:
     """Muse-style A4 book: cover, title page, introduction, TOC, then
     Devanagari + Telugu lipi + pratipadartha + tatparyam + vivaranam +
@@ -532,6 +534,26 @@ def build_docx(
                  size=12, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
                  space_before=8, space_after=8)
 
+    entries = []
+    for e in (glossary_entries or []):
+        if isinstance(e, dict):
+            w, m = str(e.get("word") or ""), str(e.get("meaning") or "")
+        elif isinstance(e, (list, tuple)) and len(e) >= 2:
+            w, m = str(e[0]), str(e[1])
+        else:
+            w, m = str(getattr(e, "word", "")), str(getattr(e, "meaning", ""))
+        if w.strip() and m.strip():
+            entries.append((w.strip(), m.strip()))
+    if entries and not prose:
+        doc.add_page_break()
+        gh = doc.add_paragraph()
+        _set_run(gh.add_run(LBL_GLOSSARY), telugu_font, 17, bold=True,
+                 color="16265C")
+        para("ప్రతిపదార్థం నుండి స్వయంచాలకంగా తయారైన పదకోశం; "
+             "అర్థాలు ముసాయిదా (draft) — సరిచూడండి.",
+             size=10.5, italic=True, space_after=10)
+        for w, m in entries:
+            para(f"{w} = {m}", size=11, space_after=2)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     return output_path
