@@ -465,3 +465,132 @@ def estimate_time(units, model: str | None = None, workers: int = 1,
         "hours_likely": round(likely / 60, 2),
         "assumptions": assumptions,
     }
+
+
+def analyze_youtube_metadata(metadata: dict, *, model: str | None = None,
+                             workers: int = 4,
+                             transcription_engine: str = "auto",
+                             transcription_model: str = "large-v3-turbo",
+                             use_captions: bool = False,
+                             sample_minutes: int = 10,
+                             status: dict | None = None) -> dict:
+    """Pre-check a YouTube video/playlist from metadata only.
+
+    No audio is downloaded and nothing is transcribed: duration,
+    chapters, caption availability and setup readiness come from
+    yt-dlp metadata; paragraph/time figures are labelled estimates.
+    """
+    from .youtube import (TRANSCRIPTION_MODELS,
+                          estimate_transcription_minutes, format_duration,
+                          youtube_setup_status)
+    status = status or youtube_setup_status()
+    videos = list((metadata or {}).get("videos") or [])
+    playlist = (metadata or {}).get("playlist") or {}
+    warnings = []
+    total_duration = sum(float(v.get("duration") or 0) for v in videos)
+    known_duration = any(v.get("duration") for v in videos)
+    chapter_count = sum(len(v.get("chapters") or []) for v in videos)
+    captions = []
+    for video in videos:
+        captions += video.get("subtitle_languages") or []
+        captions += video.get("automatic_caption_languages") or []
+    captions = sorted(set(captions))
+    if not videos:
+        warnings.append("No video metadata was returned for that link.")
+    if playlist.get("truncated"):
+        warnings.append(
+            f"Playlist has {playlist.get('total_entries')} videos; only "
+            f"the first {playlist.get('max_videos')} will be processed "
+            "(Maximum playlist videos in Advanced options).")
+    if not known_duration:
+        warnings.append(
+            "Duration is unknown (live/upcoming video?); time estimates "
+            "are unavailable. A finished video works best.")
+    if total_duration > 3 * 3600:
+        warnings.append(
+            f"Long source ({format_duration(total_duration)}): expect a "
+            "long transcription + translation run; approve a sample "
+            "first and keep the Mac awake/plugged in.")
+    engine = status.get("engine") or ""
+    if transcription_engine and transcription_engine != "auto":
+        engine = transcription_engine
+    if not status.get("yt_dlp"):
+        warnings.append(
+            "yt-dlp is not installed yet, so YouTube audio cannot be "
+            "fetched. " + status.get("setup_hint", ""))
+    elif not use_captions and not status.get("audio_ready"):
+        missing = []
+        if not status.get("ffmpeg"):
+            missing.append("ffmpeg")
+        if not status.get("engine"):
+            missing.append("a local Whisper engine")
+        warnings.append(
+            "YouTube audio setup is incomplete (missing "
+            + ", ".join(missing) + "). "
+            + status.get("setup_hint", ""))
+    if use_captions and not captions:
+        warnings.append(
+            "No captions were listed for this video; the captions "
+            "option will fall back to local audio transcription.")
+    # Speech is roughly 700-900 chars/minute and paragraphs merge to
+    # about 420-900 chars, so ~1 paragraph per minute is a fair guess.
+    estimated_paragraphs = max(1, round(total_duration / 60)) \
+        if total_duration else 0
+    transcription = estimate_transcription_minutes(
+        total_duration, engine, transcription_model) \
+        if total_duration and not use_captions else {
+            "minutes_low": 0, "minutes_likely": 0, "minutes_high": 0}
+    translation = estimate_time(estimated_paragraphs, model, workers)
+    model_info = TRANSCRIPTION_MODELS.get(transcription_model, {})
+    return {
+        "ok": bool(videos), "warnings": warnings,
+        "kind": (metadata or {}).get("kind", "video"),
+        "title": (metadata or {}).get("title", ""),
+        "video_count": len(videos),
+        "videos": [{
+            "id": v.get("id"), "title": v.get("title"),
+            "channel": v.get("channel"),
+            "upload_date": v.get("upload_date"),
+            "duration": v.get("duration"),
+            "duration_label": format_duration(v.get("duration")),
+            "chapters": len(v.get("chapters") or []),
+            "url": v.get("url"),
+        } for v in videos],
+        "total_duration": total_duration or None,
+        "duration_label": format_duration(total_duration or None),
+        "chapter_count": chapter_count,
+        "caption_languages": captions,
+        "estimated_paragraphs": estimated_paragraphs,
+        "estimated_units": estimated_paragraphs,
+        "transcription": {
+            **transcription, "engine": engine or "not installed",
+            "model": transcription_model,
+            "model_label": model_info.get("label", transcription_model),
+            "first_download_mb": model_info.get("size_mb"),
+            "use_captions": bool(use_captions),
+        },
+        "translation": translation,
+        "total_minutes_low": round(
+            transcription["minutes_low"] + translation["minutes_low"], 1),
+        "total_minutes_likely": round(
+            transcription["minutes_likely"]
+            + translation["minutes_likely"], 1),
+        "total_minutes_high": round(
+            transcription["minutes_high"] + translation["minutes_high"], 1),
+        "setup": status,
+        "sample_recommendation": {
+            "minutes": sample_minutes,
+            "reason": (f"Process the first {sample_minutes} minutes "
+                       "first (Sample mode), check transcript/"
+                       "translation quality, then Resume for the rest; "
+                       "finished work is reused."),
+        },
+        "assumptions": [
+            "Metadata only: no audio downloaded, nothing transcribed.",
+            "Paragraphs estimated at ~1 per minute of speech.",
+            "Transcription time is a local-engine heuristic range; "
+            "first use also downloads the transcription model once.",
+            "Translation time uses the same model/worker heuristic as "
+            "PDF/webpage pre-checks; images/book build excluded.",
+        ],
+    }

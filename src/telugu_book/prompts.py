@@ -31,7 +31,20 @@ _LANGUAGE_NAMES = {
     "telugu": "Telugu-script Sanskrit",
     "hindi": "Hindi Devanagari",
     "english": "English",
+    # Whisper/caption language codes that may be auto-detected for a
+    # YouTube transcript. Any other code is named generically below.
+    "sa": "Sanskrit", "hi": "Hindi", "te": "Telugu", "en": "English",
+    "ta": "Tamil", "kn": "Kannada", "ml": "Malayalam", "mr": "Marathi",
+    "bn": "Bengali", "ur": "Urdu", "gu": "Gujarati", "pa": "Punjabi",
+    "or": "Odia", "as": "Assamese", "ne": "Nepali",
 }
+
+
+def language_name(source_language: str) -> str:
+    language = (source_language or "english").strip().lower()
+    if language in _LANGUAGE_NAMES:
+        return _LANGUAGE_NAMES[language]
+    return language.replace("-", " ").replace("_", " ").title() or "English"
 
 
 def _system_for(source_language: str) -> str:
@@ -45,6 +58,10 @@ def _system_for(source_language: str) -> str:
         return ("Faithful Telugu-script Sanskrit-to-Telugu scholar. "
                 "Never invent or borrow text; mark unreadable source "
                 "plainly.")
+    if source_language not in {"sanskrit", "auto", ""}:
+        return (f"Faithful {language_name(source_language)}-to-Telugu "
+                "translator. Never invent or borrow text; mark "
+                "unreadable source plainly.")
     return SYSTEM
 
 
@@ -348,8 +365,9 @@ Rules:
 {retry_feedback}"""
 
 
-def _image_tradition_rules(source_language: str) -> str:
-    if source_language in {"hindi", "english"}:
+def _image_tradition_rules(source_language: str,
+                           source_type: str = "") -> str:
+    if source_type == "youtube" or source_language in {"hindi", "english"}:
         return """- Preserve the source's own tradition, period, culture and setting
   exactly as the text states them. Do not force Hindu elements onto a
   scene that is not Hindu, and do not add another religion's
@@ -375,7 +393,8 @@ def _image_tradition_rules(source_language: str) -> str:
 
 
 def image_prompt(tatparyam_text: str, summary_text: str,
-                 source_language: str = "sanskrit") -> tuple[str, str]:
+                 source_language: str = "sanskrit",
+                 source_type: str = "") -> tuple[str, str]:
     return _system_for(source_language), f"""Describe one visual scene from this verse/paragraph for an image generator.
 
 Meaning: {tatparyam_text}
@@ -388,7 +407,7 @@ group, faces visible, hands natural, and period-accurate
 clothing/objects. Avoid abstract concepts, glowing effects, crowds,
 modern objects, and impossible anatomy. No style words, no text or
 letters in the scene.
-{_image_tradition_rules(source_language)}"""
+{_image_tradition_rules(source_language, source_type)}"""
 
 
 def image_caption(summary_text: str) -> tuple[str, str]:
@@ -466,9 +485,22 @@ def book_introduction(title: str, chapter_summary: str,
                       opening: str, closing: str,
                       source_note: str = "",
                       scope: str = "full book",
-                      source_language: str = "sanskrit") -> tuple[str, str]:
-    if source_language in {"hindi", "english"}:
-        language = "Hindi" if source_language == "hindi" else "English"
+                      source_language: str = "sanskrit",
+                      prose: bool | None = None,
+                      source_type: str = "") -> tuple[str, str]:
+    if prose is None:
+        prose = source_language in {"hindi", "english"}
+    if prose:
+        language = ("Sanskrit" if source_language == "sanskrit" else
+                    "Telugu" if source_language == "telugu" else
+                    language_name(source_language))
+        youtube_note = (
+            "This book was made locally from the audio of the YouTube "
+            "source in the source note: audio was transcribed on this "
+            "computer, then translated/cleaned paragraph by paragraph. "
+            "Transcription and translation are drafts and may contain "
+            "hearing errors. "
+            if source_type == "youtube" else "")
         return _system_for(source_language), f"""Write a book introduction (పుస్తక పరిచయం) in clear Telugu.
 
 Book title: {title}
@@ -484,7 +516,7 @@ Rules:
 - Three or four short paragraphs.
 - Explain the subject/story frame from the supplied opening/closing only,
   and say plainly that this is a paragraph-by-paragraph Telugu translation
-  of the {language} source, prepared locally as a draft.
+  of the {language} source, prepared locally as a draft. {youtube_note}
 - State chapter/paragraph totals only for the processed scope above. If
   the scope is a selected portion/sample, say so plainly and never present
   its counts as the whole book's totals.
@@ -522,9 +554,11 @@ Rules:
 
 
 def cover_prompt(title: str, introduction: str,
-                 source_language: str = "sanskrit") -> tuple[str, str]:
-    subject = ("central figure or subject" if source_language in
-               {"hindi", "english"} else "central sacred figure or subject")
+                 source_language: str = "sanskrit",
+                 source_type: str = "") -> tuple[str, str]:
+    subject = ("central figure or subject" if source_type == "youtube"
+               or source_language in {"hindi", "english"}
+               else "central sacred figure or subject")
     return _system_for(source_language), f"""Describe one vertical book-cover scene for this book.
 
 Title: {title}
@@ -533,15 +567,48 @@ Introduction: {introduction[:1200]}
 Output ONLY 2-3 detailed English sentences naming the {subject},
 setting, action, clothing/objects and mood. No text or letters in the
 scene.
-{_image_tradition_rules(source_language)}"""
+{_image_tradition_rules(source_language, source_type)}"""
 
 
 def translate_paragraph(source_text: str, source_language: str,
                         context: str = "",
-                        retry_feedback: str = "") -> tuple[str, str]:
-    """Faithful paragraph translation for Hindi/English prose books."""
-    language = {"hindi": "Hindi", "telugu": "Telugu-script Sanskrit"}.get(
-        source_language, "English")
+                        retry_feedback: str = "",
+                        cleanup_transcript: bool = False) -> tuple[str, str]:
+    """Faithful prose translation/cleanup into Telugu.
+
+    Hindi/English/Sanskrit/other spoken languages are translated.
+    Telugu prose (a Telugu YouTube transcript) stays Telugu and is only
+    cleaned for punctuation/readability; it is not verse mode.
+    """
+    language = language_name(source_language)
+    cleanup_rule = (
+        "- The source may be a speech transcript: repair punctuation, "
+        "sentence breaks and obvious hearing/spelling errors only where "
+        "the intended words are clear from context; remove filler and "
+        "exact repetitions, but never invent or omit content.\n"
+        if cleanup_transcript else "")
+    if source_language == "telugu":
+        return _system_for(source_language), f"""Clean this Telugu transcript paragraph into clear written Telugu.
+
+Same-book context (neighbouring paragraphs, for names/pronouns only;
+do not copy the context):
+{context or "No neighbouring context available."}
+
+Paragraph to clean:
+{source_text}
+
+Rules:
+- Keep it Telugu and preserve the complete meaning, person, tense,
+  negation, questions, dialogue, names, numbers and emphasis.
+- Repair punctuation, sentence breaks and obvious transcript spelling
+  errors only where the intended words are clear. Remove filler words
+  and exact repetitions. Do not summarise, shorten, explain, add
+  commentary or omit sentences.
+{cleanup_rule}- Output ONLY the cleaned Telugu paragraph, with no heading, label or
+  quotes around the whole paragraph.
+{retry_feedback}"""
+    if source_language == "sanskrit":
+        language = "Sanskrit (Devanagari or romanised transcript)"
     return _system_for(source_language), f"""Translate this {language} paragraph into Telugu.
 
 Same-book context (neighbouring paragraphs, for pronouns/names only;
@@ -557,18 +624,20 @@ Rules:
   summarise, shorten, explain, add commentary or omit sentences.
 - Natural, clear Telugu prose in the same paragraph shape. Keep proper
   names recognisable in Telugu lipi; keep numbers/dates accurate.
-- Output ONLY the Telugu translation, with no heading, label, quotes
+{cleanup_rule}- Output ONLY the Telugu translation, with no heading, label, quotes
   around the whole paragraph, or original-language text.
 {retry_feedback}"""
 
 
 def review_translation(source_text: str, draft: str, source_language: str,
-                       context: str = "") -> tuple[str, str]:
-    language = {"hindi": "Hindi", "telugu": "Telugu-script Sanskrit"}.get(
-        source_language, "English")
+                       context: str = "",
+                       cleanup_transcript: bool = False) -> tuple[str, str]:
+    language = language_name(source_language)
+    task = ("cleaned Telugu transcript" if source_language == "telugu"
+            else "corrected complete Telugu translation")
     return _system_for(source_language), f"""You are a strict {language}-to-Telugu editor.
-Compare the draft Telugu translation with the source paragraph and return
-a corrected complete Telugu translation.
+Compare the draft Telugu text with the source paragraph and return a
+{task}.
 
 Same-book context (for pronouns/names only):
 {context or "No neighbouring context available."}
@@ -576,20 +645,19 @@ Same-book context (for pronouns/names only):
 Source paragraph:
 {source_text}
 
-Draft Telugu translation:
+Draft Telugu text:
 {draft}
 
 Fix mistranslations, omissions, additions, wrong names/numbers, negation
-or question errors, and unnatural Telugu. Keep correct parts. Do not
-summarise or add commentary. Output ONLY the corrected Telugu translation."""
+or question errors, punctuation and unnatural Telugu. Keep correct parts.
+Do not summarise or add commentary. Output ONLY the corrected Telugu text."""
 
 
 def translate_heading(heading: str, source_language: str) -> tuple[str, str]:
-    language = {"hindi": "Hindi", "telugu": "Telugu"}.get(
-        source_language, "English")
+    language = language_name(source_language)
     return _system_for(source_language), f"""Translate this {language} chapter heading into Telugu.
 
 Heading: {heading}
 
 Output ONLY the short Telugu heading, with no label or explanation.
-Keep any chapter number accurate."""
+Keep any chapter number, name and timestamp accurate."""

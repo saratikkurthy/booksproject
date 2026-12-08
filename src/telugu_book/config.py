@@ -8,9 +8,10 @@ from urllib.parse import urlparse
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 SOURCE_LANGUAGES = ("sanskrit", "telugu", "hindi", "english")
-# "auto" is only for website sources: Telugu-script page -> Telugu verse
-# mode, Devanagari page -> Hindi prose, otherwise English prose; resolved
-# in the pipeline after extraction.
+# "auto" is for website/YouTube sources. Website: Telugu-script page ->
+# Telugu verse mode, Devanagari page -> Hindi prose, otherwise English.
+# YouTube: the spoken language is detected from captions/transcription
+# and every language is handled as prose paragraphs.
 SOURCE_LANGUAGE_CHOICES = SOURCE_LANGUAGES + ("auto",)
 # Backward-compatible alias: the original tool was described as
 # Sanskrit/Hindi, but its verse/pratipadartha mode is the Sanskrit mode.
@@ -77,8 +78,8 @@ def normalize_source_language(value: str | None) -> str:
     if language not in SOURCE_LANGUAGE_CHOICES:
         raise ValueError(
             "--source-language must be sanskrit, telugu, hindi, english "
-            "or auto (website only; sanskrit-hindi is an alias for "
-            "sanskrit)")
+            "or auto (website/YouTube only; sanskrit-hindi is an alias "
+            "for sanskrit)")
     return language
 
 
@@ -94,6 +95,19 @@ class Config:
     website_url: str | None = None
     website_crawl: bool = False  # crawl same-site chapter links into one book
     website_max_chapters: int = 60
+    # YouTube source: a single video or playlist URL. Audio is fetched
+    # with yt-dlp and transcribed locally by default; captions are an
+    # explicit Advanced fast-path option only.
+    youtube_url: str | None = None
+    youtube_use_captions: bool = False
+    youtube_transcription_engine: str = "auto"  # auto|mlx-whisper|faster-whisper|openai-whisper
+    youtube_transcription_model: str = "large-v3-turbo"
+    youtube_show_timestamps: bool = False
+    youtube_cleanup_transcript: bool = True
+    youtube_max_videos: int = 20
+    youtube_section_minutes: int = 10
+    youtube_sample_minutes: int = 10
+    sample_mode: bool = False
     include_glossary: bool = True  # pratipadartha glossary appendix
     output_dir: Path = Path("output")
     output_name: str = "telugu-book"
@@ -198,7 +212,8 @@ class Config:
     # OCR/correction/segmentation/other fields/images, rebuilds book.
     bhavam_only: bool = False
     regenerate_bhavam_target: str | None = None
-    # Cooperative stop for image/bhavam regeneration (between units).
+    # Cooperative stop between units (processing, YouTube fetch/
+    # transcription chunks, image/bhavam regeneration).
     cancel_event: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -217,14 +232,23 @@ class Config:
         return bool(self.input_website or self.website_url)
 
     @property
+    def is_youtube(self) -> bool:
+        return bool(self.youtube_url)
+
+    @property
     def is_prose(self) -> bool:
-        """Hindi/English books are translated paragraph by paragraph."""
-        return self.source_language in {"hindi", "english"}
+        """Paragraph-wise Telugu translation/cleanup.
+
+        Hindi/English books are prose. A YouTube transcript is prose in
+        every spoken language (including Sanskrit and Telugu), never
+        pratipadartha verse mode.
+        """
+        return self.is_youtube or self.source_language in {"hindi", "english"}
 
     @property
     def is_telugu(self) -> bool:
-        """Telugu-script Sanskrit: verse fields, original shown once."""
-        return self.source_language == "telugu"
+        """Telugu-script Sanskrit verse mode (not Telugu YouTube prose)."""
+        return self.source_language == "telugu" and not self.is_youtube
 
     @property
     def effective_image_style(self) -> str:
@@ -236,7 +260,8 @@ class Config:
         book whose own tradition may be different.  A style the user
         edited is always respected.
         """
-        if (self.source_language in {"hindi", "english"}
+        if ((self.is_youtube
+             or self.source_language in {"hindi", "english"})
                 and self.image_style.strip() == DEFAULT_IMAGE_STYLE):
             return SOURCE_FAITHFUL_IMAGE_STYLE
         return self.image_style
@@ -252,10 +277,32 @@ class Config:
         if not self.ocr_langs:
             self.ocr_langs = DEFAULT_OCR_LANGS.get(
                 self.source_language, "san+hin")
-        if self.source_language == "auto" and not self.is_website:
+        if self.source_language == "auto" and not (
+                self.is_website or self.is_youtube):
             raise ValueError(
-                "Source language Auto is for Website URL sources; "
+                "Source language Auto is for Website/YouTube URL sources; "
                 "choose Sanskrit, Telugu, Hindi or English for a PDF")
+        self.youtube_transcription_engine = (
+            self.youtube_transcription_engine or "auto").strip().lower()
+        self.youtube_transcription_model = (
+            self.youtube_transcription_model or "large-v3-turbo").strip().lower()
+        if self.youtube_transcription_engine not in {
+                "auto", "mlx-whisper", "faster-whisper", "openai-whisper"}:
+            raise ValueError(
+                "YouTube transcription engine must be auto, mlx-whisper, "
+                "faster-whisper or openai-whisper")
+        if self.youtube_transcription_model not in {
+                "tiny", "base", "small", "medium", "large-v3-turbo",
+                "large-v3"}:
+            raise ValueError(
+                "YouTube transcription model must be tiny, base, small, "
+                "medium, large-v3-turbo or large-v3")
+        if not 1 <= self.youtube_max_videos <= 100:
+            raise ValueError("YouTube playlist maximum videos must be 1-100")
+        if not 1 <= self.youtube_section_minutes <= 120:
+            raise ValueError("YouTube section minutes must be 1-120")
+        if not 1 <= self.youtube_sample_minutes <= 180:
+            raise ValueError("YouTube sample minutes must be 1-180")
         if self.generation_mode not in {"single", "multi"}:
             raise ValueError("--generation-mode must be single or multi")
         if self.review_mode not in {"flagged", "full", "none"}:
@@ -338,8 +385,10 @@ class Config:
     def book_title(self) -> str:
         if self.title:
             return self.title
-        if self.input_pdf and not self.is_website:
+        if self.input_pdf and not self.is_website and not self.is_youtube:
             return self.input_pdf.stem.replace("_", " ").replace("-", " ").strip()
+        if self.is_youtube:
+            return "YouTube Telugu Book"
         if self.website_url:
             from urllib.parse import urlparse as _parse
             return _parse(self.website_url).hostname or "Website"
@@ -349,6 +398,7 @@ class Config:
         data = asdict(self)
         data.pop("input_pdf", None)
         data.pop("input_website", None)
+        data.pop("youtube_url", None)
         data.pop("output_dir", None)
         data.pop("title", None)
         data.pop("images_only", None)

@@ -234,6 +234,7 @@ h1, h2 {{ color: #6b3410; line-height: 1.35; }}
 figure.scene {{ text-align: center; margin: 1em 0; }}
 figure.scene img {{ max-width: 100%; }}
 figcaption {{ font-style: italic; font-size: 0.9em; }}
+.timestamp {{ color: #6b3410; font-weight: bold; font-size: 0.9em; margin-bottom: 0; }}
 .cover {{ text-align: center; background: #0b3556; color: #fff7e6;
          border: 3px solid #d9a441; padding: 2em 1em; }}
 .cover h1 {{ color: #f6c453; }}
@@ -245,7 +246,8 @@ dd {{ margin-left: 1.2em; }}
 
 
 def _verse_body(verse: Verse, chapter: Chapter, images: _ImageStore,
-                prose: bool, telugu_source: bool, show_devanagari: bool) -> str:
+                prose: bool, telugu_source: bool, show_devanagari: bool,
+                show_timestamps: bool = False) -> str:
     parts: list[str] = []
     if prose:
         if verse.is_unreadable:
@@ -256,6 +258,9 @@ def _verse_body(verse: Verse, chapter: Chapter, images: _ImageStore,
         if verse.status == "failed" and not translation:
             return f'<p class="honesty">{_esc(LBL_FAILED_PROSE)}</p>'
         if translation:
+            if show_timestamps and verse.timestamp_label:
+                parts.append(
+                    f'<p class="timestamp">[{_esc(verse.timestamp_label)}]</p>')
             parts.append(_paragraphs(translation, "translation"))
         if verse.note:
             parts.append(_labelled(LBL_NOTE, verse.note))
@@ -308,10 +313,15 @@ def _verse_body(verse: Verse, chapter: Chapter, images: _ImageStore,
 
 
 def _chapter_body(chapter: Chapter, verses: list[Verse], images: _ImageStore,
-                  source_language: str, show_devanagari: bool) -> str:
-    prose = source_language in {"hindi", "english"}
-    telugu_source = source_language == "telugu"
-    parts = [f"<h1>{_esc(chapter_label(chapter, verses, source_language))}</h1>"]
+                  source_language: str, show_devanagari: bool,
+                  prose: bool | None = None,
+                  show_timestamps: bool = False) -> str:
+    if prose is None:
+        prose = source_language in {"hindi", "english"} or any(
+            v.kind == "paragraph" for v in verses
+            if v.chapter_index == chapter.index)
+    telugu_source = source_language == "telugu" and not prose
+    parts = [f"<h1>{_esc(chapter_label(chapter, verses, source_language, prose=prose))}</h1>"]
     if telugu_source and chapter.invocation_telugu:
         parts.append(f'<p class="invocation">{_esc(chapter.invocation_telugu)}</p>')
     elif chapter.invocation_devanagari:
@@ -328,7 +338,8 @@ def _chapter_body(chapter: Chapter, verses: list[Verse], images: _ImageStore,
     for verse in verses:
         if verse.chapter_index == chapter.index:
             body = _verse_body(verse, chapter, images, prose,
-                               telugu_source, show_devanagari)
+                               telugu_source, show_devanagari,
+                               show_timestamps=show_timestamps)
             if body:
                 parts.append(body)
     if telugu_source and chapter.colophon_telugu:
@@ -350,7 +361,8 @@ def write_epub(chapters, verses_or_output=None, output_path=None, *,
                subtitle="", cover_image="", glossary_entries=None,
                source_note="", introduction="", source_language="sanskrit",
                show_devanagari=True, author="", identifier=None,
-               language="te", embed_fonts=True) -> Path:
+               language="te", embed_fonts=True, prose=None,
+               show_timestamps=False) -> Path:
     """Write a valid EPUB 3 file and return its Path. See module docstring.
 
     ``write_epub(chapters, verses, output_path, ...)`` is the primary
@@ -368,8 +380,10 @@ def write_epub(chapters, verses_or_output=None, output_path=None, *,
         raise TypeError("write_epub requires an output_path")
     output_path = Path(output_path)
     title = str(title or "Telugu Book").strip() or "Telugu Book"
-    prose = source_language in {"hindi", "english"}
     chapter_list, verse_list = _normalize_inputs(chapters, verses)
+    if prose is None:
+        prose = source_language in {"hindi", "english"} or any(
+            v.kind == "paragraph" for v in verse_list)
     glossary = _glossary_pairs(glossary_entries)
 
     images = _ImageStore()
@@ -423,9 +437,11 @@ def write_epub(chapters, verses_or_output=None, output_path=None, *,
 
     for position, chapter in enumerate(chapter_list, start=1):
         href = f"chapter-{position:04d}.xhtml"
-        label = chapter_label(chapter, verse_list, source_language)
+        label = chapter_label(chapter, verse_list, source_language,
+                              prose=prose)
         body = _chapter_body(chapter, verse_list, images,
-                             source_language, show_devanagari)
+                             source_language, show_devanagari, prose=prose,
+                             show_timestamps=show_timestamps)
         documents.append((f"chapter_{position:04d}", href,
                           _xhtml(label, body, language)))
         toc_entries.append((href, label))

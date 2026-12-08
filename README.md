@@ -105,7 +105,7 @@ remains only as a developer alternative (see the end of this README).
 The Dashboard has one primary **Start a New Book** action, plain-language
 status and “what next” guidance for the current book, and a setup-health
 summary. **New Book** is a guided 3-step flow (1 Choose source — PDF file /
-PDF link / Webpage cards, 2 Language & pages, 3 Model, images & start)
+PDF link / YouTube URL / Webpage cards, 2 Language & pages/minutes, 3 Model, images & start)
 with a summary and inline validation before starting; all options remain
 available, with the rest under **Advanced options**. **My Books** cards show
 status, progress, counts and one primary next action (Download PDF / View
@@ -565,3 +565,60 @@ All six are in the Web UI; processing stays fully local.
    browse/download/search/chat only, cannot start/stop/delete/regenerate/
    edit. Localhost is always admin. Regenerating a code invalidates old
    logins for that role.
+
+
+## YouTube video → Telugu book (Web UI only)
+
+**New Book → YouTube URL.** Paste a watch / youtu.be / shorts / live /
+embed video link, or a playlist link (one chapter per video, capped by
+Advanced → YouTube → Maximum playlist videos, default 20). A watch link
+that also contains a playlist id is treated as the single video.
+
+Default flow is **from the audio**, as requested: yt-dlp fetches only
+the pasted URL's audio, a local Whisper engine transcribes it on this
+Mac (mlx-whisper on Apple Silicon if installed, else faster-whisper,
+else openai-whisper), transcript segments keep timestamps and merge
+into paragraphs, chapters come from YouTube chapters when present
+otherwise time sections (default every 10 minutes), and paragraphs are
+translated into Telugu with the chosen local model. English/Hindi/
+Sanskrit speech is translated; Telugu speech stays Telugu with cleanup;
+Auto detects the spoken language. Title/channel/date/duration/source
+URL go into the source note and report; downloads include the
+timestamped transcript and YouTube metadata JSON. PDF, Word, EPUB,
+cover/scene images, chat, search, notes, queue, pre-check and family
+roles work as for other books. Glossary is pratipadartha-based, so it
+is normally empty for YouTube prose.
+
+Exact Web UI steps:
+
+1. **Settings & Access → Setup status**: confirm *YouTube fetch
+   (yt-dlp)*, *YouTube audio decode (ffmpeg)* and *YouTube
+   transcription (local Whisper)*. If missing, that is a one-time
+   setup (`requirements-youtube.txt` into the Telugu Book `.venv`,
+   plus ffmpeg on the Mac — ask Muse to do it); normal use after
+   setup needs no command prompt.
+2. **New Book → YouTube URL**: paste the link. Choose the
+   **Transcription model** (sizes shown; default Large v3 Turbo
+   ~1.6 GB first download; Tiny ~75 MB, Base ~145 MB, Small ~465 MB,
+   Medium ~1.5 GB, Large v3 ~3.1 GB). First use downloads it once,
+   then transcription is local/offline.
+3. **Source language**: Auto (recommended) or English/Hindi/Sanskrit/
+   Telugu. Tick **Sample first** for the first minutes (Advanced →
+   YouTube → Sample minutes, default 10), check quality, then Resume
+   with Sample unticked for the full video — download, transcript
+   chunks and finished translations are reused.
+4. Optional **Pre-check before starting**: duration, chapters,
+   captions, estimated paragraphs and transcription + translation
+   time range (metadata only; no audio/transcription).
+5. **Start making my Telugu book**. Progress shows fetching audio %,
+   transcribing %, translating paragraphs and book build. **Stop**
+   keeps checkpoints; **Resume** continues. Advanced → YouTube also
+   has: captions fast-path (off by default; clearly labelled, falls
+   back to audio), transcription engine, transcript cleanup,
+   show timestamps in the book, playlist cap, section minutes.
+
+Limitations: not yet Mac-tested end-to-end. Transcription can mishear
+names/words (especially Sanskrit, overlapping speech, music/noise);
+the book is a draft. Private, members-only, age-restricted,
+copyright/region-blocked or still-live videos may fail with a plain
+message. Only use videos you have the right to use.

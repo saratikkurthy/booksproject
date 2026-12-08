@@ -5,6 +5,28 @@
 # port-forwarding/Funnel). No typing in Terminal is needed; leave this window open while using
 # the browser page, and close it / press Ctrl+C only to stop the server.
 cd "$(dirname "$0")" || exit 1
+# Optional YouTube tools check (never blocks startup): the Web UI
+# Settings & Access -> Setup status shows the same in plain language.
+if [ -x ".venv/bin/python" ]; then
+  ".venv/bin/python" -c '
+import importlib.util, shutil, sys
+missing = []
+if not (shutil.which("yt-dlp") or importlib.util.find_spec("yt_dlp")):
+    missing.append("yt-dlp")
+if not shutil.which("ffmpeg"):
+    missing.append("ffmpeg")
+if not any(importlib.util.find_spec(m) for m in
+           ("mlx_whisper", "faster_whisper", "whisper")):
+    missing.append("local Whisper (mlx-whisper/faster-whisper)")
+if missing:
+    print("YouTube books: one-time setup missing: " + ", ".join(missing))
+    print("PDF/webpage books work normally. For YouTube, ask Muse to "
+          "install requirements-youtube.txt + ffmpeg once; after that "
+          "YouTube is Web-UI-only. See Settings & Access -> Setup status.")
+else:
+    print("YouTube books: yt-dlp + ffmpeg + local Whisper ready.")
+' 2>/dev/null || true
+fi
 (sleep 2; open "http://127.0.0.1:8765") &
 if [ -x ".venv/bin/telugu-book-web" ]; then
   exec ".venv/bin/telugu-book-web" --host 0.0.0.0 --port 8765

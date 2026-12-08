@@ -124,7 +124,8 @@ def _verse_narration(verse: Verse, prose: bool) -> str:
 
 
 def build_chapter_text(chapter, verses=None, source_language="sanskrit",
-                       include_heading=True, include_verse_numbers=True) -> str:
+                       include_heading=True, include_verse_numbers=True,
+                       prose=None) -> str:
     """Plain Telugu narration text for one chapter (see module docstring).
 
     Accepts ``build_chapter_text(chapter, verses)`` (verses filtered to
@@ -134,7 +135,9 @@ def build_chapter_text(chapter, verses=None, source_language="sanskrit",
         chapter, verses = None, list(chapter)
     verse_list = [v if isinstance(v, Verse) else Verse.from_dict(v)
                   if isinstance(v, dict) else v for v in (verses or [])]
-    prose = source_language in {"hindi", "english"}
+    if prose is None:
+        prose = source_language in {"hindi", "english"} or any(
+            getattr(v, "kind", "") == "paragraph" for v in verse_list)
     parts: list[str] = []
     if chapter is not None:
         if isinstance(chapter, dict):
@@ -142,7 +145,8 @@ def build_chapter_text(chapter, verses=None, source_language="sanskrit",
         verse_list = [v for v in verse_list if v.chapter_index == chapter.index]
         if include_heading:
             heading = clean_narration_text(
-                chapter_label(chapter, verse_list, source_language))
+                chapter_label(chapter, verse_list, source_language,
+                              prose=prose))
             # Drop the "(N శ్లోకాలు)" count: fine in a TOC, noise aloud.
             heading = re.sub(r"\s*\([^)]*\)\s*$", "", heading).strip()
             if heading:

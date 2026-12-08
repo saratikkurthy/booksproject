@@ -38,6 +38,12 @@ class Chapter:
     # with existing checkpoints, TOC code and the web UI.
     title_source: str = ""
     title_translation: str = ""
+    # YouTube/time-based chapters: optional source timing/link. Older
+    # checkpoints simply omit these fields.
+    timestamp_start: float | None = None
+    timestamp_end: float | None = None
+    timestamp_label: str = ""
+    source_url: str = ""
 
     @property
     def bookmark(self) -> str:
@@ -77,6 +83,11 @@ class Verse:
     image_caption: str = ""
     image_prompt: str = ""
     source_page: int | None = None
+    # YouTube paragraphs: timing in the source video and a deep link.
+    timestamp_start: float | None = None
+    timestamp_end: float | None = None
+    timestamp_label: str = ""
+    source_url: str = ""
     kind: str = "verse"  # verse | prose | paragraph | unreadable
     status: str = "pending"  # pending | done | failed | unreadable
     error: str = ""

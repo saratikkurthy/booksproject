@@ -83,6 +83,7 @@ FIELD_LABELS = {
     "note": "Note",
     "source_text": "Source text",
     "translation": "Translation",
+    "timestamp_label": "YouTube timestamp",
     "user_note": "Family note",
 }
 
@@ -96,8 +97,8 @@ _SEARCH_FIELDS = (
 # Prose modes mirror source_text/translation into devanagari/telugu, so
 # prefer the real field names there (exact duplicates are skipped anyway).
 _PROSE_SEARCH_FIELDS = (
-    "source_text", "translation", "pratipadartha", "tatparyam", "summary",
-    "bhavam", "note", "devanagari", "telugu",
+    "source_text", "translation", "timestamp_label", "pratipadartha",
+    "tatparyam", "summary", "bhavam", "note", "devanagari", "telugu",
 )
 
 
@@ -236,6 +237,9 @@ def _verse_label(chapter: Any, verse: Any) -> tuple[str, Any, str]:
         label = f"{chapter_index}.{number}"
     else:
         label = number or str(_get(verse, "id") or "")
+    timestamp = str(_get(verse, "timestamp_label") or "").strip()
+    if timestamp:
+        label = f"{label} [{timestamp}]" if label else f"[{timestamp}]"
     return label, chapter_index, number
 
 

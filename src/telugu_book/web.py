@@ -7,8 +7,10 @@ access code (localhost needs no code). It must not be exposed publicly by
 port-forwarding, Tailscale Funnel, ngrok, or a similar tunnel. The browser UI is the control room for everything:
 
 - select a PDF from local files (upload), by PDF URL (direct PDF link or
-  an archive.org item link), or by Website URL (public page fetched with
-  an SSRF guard; readable headings/paragraphs extracted)
+  an archive.org item link), by Website URL (public page fetched with
+  an SSRF guard; readable headings/paragraphs extracted), or by YouTube
+  URL (audio fetched with yt-dlp and transcribed locally with Whisper;
+  captions only as an explicit Advanced fast-path option)
 - watch all progress live: upload/download bytes, OCR page by page, LLM
   correction, segmentation, per-verse pratipadartha/tatparyam/summary,
   images, DOCX/PDF build, full log, report, failures
@@ -17,7 +19,8 @@ port-forwarding, Tailscale Funnel, ngrok, or a similar tunnel. The browser UI is
   in retrieved verses/pages, with sources shown
 
 The LLM stays local (Ollama/llama.cpp on localhost). The only outbound
-network use is downloading a PDF/website URL the user explicitly pasted.
+network use is downloading a PDF/website/YouTube URL the user explicitly
+pasted, plus first-use local model downloads.
 """
 from __future__ import annotations
 
@@ -53,11 +56,15 @@ from .book_tools import NotesStore, build_glossary, search_book
 from .epub_book import write_epub
 from .job_queue import JobQueue
 from .models import Chapter, Verse
-from .precheck import analyze_pdf, analyze_website_blocks, estimate_time
+from .precheck import (analyze_pdf, analyze_website_blocks,
+                       analyze_youtube_metadata, estimate_time)
 from .roles import RoleStore, can as role_can
 from .website import (assert_public_url, crawl_result_to_website_data,
                       crawl_website_chapters, extract_readable,
                       fetch_website, preview_website_chapters)
+from .youtube import (TRANSCRIPTION_MODELS, YouTubeCancelled,
+                      fetch_youtube_metadata, parse_youtube_url,
+                      youtube_setup_status)
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -100,7 +107,8 @@ def default_model(models: list[str] | None = None) -> str:
     return _default_from(available_models() if models is None else models)
 STAGES = [
     ("queued", "Queued"),
-    ("download", "Download / upload"),
+    ("download", "Download / upload / fetch audio"),
+    ("transcription", "Local transcription (YouTube)"),
     ("ocr", "OCR pages"),
     ("correction", "LLM OCR correction"),
     ("segmentation", "Segmentation"),
@@ -320,6 +328,7 @@ def load_processed_chunks(job_dir: Path,
                         "summary": v.get("summary", ""),
                         "bhavam": v.get("bhavam", ""),
                         "note": v.get("note", ""),
+                        "timestamp_label": v.get("timestamp_label", ""),
                     },
                     "id": v.get("id", path.stem),
                     "has_image": bool(v.get("image_path")) or (
@@ -330,13 +339,20 @@ def load_processed_chunks(job_dir: Path,
                     "quality_flags": v.get("quality_flags") or [],
                     "label": (
                         f"Paragraph {v.get('global_index') or v.get('number')} "
+                        f"[YouTube {v.get('timestamp_label')}]"
+                        if v.get('timestamp_label')
+                        else f"Paragraph {v.get('global_index') or v.get('number')} "
                         f"(PDF page {v.get('source_page')})"
                         if v.get('kind') == 'paragraph'
                         or v.get('source_language') in {'hindi', 'english'}
                         else f"Verse {v.get('number') or v.get('global_index')} "
                         f"(PDF page {v.get('source_page')})"),
+                    "timestamp_label": v.get("timestamp_label", ""),
+                    "source_url": v.get("source_url", ""),
                     "text": text,
                 })
+    if any(c.get("timestamp_label") for c in chunks):
+        return chunks
     corrected = output / f"{output_name}.corrected.txt"
     if not corrected.exists():
         corrected = output / "telugu-book.corrected.txt"
@@ -539,6 +555,14 @@ def _default_web_options() -> dict:
         "website_crawl": False,
         "website_max_chapters": 60,
         "include_glossary": True,
+        "youtube_use_captions": cfg.youtube_use_captions,
+        "youtube_transcription_engine": cfg.youtube_transcription_engine,
+        "youtube_transcription_model": cfg.youtube_transcription_model,
+        "youtube_show_timestamps": cfg.youtube_show_timestamps,
+        "youtube_cleanup_transcript": cfg.youtube_cleanup_transcript,
+        "youtube_max_videos": cfg.youtube_max_videos,
+        "youtube_section_minutes": cfg.youtube_section_minutes,
+        "youtube_sample_minutes": cfg.youtube_sample_minutes,
     }
 
 
@@ -696,6 +720,31 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             "Maximum website chapters", 1, 500),
         "include_glossary": _bool_from(
             merged.get("include_glossary", True), "Glossary appendix"),
+        "youtube_use_captions": _bool_from(
+            merged.get("youtube_use_captions", False),
+            "YouTube captions fast path"),
+        "youtube_transcription_engine": _choice_from(
+            merged.get("youtube_transcription_engine") or "auto",
+            "YouTube transcription engine",
+            {"auto", "mlx-whisper", "faster-whisper", "openai-whisper"}),
+        "youtube_transcription_model": _choice_from(
+            merged.get("youtube_transcription_model") or "large-v3-turbo",
+            "YouTube transcription model", set(TRANSCRIPTION_MODELS)),
+        "youtube_show_timestamps": _bool_from(
+            merged.get("youtube_show_timestamps", False),
+            "Show YouTube timestamps"),
+        "youtube_cleanup_transcript": _bool_from(
+            merged.get("youtube_cleanup_transcript", True),
+            "Clean up YouTube transcript"),
+        "youtube_max_videos": _int_from(
+            merged.get("youtube_max_videos", 20),
+            "Maximum playlist videos", 1, 100),
+        "youtube_section_minutes": _int_from(
+            merged.get("youtube_section_minutes", 10),
+            "YouTube section minutes", 1, 120),
+        "youtube_sample_minutes": _int_from(
+            merged.get("youtube_sample_minutes", 10),
+            "YouTube sample minutes", 1, 180),
     }
     # Legacy jobs stored only quality_review: False meant no review.
     # New UI sends review_mode; keep the bool in sync either way.
@@ -748,6 +797,15 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         generation_mode=options["generation_mode"],
         review_mode=options["review_mode"],
         quality_review=options["quality_review"],
+        youtube_use_captions=options["youtube_use_captions"],
+        youtube_transcription_engine=options[
+            "youtube_transcription_engine"],
+        youtube_transcription_model=options["youtube_transcription_model"],
+        youtube_show_timestamps=options["youtube_show_timestamps"],
+        youtube_cleanup_transcript=options["youtube_cleanup_transcript"],
+        youtube_max_videos=options["youtube_max_videos"],
+        youtube_section_minutes=options["youtube_section_minutes"],
+        youtube_sample_minutes=options["youtube_sample_minutes"],
     ).validate()
     return options
 
@@ -756,17 +814,31 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
     """Build the pipeline Config from a job's stored web options."""
     options = _options_from({}, existing=job.get("options") or {})
     is_website = job.get("source_type") == "website"
+    is_youtube = job.get("source_type") == "youtube"
     return Config(
-        input_pdf=None if is_website else job_dir / "input.pdf",
+        input_pdf=None if (is_website or is_youtube)
+        else job_dir / "input.pdf",
         input_website=(job_dir / "website.json") if is_website else None,
         website_url=job.get("source_url") if is_website else None,
+        youtube_url=job.get("source_url") if is_youtube else None,
+        youtube_use_captions=options["youtube_use_captions"],
+        youtube_transcription_engine=options[
+            "youtube_transcription_engine"],
+        youtube_transcription_model=options["youtube_transcription_model"],
+        youtube_show_timestamps=options["youtube_show_timestamps"],
+        youtube_cleanup_transcript=options["youtube_cleanup_transcript"],
+        youtube_max_videos=options["youtube_max_videos"],
+        youtube_section_minutes=options["youtube_section_minutes"],
+        youtube_sample_minutes=options["youtube_sample_minutes"],
+        sample_mode=bool(options["sample"]) if is_youtube else False,
         output_dir=job_dir / "output",
         output_name=options["output_name"],
-        title=options["title"] or job.get("title"),
+        title=options["title"] or (None if is_youtube
+                                   else job.get("title")),
         subtitle=options["subtitle"],
         source_note=options["source_note"],
         introduction=options["introduction"],
-        pages=options["pages"],
+        pages=None if is_youtube else options["pages"],
         dpi=options["dpi"],
         source_language=options["source_language"],
         ocr=options["ocr"],
@@ -906,6 +978,8 @@ class JobManager:
             ("Corrected text", f"{name}.corrected.txt"),
             ("Raw OCR text", f"{name}.raw-ocr.txt"),
             ("Extracted website text", f"{name}.extracted.txt"),
+            ("YouTube transcript (timestamped)", "youtube-transcript.txt"),
+            ("YouTube metadata", "youtube-metadata.json"),
             ("Source PDF", "../input.pdf"),
             ("Source website (HTML)", "../source.html"),
         ]
@@ -964,11 +1038,13 @@ class JobManager:
     # -- creation / processing ---------------------------------------------
     def create_job(self, options: dict, source: dict) -> dict:
         options = _options_from(options)
+        if source.get("type") in {"website", "youtube"}:
+            options["pages"] = None
         job_id = uuid.uuid4().hex[:12]
         job = {
             "id": job_id,
             "title": options.get("title") or source.get("title") or "Telugu Book",
-            "source_type": source["type"],          # upload | url | website
+            "source_type": source["type"],  # upload | url | website | youtube
             "source_name": source.get("name", ""),
             "source_url": source.get("url", ""),
             "resolved_url": source.get("resolved_url", ""),
@@ -1091,6 +1167,15 @@ class JobManager:
         options = job.get("options") or {}
         name = options.get("output_name") or "telugu-book"
         out = self.job_dir(job["id"]) / "output" / f"{name}.epub"
+        source_note = options.get("source_note") or ""
+        if not source_note and job.get("source_type") == "youtube":
+            meta_path = (self.job_dir(job["id"]) / "output"
+                         / "youtube-metadata.json")
+            try:
+                source_note = str(json.loads(meta_path.read_text(
+                    encoding="utf-8")).get("source_note") or "")
+            except (OSError, json.JSONDecodeError, AttributeError):
+                source_note = ""
         write_epub(chapters, verses, out,
                    title=job.get("title") or "Telugu Book",
                    subtitle=options.get("subtitle") or "",
@@ -1098,10 +1183,16 @@ class JobManager:
                    glossary_entries=(build_glossary(chapters, verses)
                                      if options.get("include_glossary", True)
                                      else None),
-                   source_note=options.get("source_note") or "",
+                   source_note=source_note,
                    introduction=introduction,
                    source_language=options.get("source_language")
                    or "sanskrit",
+                   prose=(job.get("source_type") == "youtube"
+                          or options.get("source_language")
+                          in {"hindi", "english"}),
+                   show_timestamps=bool(
+                       job.get("source_type") == "youtube"
+                       and options.get("youtube_show_timestamps")),
                    show_devanagari=bool(options.get("show_devanagari", True)))
         self.emit(job, "status", f"EPUB ready: {out.name}",
                   stage="done", progress=100)
@@ -1149,7 +1240,11 @@ class JobManager:
                     text = build_chapter_text(
                         chapter, by_chapter.get(chapter.index, []),
                         source_language=(job.get("options") or {}).get(
-                            "source_language") or "sanskrit")
+                            "source_language") or "sanskrit",
+                        prose=(job.get("source_type") == "youtube"
+                               or (job.get("options") or {}).get(
+                                   "source_language")
+                               in {"hindi", "english"}))
                     if not text.strip():
                         continue
                     out = audio_dir / f"chapter-{chapter.index:02d}.wav"
@@ -1239,6 +1334,8 @@ class JobManager:
             raise ValueError("Job is already running")
         model_note = self._apply_updates(
             job, options, model, workers, quality_model)
+        if job.get("source_type") in {"website", "youtube"}:
+            job["options"]["pages"] = None
         job["operation"] = "process"
         job["status"] = "queued"
         job["error"] = ""
@@ -1262,6 +1359,11 @@ class JobManager:
             raise ValueError(
                 "Website jobs have no pages; use Resume with a larger "
                 "Maximum paragraphs to process more of the page")
+        if job.get("source_type") == "youtube":
+            raise ValueError(
+                "YouTube jobs have no pages; use Resume (untick Sample "
+                "mode for the full video/playlist, or raise Maximum "
+                "paragraphs)")
         existing = job["options"].get("pages")
         if not existing:
             raise ValueError("This job already covers the full book")
@@ -1337,6 +1439,9 @@ class JobManager:
                 if not exists and not saved.get("image_path"):
                     continue
                 unit = ("Paragraph" if saved.get("kind") == "paragraph"
+                        or saved.get("source_language")
+                        in {"hindi", "english", "telugu", "sanskrit"}
+                        and saved.get("timestamp_label")
                         or saved.get("source_language") in {"hindi", "english"}
                         else "Verse")
                 images.append({
@@ -1443,27 +1548,47 @@ class JobManager:
 
 
     def stop(self, job: dict) -> None:
-        """Cooperative stop for image/bhavam regeneration."""
+        """Cooperative stop: queued -> dequeue; running -> checkpoint stop.
+
+        Fetch/transcription check the stop event between chunks,
+        generation between paragraphs/verses, images between images.
+        Work already checkpointed is reused on Resume.
+        """
         if job["status"] not in {"queued", "running", "downloading"}:
             raise ValueError("Job is not running")
-        if job.get("operation") not in {
-                "regenerate-images", "regenerate-bhavam"}:
-            raise ValueError(
-                "Stop is available during Regenerate images/bhavam; "
-                "for a processing job, close/restart the server and "
-                "Resume from checkpoints")
+        if job["status"] == "queued" and self.job_queue.cancel(job["id"]):
+            job["status"] = "interrupted"
+            self.emit(job, "status",
+                      "Stopped before starting (removed from queue); "
+                      "Resume to run it later",
+                      stage="queued", progress=job.get("progress", 0))
+            return
         event = self._stop_events.get(job["id"])
         if event is None:
             event = self._stop_events[job["id"]] = threading.Event()
         event.set()
-        bhavam = job.get("operation") == "regenerate-bhavam"
-        self.emit(job, "status",
-                  ("Stopping bhavam regeneration after the current "
-                   "verse; completed bhavam and the previous book are kept"
-                   if bhavam else
-                   "Stopping image regeneration after the current image; "
-                   "completed images and the previous book are kept"),
-                  stage="generation" if bhavam else "images",
+        operation = job.get("operation")
+        if operation == "regenerate-bhavam":
+            message = ("Stopping bhavam regeneration after the current "
+                       "verse; completed bhavam and the previous book "
+                       "are kept")
+            stage = "generation"
+        elif operation == "regenerate-images":
+            message = ("Stopping image regeneration after the current "
+                       "image; completed images and the previous book "
+                       "are kept")
+            stage = "images"
+        elif job.get("source_type") == "youtube":
+            message = ("Stopping after the current YouTube fetch/"
+                       "transcription chunk or paragraph; downloaded "
+                       "audio, transcript chunks and finished "
+                       "paragraphs are checkpointed — Resume continues")
+            stage = job.get("stage") or "transcription"
+        else:
+            message = ("Stopping after the current page/verse; finished "
+                       "work is checkpointed — Resume continues")
+            stage = job.get("stage") or "generation"
+        self.emit(job, "status", message, stage=stage,
                   progress=job.get("progress", 5))
 
     def _process(self, job: dict, uploaded_bytes: bytes | None) -> None:
@@ -1526,7 +1651,15 @@ class JobManager:
                         + (f" {warning}" if warning else ""),
                         stage="done", progress=100)
                     return
-                if job.get("source_type") == "website":
+                if job.get("source_type") == "youtube":
+                    job["status"] = "downloading"
+                    self.emit(
+                        job, "progress",
+                        "YouTube: fetching metadata/audio, then local "
+                        "transcription (audio default; captions only "
+                        "if the Advanced option is on)",
+                        stage="download", progress=2)
+                elif job.get("source_type") == "website":
                     job["status"] = "downloading"
                     extraction_path = job_dir / "website.json"
                     checkpoint_usable = False
@@ -1627,10 +1760,14 @@ class JobManager:
 
                     download_pdf(resolved["download_url"], input_pdf, on_progress)
                 self.emit(job, "progress",
-                          "Website text ready; starting processing"
+                          "YouTube transcript ready; starting processing"
+                          if job.get("source_type") == "youtube"
+                          else "Website text ready; starting processing"
                           if job.get("source_type") == "website"
                           else "PDF ready; starting processing",
-                          stage="ocr", progress=10)
+                          stage=("transcription"
+                                 if job.get("source_type") == "youtube"
+                                 else "ocr"), progress=10)
                 job["status"] = "running"
                 options = _options_from(
                     {}, existing=job.get("options") or {})
@@ -1641,6 +1778,9 @@ class JobManager:
                                 "keep_completed_on_model_change"}},
                 }
                 config = _config_from_options(job, job_dir)
+                # Fresh stop event per run so Resume is not pre-stopped.
+                self._stop_events[job["id"]] = threading.Event()
+                config.cancel_event = self._stop_events[job["id"]]
                 if options.get("fresh_restart"):
                     # One-shot: consumed now that Config captured it.
                     job["options"]["fresh_restart"] = False
@@ -1648,16 +1788,21 @@ class JobManager:
                 report = self.pipeline_runner(
                     config, progress_callback=lambda msg: self._pipeline_event(job, msg))
                 job["report"] = report
+                if report.get("title") and not options.get("title"):
+                    job["title"] = report["title"]
                 job["status"] = "done"
                 self.emit(job, "done",
                           "Processing complete. You can now chat about this file.",
                           stage="done", progress=100)
-        except PipelineCancelled as exc:
+        except (PipelineCancelled, YouTubeCancelled) as exc:
             job["status"] = "interrupted"
             job["error"] = ""
             self.emit(job, "status", str(exc),
                       stage=("generation" if job.get("operation")
-                             == "regenerate-bhavam" else "images"),
+                             == "regenerate-bhavam"
+                             else "images" if job.get("operation")
+                             == "regenerate-images"
+                             else job.get("stage") or "generation"),
                       progress=job.get("progress", 5))
         except Exception as exc:  # surfaced in UI, never swallowed
             job["status"] = "failed"
@@ -1710,6 +1855,23 @@ class JobManager:
 def parse_progress(message: str, images: bool = True) -> tuple[str, float | None]:
     """Map a pipeline log line to (stage, overall percent)."""
     text = message.lower()
+    match = re.search(r"fetching youtube audio: (\d+)%", text)
+    if match:
+        return "download", 2 + 8 * int(match.group(1)) / 100
+    if "fetching youtube" in text or "youtube metadata" in text \
+            or "youtube playlist" in text or "youtube video" in text \
+            or "youtube captions" in text:
+        return "download", None
+    match = re.search(r"transcribing youtube audio: (\d+)%", text)
+    if match:
+        return "transcription", 10 + 35 * int(match.group(1)) / 100
+    if "transcription model" in text or "splitting youtube audio" in text \
+            or "youtube audio chunks" in text \
+            or "youtube audio fetched" in text \
+            or "youtube audio checkpoint" in text:
+        return "transcription", None
+    if "youtube transcript ready" in text:
+        return "transcription", 48
     match = re.search(r"page (\d+)/(\d+).*?(rendering/ocr|ocr checkpoint)", text)
     if match:
         done, total = int(match.group(1)), int(match.group(2))
@@ -1733,6 +1895,10 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
     match = re.search(r"verse (\d+)/(\d+)", text)
     if match and ("pratipadartha" in text or "done" in text
                   or "previously failed" in text):
+        return "generation", None
+    if re.search(r"paragraph \d+/\d+", text) and (
+            "telugu translation" in text or "done" in text
+            or "previously failed" in text):
         return "generation", None
     match = re.search(r"regenerate bhavam (\d+)/(\d+)", text)
     if match:
@@ -2494,6 +2660,35 @@ class WebApp:
                         role = str(payload.get("role") or "editor")
                         self.send_json({"code": app.regenerate_code(role),
                                         "role": role})
+                    elif path == "/api/precheck/youtube":
+                        if not self.require_role("create"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        url = str(payload.get("url") or "").strip()
+                        if not url:
+                            raise ValueError("Paste a YouTube URL first")
+                        parse_youtube_url(url)  # host/id validation
+                        options = _options_from(payload)
+                        metadata = fetch_youtube_metadata(
+                            url,
+                            max_videos=options["youtube_max_videos"])
+                        analysis = analyze_youtube_metadata(
+                            metadata, model=options.get("model"),
+                            workers=options.get("workers", 4),
+                            transcription_engine=options[
+                                "youtube_transcription_engine"],
+                            transcription_model=options[
+                                "youtube_transcription_model"],
+                            use_captions=options["youtube_use_captions"],
+                            sample_minutes=options[
+                                "youtube_sample_minutes"])
+                        analysis["time_estimate"] = {
+                            "minutes_low": analysis["total_minutes_low"],
+                            "minutes_likely": analysis[
+                                "total_minutes_likely"],
+                            "minutes_high": analysis["total_minutes_high"],
+                        }
+                        self.send_json({"precheck": analysis})
                     elif path == "/api/precheck/website":
                         if not self.require_role("create"):
                             return
@@ -2744,9 +2939,9 @@ class WebApp:
                     options = _options_from(fields)
                     if options["source_language"] == "auto":
                         raise ValueError(
-                            "Source language Auto is for Website URL "
-                            "sources; choose Sanskrit, Telugu, Hindi or "
-                            "English for a PDF")
+                            "Source language Auto is for Website/YouTube "
+                            "URL sources; choose Sanskrit, Telugu, Hindi "
+                            "or English for a PDF")
                     job = manager.create_job(options, {
                         "type": "upload", "name": _safe_filename(filename),
                         "title": Path(filename).stem})
@@ -2758,30 +2953,45 @@ class WebApp:
                     payload = json.loads(body or b"{}")
                     url = (payload.get("url") or "").strip()
                     source_type = (payload.get("source_type") or "url")
-                    if source_type not in {"url", "website"}:
+                    if source_type not in {"url", "website", "youtube"}:
                         raise ValueError("Unknown source type")
                     if not url:
                         raise ValueError(
+                            "Paste a YouTube video or playlist URL first"
+                            if source_type == "youtube" else
                             "Paste a website URL first"
                             if source_type == "website" else
                             "Paste a PDF or archive.org URL first")
-                    assert_public_url(url)
+                    if source_type == "youtube":
+                        # Exact YouTube host/id validation; private/local
+                        # and lookalike hosts are rejected here.
+                        url = parse_youtube_url(url).canonical_url
+                    else:
+                        assert_public_url(url)
                     options = _options_from(payload)
                     if source_type == "website":
                         # Pages do not apply; sample = first paragraphs.
                         options["pages"] = None
                         if options["sample"] and not options["max_verses"]:
                             options["max_verses"] = 12
+                    elif source_type == "youtube":
+                        # Pages do not apply; sample = first minutes.
+                        options["pages"] = None
                     elif options["source_language"] == "auto":
                         raise ValueError(
-                            "Source language Auto is for Website URL "
-                            "sources; choose Sanskrit, Telugu, Hindi or "
-                            "English for a PDF")
+                            "Source language Auto is for Website/YouTube "
+                            "URL sources; choose Sanskrit, Telugu, Hindi "
+                            "or English for a PDF")
                     job = manager.create_job(options, {
                         "type": source_type, "url": url, "name": url,
                         "title": options.get("title") or "Telugu Book"})
-                    manager.emit(job, "progress", f"URL received: {url}",
-                                 stage="download", progress=1)
+                    manager.emit(
+                        job, "progress",
+                        f"YouTube URL received: {url} (audio will be "
+                        "fetched and transcribed locally)"
+                        if source_type == "youtube"
+                        else f"URL received: {url}",
+                        stage="download", progress=1)
                     manager.start(job)
                 self.send_json({"job": manager.public(job)}, 201)
 
@@ -2871,7 +3081,29 @@ def health(backend: str = "ollama",
         checks.append({"label": label, "ok": False, "detail": str(exc)})
     ok, detail = image_backend_available(image_model or None)
     checks.append({"label": "Local images", "ok": ok, "detail": detail})
-    return {"checks": checks}
+    yt = youtube_setup_status()
+    checks.append({
+        "label": "YouTube fetch (yt-dlp)", "ok": yt["yt_dlp"],
+        "optional": True,
+        "detail": yt["yt_dlp_detail"] if yt["yt_dlp"] else
+        "not found — needed only for YouTube books. " + yt["setup_hint"]})
+    checks.append({
+        "label": "YouTube audio decode (ffmpeg)", "ok": yt["ffmpeg"],
+        "optional": True,
+        "detail": yt["ffmpeg_detail"] if yt["ffmpeg"] else
+        "not found — needed only for YouTube books. " + yt["setup_hint"]})
+    checks.append({
+        "label": "YouTube transcription (local Whisper)",
+        "ok": bool(yt["engine"]), "optional": True,
+        "detail": (f"{yt['engine']} ready (mlx-whisper preferred on "
+                   "Apple Silicon, then faster-whisper, then "
+                   "openai-whisper); transcription model downloads "
+                   "once on first use"
+                   if yt["engine"] else
+                   "no mlx-whisper/faster-whisper/openai-whisper "
+                   "installed — needed only for YouTube books. "
+                   + yt["setup_hint"])})
+    return {"checks": checks, "youtube": yt}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3034,7 +3266,7 @@ padding-top:20px;border-top:1px solid var(--line)}
 background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:13.5px;font-weight:850;
 margin-right:10px;flex:0 0 auto;box-shadow:0 4px 10px -3px rgba(201,162,39,.8)}
 .tabs{display:flex;gap:6px;background:#e8edfb;border-radius:15px;padding:5px;margin:12px 0}
-.sourcecards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;background:none;padding:0;margin:14px 0 4px}
+.sourcecards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;background:none;padding:0;margin:14px 0 4px}
 .sourcecards button{background:#fff;border:2px solid var(--line2);border-radius:17px;padding:18px 16px;text-align:left;
 color:var(--ink);min-height:118px;box-shadow:var(--shadow)}
 .sourcecards button:hover{border-color:#bcc9e6;transform:translateY(-2px);filter:none}
@@ -3156,7 +3388,7 @@ padding:8px 2px;min-height:54px;font-size:10.5px;font-weight:700;display:flex;fl
 .bottomnav button:hover{transform:none;filter:none;color:#fff}
 .bottomnav button.active{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
 /* ---------- responsive ---------- */
-@media(max-width:1020px){.hero-grid{grid-template-columns:1fr;gap:18px}.statgrid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:1020px){.sourcecards{grid-template-columns:repeat(2,1fr)}.hero-grid{grid-template-columns:1fr;gap:18px}.statgrid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:900px){
 .sidebar{transform:translateX(-106%);width:274px;box-shadow:0 0 50px rgba(0,0,0,.4)}
 body.nav-open .sidebar{transform:none}.content{margin-left:0!important}
@@ -3198,7 +3430,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <section class="view" id="view-dashboard" data-view="dashboard">
  <div class="hero"><div class="hero-grid">
   <div><h2>Make a Telugu book</h2>
-  <p>Choose a Sanskrit, Telugu, Hindi or English book or webpage. Everything runs locally on this Mac — just follow the three steps.</p>
+  <p>Choose a Sanskrit, Telugu, Hindi or English book, webpage or YouTube video. Everything runs locally on this Mac — just follow the three steps.</p>
   <button type="button" class="primary" data-go="new">＋ Start a New Book</button></div>
   <div class="heropanel"><div class="herolabel">Your current book</div>
    <div id="dashSelected">No book selected yet.</div>
@@ -3222,6 +3454,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <div class="stephead" style="margin-top:0"><span class="step">1</span>Where is your book?</div>
   <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></span><span class="srctitle">PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
   <button id="tabUrl"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></span><span class="srctitle">PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
+  <button id="tabYoutube"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="4"/><path d="m10 9.5 5 2.5-5 2.5z"/></svg></span><span class="srctitle">YouTube URL</span><span class="srcdesc">Video/playlist audio → local transcript → Telugu book</span></button>
   <button id="tabWebsite"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span><span class="srctitle">Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
   <div id="localPane"><label>PDF from this computer</label><p class="helptext">Scanned or digital PDF. Large books are fine.</p>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
@@ -3232,16 +3465,24 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
    <label class="check"><input id="websiteCrawl" data-scope="new" data-option="website_crawl" type="checkbox"> <b>Multi-chapter website book</b> — follow same-site chapter links (index/sidebar/next chapter) into one book</label>
    <label>Maximum website chapters</label><input id="websiteMaxChapters" data-scope="new" data-option="website_max_chapters" type="number" value="60" min="1" max="500">
    <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Telugu-script page → Telugu verse mode, Devanagari page → Hindi, otherwise English), Hindi/English, Sanskrit for Devanagari verse mode, or Telugu for Telugu-script Sanskrit verses. Pages are ignored; use Maximum verses/paragraphs / Sample mode.</p></div>
-<div class="stephead"><span class="step">2</span>Language &amp; pages</div>
+  <div id="youtubePane" hidden><label>YouTube video or playlist URL</label>
+   <input id="youtubeUrl" placeholder="https://www.youtube.com/watch?v=… or https://youtu.be/…">
+   <p class="muted">The video <b>audio</b> is fetched with yt-dlp and transcribed <b>locally</b> on this Mac (Whisper), then translated paragraph-wise into Telugu. Chapters come from YouTube chapters when present, otherwise time sections. A playlist becomes one chapter per video (cap in the Advanced section). Private/age-restricted videos cannot be fetched. Only the link you paste is fetched; transcription/translation stay local.</p>
+   <label>Transcription model (local Whisper)</label>
+   <select id="youtubeTranscriptionModel" data-scope="new" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo" selected>Large v3 Turbo — recommended quality/speed · ~1.6 GB first download</option><option value="large-v3">Large v3 — slowest, best accuracy · ~3.1 GB first download</option></select>
+   <p class="helptext">First use downloads the selected transcription model once (size in the label), then it runs locally/offline. Keep the Mac awake. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
+   <div id="youtubeSetupHint" class="muted">Checking YouTube setup (yt-dlp, ffmpeg, local Whisper)…</div></div>
+<div class="stephead"><span class="step">2</span>Language &amp; pages / minutes</div>
 <label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
    <option value="sanskrit" selected>Sanskrit — Devanagari verses, pratipadartha, tatparyam, vivaranam</option>
    <option value="telugu">Telugu — Telugu-script Sanskrit verses, pratipadartha, tatparyam, vivaranam</option>
-   <option value="auto">Auto — website only (Telugu script → Telugu, Devanagari → Hindi, else English)</option>
+   <option value="auto">Auto — website/YouTube only (detect script / spoken language)</option>
    <option value="hindi">Hindi — paragraph-wise Telugu translation</option>
    <option value="english">English — paragraph-wise Telugu translation</option></select>
+  <p class="helptext">For <b>YouTube</b>, every spoken language (Sanskrit/Hindi/English/Telugu/Auto) becomes paragraph-wise Telugu; Telugu speech stays Telugu with cleanup. Pages are ignored for YouTube — Sample mode uses the first minutes (Advanced → YouTube → Sample minutes).</p>
   <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, <b>10-20</b> for a section, or leave blank for the full book.</p><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
   <div><label>Maximum verses / paragraphs</label><input id="maxVerses" data-scope="new" data-option="max_verses" type="number" min="1" max="100000" placeholder="blank = no limit"></div></div>
-  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> <b>Sample first (recommended)</b> — pages 1–5 (PDF) or first 12 paragraphs (webpage). Check quality before the full book.</label>
+  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> <b>Sample first (recommended)</b> — pages 1–5 (PDF), first 12 paragraphs (webpage), or first minutes (YouTube; Advanced → Sample minutes, default 10). Check quality before the full book.</label>
 <label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
   <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
   <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
@@ -3259,6 +3500,16 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <p class="muted">Every processing option is here. Defaults are sensible; changing some options on Resume redoes only the affected checkpoints (for example OCR settings redo OCR, model settings redo generation).</p>
   <label>Output file name</label><input id="OutputName" data-scope="new" data-option="output_name" type="text" value="telugu-book" placeholder="telugu-book" >
   <label>Book introduction (optional; blank = generate locally)</label><textarea id="Introduction" data-scope="new" data-option="introduction" rows="4" placeholder="Leave blank to generate from the processed book"></textarea>
+<h3>YouTube</h3>
+  <p class="muted">Default: the video <b>audio</b> is fetched and transcribed locally. Captions are only a fast-path option below.</p>
+  <label class="check"><input id="YoutubeUseCaptions" data-scope="new" data-option="youtube_use_captions" type="checkbox"> <b>Use YouTube captions if available (fast path)</b> — instead of transcribing the audio; falls back to audio transcription if no suitable captions exist</label>
+  <label>Transcription engine (local)</label><select id="YoutubeTranscriptionEngine" data-scope="new" data-option="youtube_transcription_engine"><option value="auto" selected>Auto — mlx-whisper on Apple Silicon if installed, else faster-whisper, else openai-whisper</option><option value="mlx-whisper">mlx-whisper (Apple Silicon)</option><option value="faster-whisper">faster-whisper</option><option value="openai-whisper">openai-whisper</option></select>
+  
+  <label class="check"><input id="YoutubeCleanupTranscript" data-scope="new" data-option="youtube_cleanup_transcript" type="checkbox" checked> Clean up transcript while translating (punctuation, fillers, obvious hearing errors)</label>
+  <label class="check"><input id="YoutubeShowTimestamps" data-scope="new" data-option="youtube_show_timestamps" type="checkbox"> Show timestamps [MM:SS] before paragraphs in PDF/Word/EPUB</label>
+  <label>Maximum playlist videos</label><input id="YoutubeMaxVideos" data-scope="new" data-option="youtube_max_videos" type="number" value="20" min="1" max="100">
+  <label>Time-section length (minutes, when the video has no chapters)</label><input id="YoutubeSectionMinutes" data-scope="new" data-option="youtube_section_minutes" type="number" value="10" min="1" max="120">
+  <label>Sample minutes (Sample mode = first N minutes)</label><input id="YoutubeSampleMinutes" data-scope="new" data-option="youtube_sample_minutes" type="number" value="10" min="1" max="180">
   <h3>Models</h3>
   <label>Correction model (OCR/page/verse correction)</label><select id="CorrectionModel" data-scope="new" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="ReviewModel" data-scope="new" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
@@ -3319,7 +3570,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <div class="row"><button class="secondary" id="resume" disabled>Resume</button>
   <button class="secondary" id="goRegenerateImages" disabled>Regenerate images</button>
   <button class="secondary" id="goRegenerateBhavam" disabled>Regenerate bhavam</button>
-  <button class="secondary" id="stopImages" disabled>Stop regeneration</button>
+  <button class="secondary" id="stopImages" disabled>Stop</button>
   <button class="secondary" id="delete" disabled>Delete job</button></div>
   <details class="advanced"><summary>Resume / process more pages — settings</summary>
   <label>Process more pages in this same book/job</label>
@@ -3340,9 +3591,19 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <label>Source language (set at job creation)</label><input id="moreSourceLanguage" disabled>
   <label>Output file name (set at job creation)</label><input id="moreOutputName" disabled>
   <label>Pages in this job (Resume only; use Process more pages to add)</label><input id="moreJobPages" data-scope="more" data-option="pages" type="text" value="" placeholder="blank = full book" >
-  <label class="check"><input id="moreSample" data-scope="more" data-option="sample" type="checkbox"> Sample mode (pages 1–5 if no pages chosen)</label>
+  <label class="check"><input id="moreSample" data-scope="more" data-option="sample" type="checkbox"> Sample mode (PDF pages 1–5; YouTube first minutes — untick and Resume for the full video)</label>
   <label>Maximum verses / paragraphs (blank = no limit)</label><input id="moreMaxVerses" data-scope="more" data-option="max_verses" type="number" value="" placeholder="e.g. 12 or 28" min="1" max="100000">
   <label>Book introduction (optional; blank = generate locally)</label><textarea id="moreIntroduction" data-scope="more" data-option="introduction" rows="4" placeholder="Leave blank to generate from the processed book"></textarea>
+<h3>YouTube</h3>
+  <p class="muted">Default: the video <b>audio</b> is fetched and transcribed locally. Captions are only a fast-path option below.</p>
+  <label class="check"><input id="moreYoutubeUseCaptions" data-scope="more" data-option="youtube_use_captions" type="checkbox"> <b>Use YouTube captions if available (fast path)</b> — instead of transcribing the audio; falls back to audio transcription if no suitable captions exist</label>
+  <label>Transcription engine (local)</label><select id="moreYoutubeTranscriptionEngine" data-scope="more" data-option="youtube_transcription_engine"><option value="auto" selected>Auto — mlx-whisper on Apple Silicon if installed, else faster-whisper, else openai-whisper</option><option value="mlx-whisper">mlx-whisper (Apple Silicon)</option><option value="faster-whisper">faster-whisper</option><option value="openai-whisper">openai-whisper</option></select>
+  <label>Transcription model (local Whisper)</label><select id="moreYoutubeTranscriptionModel" data-scope="more" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo" selected>Large v3 Turbo — recommended quality/speed · ~1.6 GB first download</option><option value="large-v3">Large v3 — slowest, best accuracy · ~3.1 GB first download</option></select>
+  <label class="check"><input id="moreYoutubeCleanupTranscript" data-scope="more" data-option="youtube_cleanup_transcript" type="checkbox" checked> Clean up transcript while translating (punctuation, fillers, obvious hearing errors)</label>
+  <label class="check"><input id="moreYoutubeShowTimestamps" data-scope="more" data-option="youtube_show_timestamps" type="checkbox"> Show timestamps [MM:SS] before paragraphs in PDF/Word/EPUB</label>
+  <label>Maximum playlist videos</label><input id="moreYoutubeMaxVideos" data-scope="more" data-option="youtube_max_videos" type="number" value="20" min="1" max="100">
+  <label>Time-section length (minutes, when the video has no chapters)</label><input id="moreYoutubeSectionMinutes" data-scope="more" data-option="youtube_section_minutes" type="number" value="10" min="1" max="120">
+  <label>Sample minutes (Sample mode = first N minutes)</label><input id="moreYoutubeSampleMinutes" data-scope="more" data-option="youtube_sample_minutes" type="number" value="10" min="1" max="180">
   <h3>Models</h3>
   <label>Correction model (OCR/page/verse correction)</label><select id="moreCorrectionModel" data-scope="more" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="moreReviewModel" data-scope="more" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
@@ -3402,7 +3663,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </section>
 <section class="view narrow" id="view-chat" data-view="chat" hidden>
  <div class="panel" id="panel-chat"><div class="card"><div class="muted selectedJobLabel" style="margin-bottom:10px">No job selected</div>
- <div id="chat"><div class="msg assistant">Process a PDF or website first. Then ask me about its verses/paragraphs, meanings, chapters or pages. Answers use only the processed file and show sources.</div></div>
+ <div id="chat"><div class="msg assistant">Process a PDF, webpage or YouTube video first. Then ask me about its verses/paragraphs, meanings, chapters, pages or timestamps. Answers use only the processed file and show sources.</div></div>
  <label>Your question</label>
  <textarea id="question" rows="3" placeholder="ఈ శ్లోకం తాత్పర్యం ఏమిటి? / What does chapter 3 verse 5 mean?"></textarea>
  <button id="ask" style="width:100%;margin-top:10px" disabled>Ask chatbot</button>
@@ -3451,9 +3712,10 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
-  <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, or paste a <b>Website URL</b> (public article page).</li>
-  <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website.</li>
-  <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs). Blank Pages means the full book.</li>
+  <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
+  <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
+  <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
+  <li>YouTube setup: <b>Settings &amp; Access → Setup status</b> shows yt-dlp, ffmpeg and the local Whisper engine. If missing, that one-time setup must be done once (ask Muse); after that YouTube books are Web-UI-only. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
   <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
@@ -3479,7 +3741,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 const $=id=>document.getElementById(id);
 const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
 const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
@@ -3525,7 +3787,7 @@ return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${
 <div class="jobtitlewrap"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>
 <div class="jobstatus">${esc(plainStatus(j))}</div></div>${badge(j.status)}</div>
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
-<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'webpage':'pages '+(o.pages||'full book'))}${counts}${chip(model,'model',model)}</div>
+<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'webpage':j.source_type==='youtube'?'YouTube':'pages '+(o.pages||'full book'))}${counts}${chip(model,'model',model)}</div>
 <div class="jobactions">${primary}${menu}</div></div>`}
 function renderDashboard(){$('dashTotal').textContent=jobs.length;
 const sum=k=>jobs.reduce((a,j)=>a+((j.report||{})[k]||0),0);
@@ -3547,7 +3809,7 @@ $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3-turbo',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -3562,13 +3824,14 @@ window.regenerateBhavam=async target=>{if(!selected){alert('Select a processed j
 async function stopImages(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/stop`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}renderJob(d.job);showView('log')}
 let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
-$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');
-function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';
-$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');
-if(m==='website'&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
+$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');
+function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';
+$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');
+if((m==='website'||m==='youtube')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
 async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model});const r=await fetch('/api/health?'+q);const d=await r.json();
-$('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}${c.ok?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
-const bad=d.checks.filter(c=>!c.ok);
+$('healthDetails').open=d.checks.some(c=>!c.ok&&!c.optional);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label)}</b>${c.optional?' (optional, YouTube only)':''} · ${esc(c.detail)}${c.ok||c.optional?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
+const bad=d.checks.filter(c=>!c.ok&&!c.optional);
+const yt=d.youtube||{};const yh=$('youtubeSetupHint');if(yh)yh.innerHTML=yt.audio_ready?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ YouTube setup incomplete: yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}. ${esc(yt.setup_hint||'See Settings & Access → Setup status.')}`;
 const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
 const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
@@ -3609,15 +3872,15 @@ $('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span
 (j.error?`<div class="bad">${esc(j.error)}</div>`:'');
 const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
-const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
+const r=j.report;$('stats').innerHTML=r?(r.source_type==='youtube'?`YouTube ${(r.youtube&&r.youtube.videos||[]).length} video(s) · transcript: ${esc(r.youtube?r.youtube.transcript_source||'audio':'audio')} · language ${esc(r.source_language||'')} · `:`Pages ${esc((r.pages_processed||[]).join(', '))} ·`)+` Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
 $('downloads').innerHTML=(j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>';
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
-$('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
+$('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages||['website','youtube'].includes(j.source_type);
 const runningJob=['queued','running','downloading'].includes(j.status);
 $('goRegenerateImages').disabled=runningJob;$('regenAllImages').disabled=runningJob;$('regenCoverImage').disabled=runningJob;
 $('goRegenerateBhavam').disabled=runningJob;$('regenAllBhavam').disabled=runningJob;
-$('stopImages').disabled=!(runningJob&&['regenerate-images','regenerate-bhavam'].includes(j.operation));$('stopImages2').disabled=!(runningJob&&j.operation==='regenerate-images');$('stopBhavam').disabled=!(runningJob&&j.operation==='regenerate-bhavam');
+$('stopImages').disabled=!runningJob;$('stopImages2').disabled=!(runningJob&&j.operation==='regenerate-images');$('stopBhavam').disabled=!(runningJob&&j.operation==='regenerate-bhavam');
 if(j.options&&j.options.model&&[...$('regenBhavamModel').options].some(o=>o.value===j.options.model))$('regenBhavamModel').value=j.options.model;
 if(j.options&&j.options.workers)$('regenBhavamWorkers').value=String(j.options.workers);
 document.querySelectorAll('[data-scope="more"]').forEach(el=>el.disabled=$('resume').disabled);
@@ -3644,13 +3907,15 @@ async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/$
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const teluguSource=f.source_language==='telugu';const prose=!teluguSource&&(f.translation||f.kind==='paragraph'||f.source_language==='hindi'||f.source_language==='english');const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${prose?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span><div class="row" style="margin-top:8px"><input id="note-${esc(v.id)}" placeholder="Add a note / comment…"><button class="secondary" onclick="addNote('${esc(v.id)}')">Add note</button><button class="secondary" onclick="toggleBookmark('${esc(v.id)}')">Bookmark</button></div></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=f.kind==='paragraph'||!!f.timestamp_label;const teluguSource=!prose&&f.source_language==='telugu';const proseFields=prose||f.translation||f.source_language==='hindi'||f.source_language==='english';const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:proseFields?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${proseFields?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span><div class="row" style="margin-top:8px"><input id="note-${esc(v.id)}" placeholder="Add a note / comment…"><button class="secondary" onclick="addNote('${esc(v.id)}')">Add note</button><button class="secondary" onclick="toggleBookmark('${esc(v.id)}')">Bookmark</button></div></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
-function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):($('websiteUrl').value.trim()||'paste a webpage link');
+function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):($('websiteUrl').value.trim()||'paste a webpage link');
 const lang=$('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language;
-$('startSummary').innerHTML=`<b>Ready to start:</b> ${esc(src)} · ${esc(lang)} · ${o.sample?'sample first':(mode==='website'?'webpage paragraphs':'pages '+(o.pages||'full book'))} · model ${esc(o.model||'none installed')} · workers ${esc(o.workers)} · images ${o.images?'on':'off'}${o.force_ocr?' · Force OCR on':''}.<br><span class="muted">Finished work is checkpointed; you can stop and Resume.</span>`}
+const scope=o.sample?(mode==='youtube'?`sample first ${o.youtube_sample_minutes} minutes`:'sample first'):(mode==='website'?'webpage paragraphs':mode==='youtube'?'full video/playlist':'pages '+(o.pages||'full book'));
+const yt=mode==='youtube'?` · transcription ${esc(o.youtube_transcription_model)}${o.youtube_use_captions?' · captions fast path':' · audio transcription'}`:'';
+$('startSummary').innerHTML=`<b>Ready to start:</b> ${esc(src)} · ${esc(lang)} · ${scope} · model ${esc(o.model||'none installed')} · workers ${esc(o.workers)} · images ${o.images?'on':'off'}${o.force_ocr&&mode!=='youtube'?' · Force OCR on':''}${yt}.<br><span class="muted">Finished work is checkpointed; you can stop and Resume.</span>`}
 document.querySelectorAll('#view-new input,#view-new select,#view-new textarea').forEach(el=>{el.addEventListener('input',updateSummary);el.addEventListener('change',updateSummary)});
 const _setMode=setMode;setMode=function(m){_setMode(m);updateSummary()};
 $('process').onclick=()=>{const o=options();const err=$('wizardError');err.style.display='none';
@@ -3658,11 +3923,12 @@ const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoVie
 if(mode==='local'&&!$('pdfFile').files[0])return fail('Step 1: choose a PDF file first.');
 if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / archive.org link, or choose Webpage for a normal webpage.');
 if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
-if(o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
+if(mode==='youtube'&&!$('youtubeUrl').value.trim())return fail('Step 1: paste the YouTube video or playlist link.');
+if(mode!=='youtube'&&mode!=='website'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
 if(!o.model)return fail('Step 3: no translation model is installed/selected. Open Settings & Access → Setup status.');
 $('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
-if(mode==='url'||mode==='website'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({...o,source_type:mode==='website'?'website':'url',url:mode==='website'?$('websiteUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
+if(mode==='url'||mode==='website'||mode==='youtube'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({...o,source_type:mode,url:mode==='website'?$('websiteUrl').value:mode==='youtube'?$('youtubeUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
 if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);toast('Book started — watch Progress');showView('log')}).catch(e=>alert(e.message)).finally(()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book'});return}
 const file=$('pdfFile').files[0];
 const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
@@ -3714,11 +3980,13 @@ $('queueList').innerHTML=q.length?q.map((id,i)=>{const j=jobs.find(x=>x.id===id)
 window.queueMove=async(id,dir)=>{await fetch(`/api/queue/${id}/move`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({direction:dir})});loadQueue();loadJobs()};
 window.queueCancel=async id=>{const r=await fetch(`/api/queue/${id}/cancel`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(!r.ok)alert(d.error);loadQueue();loadJobs()};
 $('precheckBtn').onclick=async()=>{const o=options();const out=$('precheckResult');out.textContent='Pre-checking (no generation)…';
-try{let d;if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('websiteUrl').value.trim(),website_crawl:o.website_crawl,website_max_chapters:o.website_max_chapters,model:o.model,workers:o.workers})});d=await r.json();if(!r.ok)throw Error(d.error)}
+try{let d;if(mode==='youtube'){if(!$('youtubeUrl').value.trim()){out.textContent='Paste a YouTube URL first.';return}const r=await fetch('/api/precheck/youtube',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...o,url:$('youtubeUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error)}
+else if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('websiteUrl').value.trim(),website_crawl:o.website_crawl,website_max_chapters:o.website_max_chapters,model:o.model,workers:o.workers})});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
-else{out.textContent='Pre-check works for a PDF file or Webpage source.';return}
+else{out.textContent='Pre-check works for a PDF file, Webpage or YouTube source.';return}
 const p=d.precheck||{};const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
-out.innerHTML=`<b>Pre-check:</b> ${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||p.sample_recommendation.reason||''):''}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
+const ytInfo=p.kind==='youtube'||p.video_count?`${esc(p.title||'')} · ${esc(p.video_count)} video(s) · duration ${esc(p.duration_label||'?')} · captions: ${esc((p.caption_languages||[]).join(', ')||'none listed')} · transcription ${esc(p.transcription?p.transcription.model+' ('+p.transcription.engine+')':'')} · `:'';
+out.innerHTML=`<b>Pre-check:</b> ${ytInfo}${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||p.sample_recommendation.reason||''):''}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
 $('bookSearchBtn').onclick=async()=>{if(!selected)return;const q=$('verseSearch').value.trim();const r=await fetch(`/api/jobs/${selected}/search?q=${encodeURIComponent(q)}`);const d=await r.json();
 $('bookSearchResults').innerHTML=r.ok?((d.results||[]).length?d.results.map(x=>`<div><b>${esc(x.label||x.verse_id)}</b> · ${esc(x.field_label||x.field)} — ${esc(x.snippet||'')}</div>`).join(''):'No matches.'):'Search failed: '+esc(d.error||'')};
 $('glossaryBtn').onclick=async()=>{if(!selected)return;const r=await fetch(`/api/jobs/${selected}/glossary`);const d=await r.json();
