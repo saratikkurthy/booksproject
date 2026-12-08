@@ -12,7 +12,9 @@ from __future__ import annotations
 import re
 
 from .models import UNREADABLE, Chapter, Verse
-from .transliteration import contains_devanagari, devanagari_to_telugu
+from .prose_text import is_separator_block, is_tiny_noncontent
+from .transliteration import (
+    contains_devanagari, contains_telugu, devanagari_to_telugu)
 
 _HEADING_WORDS = (
     # "ध्याय" also matches sandhi forms like प्रथमोऽध्यायः
@@ -31,18 +33,44 @@ _VERSE_END_RE = re.compile(
 _DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
+# OCR/correction variants of chapter words: अध्याय is routinely read as
+# अद्याय/अघ्याय/अध्यायम्, सर्ग as सग, परिच्छेद as परिछेद, etc. Headings are
+# recognised by an ordinal next to a heading word, a heading word at the
+# end of a short line, or अथ + heading word -- never by a heading word
+# merely occurring inside a verse line.
+_HEADING_WORD_RE = (
+    r"(?:अध्याय|अद्याय|अघ्याय|ऽध्याय|ध्याय|सर्ग|सग|परिच्छेद|परिछेद|"
+    r"खण्ड|खंड|काण्ड|कांड|प्रकरण|प्रकरन|उपदेश)")
+_ORDINAL_RE = (
+    r"(?:प्रथम|द्वितीय|तृतीय|चतुर्थ|पञ्चम|पंचम|षष्ठ|सप्तम|अष्टम|नवम|"
+    r"दशम|एकादश|द्वादश|त्रयोदश|चतुर्दश|पञ्चदश|पंचदश|षोडश|सप्तदश|"
+    r"अष्टादश|एकोनविंश|विंश|एकविंश|द्वाविंश|त्रयोविंश|चतुर्विंश|"
+    r"पञ्चविंश|षड्विंश|सप्तविंश|अष्टाविंश|एकोनत्रिंश|त्रिंश)")
+
+
 def _is_heading(line: str) -> bool:
     line = line.strip(" ।॥|")
     words = line.split()
-    if not line or len(line) > 90 or len(words) > 7:
+    if not line or len(line) > 100 or len(words) > 9:
         return False
+    compact = re.sub(r"[\s।॥|]", "", line)
+    # "अध्यायः ६" / "अध्याय 6" is a heading; a verse line ending in its
+    # printed number is not, even if it contains ध्याय.
     if re.search(r"[०-९0-9]$", line):
-        return False  # numbered verse line, even if it contains ध्याय
-    # Chapter headings end with the heading word (…ऽध्यायः, …सर्गः);
-    # verse lines merely containing ध्याय/माहात्म्य are not headings.
-    if re.search(r"(?:अध्याय|ऽध्याय|सर्ग|परिच्छेद|खण्ड|खंड|काण्ड|कांड|प्रकरण|उपदेश)ः?$", line):
+        return bool(re.fullmatch(
+            _HEADING_WORD_RE + r"[ःम्]*[०-९0-9]{1,3}", compact)
+            or re.fullmatch(
+                r"[०-९0-9]{1,3}" + _HEADING_WORD_RE + r"[ःम्]*", compact))
+    # Ordinal + heading word, allowing a short subtitle after it:
+    # षष्ठोऽध्यायः, षष्ठो अध्यायः दक्षचरितम्, अथ सप्तमः सर्गः.
+    if re.search(_ORDINAL_RE + r"[ोःम्]*" + _HEADING_WORD_RE, compact):
         return True
-    return line.startswith("अथ") and len(words) <= 3 and any(w in line for w in ("अध्याय", "सर्ग", "प्रकरण"))
+    # Heading word at the end of a short line: …ऽध्यायः, …सर्गः, अध्यायम्.
+    if len(words) <= 6 and re.search(
+            _HEADING_WORD_RE + r"[ःम्]*$", compact):
+        return True
+    return bool(line.startswith("अथ") and len(words) <= 5
+                and re.search(_HEADING_WORD_RE, compact))
 
 
 def _split_long(body: str, max_chars: int = 1400) -> list[str]:
@@ -125,7 +153,7 @@ def _clean_lines(text: str) -> list[str]:
         # If correction collapsed several numbered verses into one long
         # line, split after each inline verse number so segmentation can
         # still separate them.
-        if len(line) > 180:
+        if len(line) > 100:
             parts = re.split(r"(\s[०-९0-9]{1,3})\s+(?=[\u0900-\u097f])", line)
             parts = ["".join(parts[i:i + 2]).strip()
                      for i in range(0, len(parts), 2)]
@@ -183,13 +211,14 @@ def _is_colophon(line: str) -> bool:
     after इति), इति …कथनं नाम, इति … समाप्तम्.
     """
     text = line.strip(" ।॥|")
-    if not text or len(text) > 110:
+    if not text or len(text) > 140:
         return False
-    if not re.match(r"^(?:इति|इत्य|इतय)", text):
+    if not re.match(r"^(?:इति|इत्य|इतय|इती|इतिः)", text):
         return False
-    if re.search(r"(?:अध्याय|ध्याय|सर्ग|परिच्छेद|काण्ड|कांड)ः?$", text):
+    compact = re.sub(r"\s+", "", text)
+    if re.search(_HEADING_WORD_RE + r"[ःम्]*$", compact):
         return True
-    if re.search(r"(?:समाप्तम्|समाप्तः|समाप्ता)$", text):
+    if re.search(r"(?:समाप्तम्|समाप्तः|समाप्ता|समापतम्|समाप्त)$", compact):
         return True
     # इति <book>पुराणे <subtitle> नाम  (no chapter ordinal printed)
     return bool(re.search(r"नाम$", text)
@@ -225,7 +254,7 @@ def _colophon_subtitle(line: str) -> str:
                           "", word, count=1)
         word = re.sub(r"^श्री", "", word)
         # Chapter ordinal / heading words are not a subtitle.
-        if re.search(r"(?:अध्याय|ध्याय|सर्ग|परिच्छेद|काण्ड|कांड)ः?$", word):
+        if re.search(_HEADING_WORD_RE + r"[ःम्]*$", word):
             continue
         if word in {"नाम", "समाप्तम्", "समाप्तः", "समाप्ता"}:
             continue
@@ -408,6 +437,8 @@ def segment_pages(pages: list[tuple[int, str]],
                   source_language: str = "sanskrit") -> tuple[list[Chapter], list[Verse]]:
     if source_language in {"hindi", "english"}:
         return segment_prose_pages(pages, source_language)
+    if source_language == "telugu":
+        return segment_telugu_pages(pages)
     chapters: list[Chapter] = []
     verses: list[Verse] = []
     # Printed verse number per verse (None when inferred/unnumbered),
@@ -419,12 +450,54 @@ def segment_pages(pages: list[tuple[int, str]],
     buffer_page: int | None = None
     pending_speaker = ""
     expected_number: int | None = None
+    # A colophon closes its chapter. The next content starts a new
+    # chapter even when that chapter's heading was missed by OCR --
+    # previously those verses silently continued the finished chapter,
+    # merging later chapters and shifting every count after them.
+    chapter_closed = False
 
     def ensure_chapter(page: int | None) -> Chapter:
         if not chapters:
             chapters.append(
                 Chapter(1, "प्रारम्भः", devanagari_to_telugu("प्रारम्भः"), page))
         return chapters[-1]
+
+    def start_new_chapter(page: int | None,
+                          title: str | None = None) -> Chapter:
+        nonlocal chapter_closed, expected_number
+        index = len(chapters) + 1
+        if title is None:
+            digits = str(index).translate(
+                str.maketrans("0123456789", "०१२३४५६७८९"))
+            title = f"अध्यायः {digits}"
+        chapter = Chapter(index=index, title_devanagari=title,
+                          title_telugu=devanagari_to_telugu(title),
+                          source_page=page)
+        chapters.append(chapter)
+        chapter_closed = False
+        expected_number = 1
+        return chapter
+
+    def ensure_open_chapter(page: int | None) -> Chapter:
+        chapter = ensure_chapter(page)
+        if chapter_closed and any(
+                v.chapter_index == chapter.index for v in verses):
+            return start_new_chapter(page)
+        return chapter
+
+    def maybe_numbering_restart(number: int, page: int | None) -> bool:
+        # Printed numbering restarting at 1 (or 2 when verse 1's number
+        # was lost) after several verses is a chapter boundary even if
+        # both the heading and the previous colophon were missed.
+        nonlocal chapter_closed
+        if chapter_closed or number > 2:
+            return False
+        chapter = ensure_chapter(page)
+        count = sum(1 for v in verses if v.chapter_index == chapter.index)
+        if count >= 3 and (expected_number is None or expected_number > 3):
+            start_new_chapter(page)
+            return True
+        return False
 
     def chapter_local_number(chapter: Chapter) -> str:
         return str(sum(1 for v in verses
@@ -433,7 +506,7 @@ def segment_pages(pages: list[tuple[int, str]],
     def add_verse(body: str, number: str | None, page: int | None,
                   kind: str = "verse", speaker: str = "",
                   explicit: bool = False) -> None:
-        nonlocal pending_speaker
+        nonlocal pending_speaker, chapter_closed, expected_number
         body = re.sub(r"\n{3,}", "\n\n", body).strip(" \n।|")
         if not body:
             return
@@ -464,7 +537,11 @@ def segment_pages(pages: list[tuple[int, str]],
             if subtitle:
                 chapter.subtitle_devanagari = subtitle
                 chapter.subtitle_telugu = devanagari_to_telugu(subtitle)
+            chapter_closed = True
+            expected_number = None
             return
+        # First content after a colophon belongs to the next chapter.
+        chapter = ensure_open_chapter(page)
         if (_is_invocation(joined) and not any(
                 v.chapter_index == chapter.index for v in verses)):
             chapter.invocation_devanagari = joined
@@ -542,7 +619,7 @@ def segment_pages(pages: list[tuple[int, str]],
             stripped = line.strip(" ।॥|")
             # Invocation at the start of a chapter: never a verse.
             if _is_invocation(stripped) and not buffer:
-                chapter = ensure_chapter(page_no)
+                chapter = ensure_open_chapter(page_no)
                 if not any(v.chapter_index == chapter.index for v in verses):
                     chapter.invocation_devanagari = stripped
                     chapter.invocation_telugu = devanagari_to_telugu(stripped)
@@ -558,22 +635,20 @@ def segment_pages(pages: list[tuple[int, str]],
                     chapter.subtitle_devanagari = subtitle
                     chapter.subtitle_telugu = devanagari_to_telugu(subtitle)
                 expected_number = None
+                chapter_closed = True
                 continue
             if _is_heading(line):
                 flush_buffer()
                 title = stripped
                 current = ensure_chapter(page_no)
                 has_verses = any(v.chapter_index == current.index for v in verses)
-                if has_verses or current.colophon_devanagari:
-                    chapters.append(Chapter(
-                        index=len(chapters) + 1,
-                        title_devanagari=title,
-                        title_telugu=devanagari_to_telugu(title),
-                        source_page=page_no))
+                if has_verses:
+                    start_new_chapter(page_no, title)
                 else:
                     current.title_devanagari = title
                     current.title_telugu = devanagari_to_telugu(title)
                     current.source_page = page_no
+                    chapter_closed = False
                 expected_number = 1
                 pending_speaker = ""
                 continue
@@ -581,6 +656,8 @@ def segment_pages(pages: list[tuple[int, str]],
                     r"[\u0900-\u097f ]+(?:पुराणम्|पुराणं|ग्रन्थः|ग्रंथः)", stripped):
                 continue  # book title line on the first page
             if _is_speaker(line):
+                if not buffer:
+                    ensure_open_chapter(page_no)
                 # A speaker heading is a hard boundary even when the
                 # previous verse's printed number was lost. Previously it
                 # was merged into that verse (Varuna 1.7 + वरुण उवाच +
@@ -603,7 +680,12 @@ def segment_pages(pages: list[tuple[int, str]],
             if re.fullmatch(r"[०-९0-9]{1,4}", line):
                 number = int(line.translate(_DIGITS))
                 if buffer and (expected_number is None
-                               or abs(number - expected_number) <= 1):
+                               or abs(number - expected_number) <= 1
+                               or (len(buffer) >= 2 and number <= 2)
+                               or (len(buffer) >= 2
+                                   and expected_number < number
+                                   <= expected_number + 12)):
+                    maybe_numbering_restart(number, buffer_page or page_no)
                     add_verse("\n".join(buffer), str(number),
                               buffer_page or page_no, speaker=pending_speaker,
                               explicit=True)
@@ -619,6 +701,16 @@ def segment_pages(pages: list[tuple[int, str]],
             match = _VERSE_NUMBER_RE.match(line)
             body_line = match.group("body").strip() if match else ""
             if not match:
+                # Printed number merged with the last word: "... भजे१".
+                nospace = re.match(
+                    r"^(?P<body>.*[\u0900-\u097f])"
+                    r"(?P<num>[०-९0-9]{1,3})\s*$", line)
+                if nospace and expected_number is not None and int(
+                        nospace.group("num").translate(_DIGITS)) in (
+                        expected_number, 1, 2):
+                    match = nospace
+                    body_line = nospace.group("body").strip()
+            if not match:
                 suffix_match = _VERSE_NUMBER_SUFFIX_RE.match(line)
                 if suffix_match:
                     match = suffix_match
@@ -628,18 +720,25 @@ def segment_pages(pages: list[tuple[int, str]],
                                  + suffix_match.group("suffix"))
             if match:
                 number = int(match.group("num").translate(_DIGITS))
+                # Accept printed-number jumps: rejecting a jump (several
+                # verses merged, intermediate numbers lost) used to make
+                # every following number implausible too, merging a whole
+                # run of verses into one segment. A jump is split below.
                 plausible = (
                     expected_number is None
                     or number == expected_number
                     or (expected_number == 1 and number <= 3)
                     or abs(number - expected_number) <= 1
-                    or (buffer and expected_number < number
-                        <= expected_number + 3
-                        and len(" ".join(buffer)) > 80))
+                    or number <= 2
+                    or (expected_number < number <= expected_number + 12)
+                    or (buffer and len(buffer) >= 4
+                        and expected_number < number
+                        <= expected_number + len(buffer)))
                 if plausible and contains_devanagari(body_line):
                     if not buffer:
                         buffer_page = page_no
                     buffer.append(body_line)
+                    maybe_numbering_restart(number, buffer_page or page_no)
                     if (expected_number and number > expected_number
                             and len(buffer) >= 4):
                         # Several two-line verses merged because their
@@ -676,9 +775,16 @@ def segment_pages(pages: list[tuple[int, str]],
                     if not body or ("॥" not in segment and "||" not in segment):
                         continue
                     found = True
+                    if verse_match.group("num"):
+                        printed = int(verse_match.group("num").translate(
+                            _DIGITS))
+                        maybe_numbering_restart(
+                            printed, buffer_page or page_no)
                     add_verse(body, verse_match.group("num"),
                               buffer_page or page_no, speaker=pending_speaker,
                               explicit=bool(verse_match.group("num")))
+                    if verse_match.group("num"):
+                        expected_number = printed + 1
                     pending_speaker = ""
                     pos = verse_match.end()
                 rest = chunk[pos:].strip() if found else chunk
@@ -801,7 +907,9 @@ def segment_prose_pages(
 
     def add_paragraph(text: str, page: int | None) -> None:
         text = text.strip()
-        if not text:
+        if not text or is_tiny_noncontent(text):
+            # Separators / standalone numbers / punctuation-only blocks
+            # are not paragraphs; short real words are kept.
             return
         if UNREADABLE in text and text != UNREADABLE:
             parts = text.split(UNREADABLE)
@@ -867,6 +975,12 @@ def segment_prose_pages(
                 continue
             if re.fullmatch(r"[0-9०-९]{1,4}", line):
                 continue  # printed page number
+            if is_separator_block(line):
+                flush()  # *** / --- ends the paragraph; not content
+                previous_line = ""
+                continue
+            if is_tiny_noncontent(line):
+                continue  # punctuation/number fragment, not a paragraph
             if _is_prose_heading(line, source_language):
                 flush()
                 current = ensure_chapter(page_no)
@@ -916,4 +1030,326 @@ def segment_prose_pages(
     flush()
     if not chapters:
         ensure_chapter(pages[0][0] if pages else None)
+    return chapters, verses
+
+
+# ---------------------------------------------------------------------------
+# Telugu-script Sanskrit segmentation (website div/br text and PDF text)
+# ---------------------------------------------------------------------------
+
+_TELUGU_DIGITS = str.maketrans("౦౧౨౩౪౫౬౭౮౯", "0123456789")
+# Verse ending: ॥ 1 ॥ | ॥౧॥ | ॥ 32,33 ॥ | || 1 || | ॥
+_TELUGU_VERSE_END_RE = re.compile(
+    r"(?P<body>.*?)(?:॥|\|\|)\s*"
+    r"(?P<num>[0-9౦-౯]+(?:\s*,\s*[0-9౦-౯]+)?)?\s*(?:॥|\|\|)?",
+    re.DOTALL)
+_TELUGU_HEADING_RE = re.compile(
+    r"(?:అధ్యాయ|సర్గ|పరిచ్ఛేద|ఖండ|కాండ|ప్రకరణ|ఉపదేశ|స్తోత్ర|మాహాత్మ్య|"
+    r"ప్రపాఠక|అనువాక)")
+_TELUGU_SPEAKER_ENDINGS = ("ఉవాచ", "ఊచుః", "ఉవాచః", "ఆహ", "ప్రాహ")
+
+
+def _telugu_number_value(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    first = raw.split(",")[0].strip().translate(_TELUGU_DIGITS)
+    return first or None
+
+
+def _is_telugu_heading(line: str) -> bool:
+    text = line.strip(" ।॥|()")
+    words = text.split()
+    if not text or len(text) > 100 or len(words) > 9:
+        return False
+    if re.search(r"[0-9౦-౯]$", text):
+        return False
+    # Heading word at/near the end (…అధ్యాయః, …ప్రపాఠకః), or a short
+    # "అథ …" opening line naming a section.
+    if re.search(
+            r"(?:అధ్యాయ|ఽధ్యాయ|సర్గ|పరిచ్ఛేద|ఖండ|కాండ|ప్రకరణ|ఉపదేశ|"
+            r"ప్రపాఠక|అనువాక)[ఃం]?$", text):
+        return True
+    return bool(text.startswith("అథ") and len(words) <= 5
+                and _TELUGU_HEADING_RE.search(text))
+
+
+def _is_telugu_speaker(line: str) -> bool:
+    text = line.strip(" ।॥|")
+    words = text.split()
+    if not words or len(words) > 4:
+        return False
+    if words[-1] in _TELUGU_SPEAKER_ENDINGS:
+        return True
+    return len(words) <= 2 and len(text) <= 40 and text.endswith(
+        _TELUGU_SPEAKER_ENDINGS)
+
+
+def _is_telugu_invocation(line: str) -> bool:
+    text = line.strip(" ।॥|")
+    words = text.split()
+    if not words or len(words) > 6 or len(text) > 60:
+        return False
+    return bool(re.fullmatch(
+        r"(?:ఓం\s*)?(?:శ్రీ\s*)?[\u0c00-\u0c7f]{2,30}"
+        r"(?:\s+[\u0c00-\u0c7f]{2,30})?\s*నమః", text))
+
+
+def _is_telugu_colophon(line: str) -> bool:
+    text = line.strip(" ।॥|")
+    if not text or len(text) > 140:
+        return False
+    if not re.match(r"^(?:ఇతి|ఇత్య)", text):
+        return False
+    return bool(re.search(
+        r"(?:అధ్యాయ|సర్గ|పరిచ్ఛేద|కాండ|సమాప్తం|సమాప్తః|సమాప్తా)[ఃం]?$",
+        text) or text.endswith("నామ"))
+
+
+def segment_telugu_pages(
+        pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Verse]]:
+    """Segment Telugu-script Sanskrit into chapters and verse/paragraph units.
+
+    Units end at a double danda (with or without a printed number,
+    including combined numbers such as ॥ 32,33 ॥), at a numbered
+    single-danda ending, or at a blank line (paragraph). The original
+    Telugu text is kept exactly in source_text/telugu (devanagari mirrors
+    it for checkpoint compatibility); generation produces pratipadartha /
+    tatparyam / vivaranam / bhavam from it, and the book shows the
+    original once -- there is no Devanagari transliteration duplicate.
+    """
+    chapters: list[Chapter] = []
+    verses: list[Verse] = []
+    buffer: list[str] = []
+    buffer_page: int | None = None
+    pending_speaker = ""
+
+    def ensure_chapter(page: int | None) -> Chapter:
+        if not chapters:
+            chapters.append(Chapter(
+                index=1, title_devanagari="", title_telugu="",
+                source_page=page, title_source="", title_translation=""))
+        return chapters[-1]
+
+    def chapter_local_number(chapter: Chapter) -> str:
+        return str(sum(1 for v in verses
+                       if v.chapter_index == chapter.index) + 1)
+
+    def add_unit(body: str, number: str | None, page: int | None,
+                 kind: str = "verse", speaker: str = "") -> None:
+        nonlocal pending_speaker
+        body = re.sub(r"\n{3,}", "\n\n", body or "").strip(" \n")
+        # Strip a trailing verse-ending marker left by numbered endings;
+        # keep single dandas inside the verse.
+        body = re.sub(r"\s*(?:॥|\|\|)\s*$", "", body).strip()
+        if not body:
+            return
+        if UNREADABLE in body and body != UNREADABLE:
+            parts = body.split(UNREADABLE)
+            for index, part in enumerate(parts):
+                if part.strip():
+                    add_unit(part, number, page, kind=kind, speaker=speaker)
+                    speaker = ""
+                if index < len(parts) - 1:
+                    add_unit(UNREADABLE, None, page, kind="unreadable")
+            return
+        if len(body) > 1400:
+            for chunk in _split_long(body):
+                add_unit(chunk, number, page, kind=kind, speaker=speaker)
+                speaker = ""
+            return
+        chapter = ensure_chapter(page)
+        joined = re.sub(r"\s+", " ", body).strip()
+        if "\n" not in body and _is_telugu_speaker(body):
+            pending_speaker = body.strip(" ।॥|")
+            return
+        if _is_telugu_colophon(joined):
+            chapter.colophon_telugu = joined
+            chapter.colophon_devanagari = ""
+            return
+        if (_is_telugu_invocation(joined) and not any(
+                v.chapter_index == chapter.index for v in verses)):
+            chapter.invocation_telugu = joined
+            chapter.invocation_devanagari = ""
+            return
+        if body == UNREADABLE or not contains_telugu(body):
+            if verses and verses[-1].is_unreadable \
+                    and verses[-1].source_page == page:
+                return
+            if len(body) < 3 and UNREADABLE not in body:
+                return
+            verses.append(Verse(
+                id=f"v{len(verses) + 1:06d}",
+                global_index=len(verses) + 1,
+                chapter_index=chapter.index,
+                number=_telugu_number_value(number)
+                or chapter_local_number(chapter),
+                devanagari=UNREADABLE, telugu=UNREADABLE,
+                source_text=UNREADABLE, source_language="telugu",
+                source_page=page, kind="unreadable", status="unreadable"))
+            return
+        verses.append(Verse(
+            id=f"v{len(verses) + 1:06d}",
+            global_index=len(verses) + 1,
+            chapter_index=chapter.index,
+            number=_telugu_number_value(number)
+            or chapter_local_number(chapter),
+            # devanagari mirrors the Telugu original for checkpoint /
+            # generation compatibility; source_text is the canonical
+            # original and the book prints it once (see docx_book).
+            devanagari=body, telugu=body, source_text=body,
+            source_language="telugu",
+            speaker_devanagari=speaker, speaker_telugu=speaker,
+            source_page=page, kind=kind, status="pending"))
+
+    def flush_buffer(kind: str = "prose") -> None:
+        nonlocal buffer, pending_speaker
+        if not buffer:
+            return
+        chunk = "\n".join(buffer).strip()
+        buffer = []
+        if not chunk:
+            return
+        for para in re.split(r"\n\s*\n", chunk):
+            para = para.strip()
+            if para:
+                add_unit(para, None, buffer_page,
+                         kind="verse" if "।" in para else kind,
+                         speaker=pending_speaker)
+                pending_speaker = ""
+
+    # Repeated short lines across pages are running headers/footers.
+    repeated: set[str] = set()
+    if len(pages) >= 3:
+        counts: dict[str, int] = {}
+        for _page_no, text in pages:
+            for line in {ln.strip() for ln in text.splitlines()
+                         if ln.strip()}:
+                if len(line) <= 80 and not _is_telugu_heading(line) \
+                        and not _is_telugu_speaker(line):
+                    counts[line] = counts.get(line, 0) + 1
+        repeated = {line for line, count in counts.items()
+                    if count >= 3 and count >= len(pages) * 0.4}
+
+    for page_no, text in pages:
+        for raw in (text or "").splitlines():
+            line = re.sub(r"[ \t]+", " ",
+                          raw.replace("\u00a0", " ")).strip()
+            if not line:
+                flush_buffer()
+                continue
+            if line in repeated:
+                continue
+            stripped = line.strip(" ।॥|")
+            if _is_telugu_invocation(stripped) and not buffer:
+                chapter = ensure_chapter(page_no)
+                if not any(v.chapter_index == chapter.index
+                           for v in verses):
+                    chapter.invocation_telugu = stripped
+                    chapter.invocation_devanagari = ""
+                    continue
+            if _is_telugu_colophon(stripped):
+                flush_buffer()
+                chapter = ensure_chapter(page_no)
+                chapter.colophon_telugu = stripped
+                chapter.colophon_devanagari = ""
+                continue
+            if _is_telugu_heading(line):
+                flush_buffer()
+                current = ensure_chapter(page_no)
+                has_units = any(v.chapter_index == current.index
+                                for v in verses)
+                if has_units or current.colophon_telugu:
+                    chapters.append(Chapter(
+                        index=len(chapters) + 1,
+                        title_devanagari=stripped, title_telugu=stripped,
+                        source_page=page_no, title_source=stripped,
+                        title_translation=stripped))
+                else:
+                    current.title_devanagari = stripped
+                    current.title_telugu = stripped
+                    current.title_source = stripped
+                    current.title_translation = stripped
+                    current.source_page = page_no
+                pending_speaker = ""
+                continue
+            if _is_telugu_speaker(line):
+                flush_buffer()
+                pending_speaker = stripped
+                continue
+            if line == UNREADABLE:
+                flush_buffer()
+                add_unit(UNREADABLE, None, page_no, kind="unreadable")
+                continue
+            if re.fullmatch(r"[0-9౦-౯]{1,4}", line):
+                # Standalone printed verse number closing the buffer,
+                # otherwise a page number: never part of a verse.
+                if buffer:
+                    add_unit("\n".join(buffer), line,
+                             buffer_page or page_no,
+                             speaker=pending_speaker)
+                    buffer = []
+                    pending_speaker = ""
+                continue
+            if not buffer:
+                buffer_page = page_no
+            buffer.append(line)
+            chunk = "\n".join(buffer)
+            if "॥" in line or "||" in line:
+                buffer = []
+                pos = 0
+                found = False
+                for match in _TELUGU_VERSE_END_RE.finditer(chunk):
+                    body = match.group("body").strip()
+                    segment = chunk[match.start():match.end()]
+                    if not body or ("॥" not in segment
+                                    and "||" not in segment):
+                        continue
+                    found = True
+                    add_unit(body, match.group("num"),
+                             buffer_page or page_no,
+                             speaker=pending_speaker)
+                    pending_speaker = ""
+                    pos = match.end()
+                rest = chunk[pos:].strip() if found else chunk
+                if rest:
+                    buffer = [rest]
+                    buffer_page = page_no
+                continue
+            # Numbered single-danda ending: "... । 1" / "... । ౧"
+            numbered = re.match(
+                r"^(?P<body>.*[।|])\s*(?P<num>[0-9౦-౯]{1,4})\s*$",
+                line)
+            if numbered and contains_telugu(numbered.group("body")):
+                buffer[-1] = numbered.group("body").strip()
+                add_unit("\n".join(buffer), numbered.group("num"),
+                         buffer_page or page_no, speaker=pending_speaker)
+                buffer = []
+                pending_speaker = ""
+                continue
+    flush_buffer()
+    if not chapters:
+        ensure_chapter(pages[0][0] if pages else None)
+    # Printed numbers can repeat (e.g. anuvaka count lines ॥ 1 ॥ after
+    # verse 1). Duplicate/out-of-order headings are renumbered
+    # sequentially within the chapter; a genuine restart at 1 after
+    # many verses is kept.
+    for chapter in chapters:
+        chapter_units = [v for v in verses
+                         if v.chapter_index == chapter.index
+                         and not v.is_unreadable]
+        numbers = []
+        for verse in chapter_units:
+            try:
+                numbers.append(int(verse.number))
+            except (TypeError, ValueError):
+                numbers.append(None)
+        isolated = any(
+            b <= a and not (b == 1 and a > 5)
+            for a, b in zip(numbers, numbers[1:]))
+        if (len(numbers) > 1
+                and all(number is not None for number in numbers)
+                and isolated):
+            start = numbers[0]
+            for offset, verse in enumerate(chapter_units):
+                verse.number = str(start + offset)
     return chapters, verses

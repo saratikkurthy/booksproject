@@ -86,7 +86,7 @@ def run_checks(config: Config) -> list[Check]:
     telugu_font = _font_found("Telugu")
     checks.append(Check("Telugu font", bool(telugu_font),
                         telugu_font or "bundled Noto Serif Telugu will be installed for LibreOffice"))
-    if config.show_devanagari and config.source_language != "english":
+    if config.show_devanagari and config.source_language in {"sanskrit", "hindi"}:
         dev_font = _font_found("Devanagari")
         checks.append(Check("Devanagari font", bool(dev_font),
                             dev_font or "bundled Noto Serif Devanagari will be installed for LibreOffice", required=False))

@@ -35,6 +35,9 @@ from telugu_book.segmentation import segment_pages
 from telugu_book.transliteration import devanagari_to_telugu, word_count
 
 
+DETAILED_BHAVAM = " ".join(
+    [f"భావవివరణపదం{i}" for i in range(90)]) + "."
+
 class FakeLLM:
     """Deterministic stand-in: proves validation/re-ask without a real model."""
 
@@ -46,7 +49,7 @@ class FakeLLM:
                  max_tokens=None, context_tokens=None):
         self.calls.append(prompt)
         if json_mode and "bhavam" in prompt:
-            return json.dumps({"bhavam": "ధర్మక్షేత్రంలో ఏమి జరిగిందో ప్రశ్న.", "note": ""}, ensure_ascii=False)
+            return json.dumps({"bhavam": DETAILED_BHAVAM, "note": ""}, ensure_ascii=False)
         if json_mode:
             return json.dumps({"w": [
                 [1, "ధర్మక్షేత్రే", "ధర్మక్షేత్రంలో"],
@@ -203,6 +206,96 @@ class SegmentationTests(unittest.TestCase):
         self.assertIn("परित्राणाय", verses[4].devanagari)
         self.assertTrue(all("इतयुपपुराणे" not in v.devanagari
                             for v in verses))
+
+    def test_fuzzy_headings_colophon_and_restart_boundaries(self):
+        # OCR heading variants, a heading with subtitle, a missing
+        # heading after a colophon, and a missing heading+colophon
+        # detected only by numbering restart: 4 chapters, not 1-2.
+        text = (
+            "प्रथमोऽद्यायः\n"
+            "धर्मः कर्म च फलम् १\nभक्तिः ज्ञानं च शान्तिः २\n"
+            "सत्यं दया च क्षमा ३\nयोगः मोक्षः च आत्मा ४\n"
+            "इति श्रीग्रन्थे शान्तिकथनं प्रथमोऽध्यायः\n"
+            # heading missed; colophon above must open chapter 2
+            "धर्मः कर्म च फलम् १\nभक्तिः ज्ञानं च शान्तिः २\n"
+            "सत्यं दया च क्षमा ३\n"
+            "तृतीयो अध्यायः योगकथनम्\n"
+            "धर्मः कर्म च फलम् १\nभक्तिः ज्ञानं च शान्तिः २\n"
+            "सत्यं दया च क्षमा ३\nयोगः मोक्षः च आत्मा ४\n"
+            # heading and colophon missed; restart at १ opens chapter 4
+            "धर्मः कर्म च फलम् १\nभक्तिः ज्ञानं च शान्तिः २\n"
+            "सत्यं दया च क्षमा ३\n")
+        chapters, verses = segment_pages([(1, text)])
+        self.assertEqual(
+            [sum(1 for v in verses if v.chapter_index == c.index)
+             for c in chapters], [4, 3, 4, 3])
+        self.assertEqual([v.number for v in verses],
+                         ["1", "2", "3", "4", "1", "2", "3",
+                          "1", "2", "3", "4", "1", "2", "3"])
+
+    def test_merged_verses_split_at_printed_number_jump(self):
+        # Verses 3-5 merged, only printed number ५ survives: the jump
+        # must split them instead of merging the rest of the chapter.
+        text = (
+            "प्रथमोऽध्यायः\n"
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः\n"
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय १\n"
+            "एतं मे संशयं कृष्ण छेत्तुमर्हस्यशेषतः\n"
+            "त्वदन्यः संशयस्यास्य छेत्ता न ह्युपपद्यते २\n"
+            "बहूनि मे व्यतीतानि जन्मानि तव चार्जुन\n"
+            "तान्यहं वेद सर्वाणि न त्वं वेत्थ परन्तप\n"
+            "अजोऽपि सन्नव्ययात्मा भूतानामीश्वरोऽपि सन्\n"
+            "प्रकृतिं स्वामधिष्ठाय सम्भवाम्यात्ममायया\n"
+            "यदा यदा हि धर्मस्य ग्लानिर्भवति भारत\n"
+            "अभ्युत्थानमधर्मस्य तदात्मानं सृजाम्यहम् ५\n"
+            "परित्राणाय साधूनां विनाशाय च दुष्कृताम्\n"
+            "धर्मसंस्थापनार्थाय सम्भवामि युगे युगे ६\n")
+        _chapters, verses = segment_pages([(1, text)])
+        self.assertEqual([v.number for v in verses],
+                         ["1", "2", "3", "4", "5", "6"])
+
+    def test_twelve_chapters_mixed_heading_quality(self):
+        # Generic 12-chapter book: fuzzy headings, subtitle headings,
+        # colophon-only and restart-only boundaries, one merged run.
+        counts = [4, 3, 5, 4, 6, 3, 4, 5, 3, 4, 5, 4]
+        ordinals = ["प्रथम", "द्वितीय", "तृतीय", "चतुर्थ", "पञ्चम", "षष्ठ",
+                    "सप्तम", "अष्टम", "नवम", "दशम", "एकादश", "द्वादश"]
+        dev = str.maketrans("0123456789", "०१२३४५६७८९")
+        lines = []
+        for ch, count in enumerate(counts):
+            if ch == 5:
+                pass  # heading missed; previous colophon opens it
+            elif ch == 8:
+                pass  # heading+colophon missed; restart opens it
+            elif ch % 3 == 0:
+                lines.append(f"{ordinals[ch]}ोऽद्यायः")
+            elif ch % 3 == 1:
+                lines.append(f"{ordinals[ch]}ो अध्यायः कथनम्")
+            else:
+                lines.append(f"अथ {ordinals[ch]}ः सर्गः")
+            for verse in range(1, count + 1):
+                if ch == 4 and verse in (3, 4):
+                    # merged run: numbers lost until verse 5
+                    lines.append("धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः")
+                    lines.append("मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय")
+                elif ch == 4 and verse == 5:
+                    lines.append("धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः")
+                    lines.append(
+                        "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय "
+                        + str(verse).translate(dev))
+                else:
+                    lines.append(
+                        "धर्मः कर्म च फलं भक्तिः ज्ञानं च शान्तिः "
+                        + str(verse).translate(dev))
+            if ch not in (7, 11):
+                lines.append(
+                    f"इति श्रीग्रन्थे कथनं {ordinals[ch]}ोऽध्यायः")
+        chapters, verses = segment_pages([(1, "\n".join(lines))])
+        self.assertEqual(len(chapters), 12)
+        self.assertEqual(
+            [sum(1 for v in verses if v.chapter_index == c.index)
+             for c in chapters], counts)
+        self.assertEqual(len(verses), sum(counts))
 
     def test_unnumbered_book_behaviour_preserved(self):
         # No printed numbers: short verses are not merged away.
@@ -392,7 +485,7 @@ class ParallelPipelineTests(unittest.TestCase):
                     time.sleep(0.03)
                     if json_mode and "bhavam" in prompt:
                         return json.dumps(
-                            {"bhavam": "ధర్మం గురించిన భావం.", "note": ""},
+                            {"bhavam": DETAILED_BHAVAM, "note": ""},
                             ensure_ascii=False)
                     if json_mode:
                         return json.dumps(
@@ -893,7 +986,7 @@ class GenerationTests(unittest.TestCase):
         ensure_tatparyam(llm, verse)
         self.assertEqual(llm.calls, 2)
 
-    def test_vivaranam_copy_and_long_bhavam_are_reasked(self):
+    def test_vivaranam_copy_and_short_bhavam_are_reasked(self):
         class SummaryLLM:
             def __init__(self):
                 self.calls = 0
@@ -925,16 +1018,15 @@ class GenerationTests(unittest.TestCase):
                          temperature=0.2, max_tokens=None,
                          context_tokens=None):
                 self.calls += 1
-                bhavam = ("ఋషులు సరస్వతీ తీరంలో యజ్ఞం పూర్తి చేసి "
-                          "వరుణుని ప్రసన్నం చేసుకున్నారు."
-                          if self.calls == 1 else "ఋషుల భక్తి ప్రార్థన.")
+                bhavam = ("ఋషుల భక్తి ప్రార్థన."
+                          if self.calls == 1 else DETAILED_BHAVAM)
                 return json.dumps(
                     {"bhavam": bhavam, "note": ""}, ensure_ascii=False)
 
         bhavam_llm = BhavamLLM()
         ensure_bhavam(bhavam_llm, verse)
         self.assertEqual(bhavam_llm.calls, 2)
-        self.assertEqual(verse.bhavam, "ఋషుల భక్తి ప్రార్థన.")
+        self.assertEqual(verse.bhavam, DETAILED_BHAVAM)
 
     def test_quality_review_revises_and_invalid_review_keeps_draft(self):
         class ReviewLLM:
@@ -951,7 +1043,7 @@ class GenerationTests(unittest.TestCase):
                     "tatparyam": "కర్తవ్యాన్ని శ్రద్ధగా చేయాలి.",
                     "vivaranam": ("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి "
                                   "తన బాధ్యతను నెరవేర్చినవాడు అవుతాడు."),
-                    "bhavam": "కర్తవ్యం చేయాలి.",
+                    "bhavam": DETAILED_BHAVAM,
                 }, ensure_ascii=False)
 
         verse = Verse(
@@ -960,7 +1052,7 @@ class GenerationTests(unittest.TestCase):
                            WordMeaning("కర్మ", "పని")],
             tatparyam="ధర్మం గురించి చెప్పబడింది.",
             summary="ధర్మం గురించి ఇక్కడ వివరంగా చెప్పబడింది.",
-            bhavam="ధర్మం ముఖ్యం.")
+            bhavam=DETAILED_BHAVAM)
         review_verse_fields(ReviewLLM(), verse)
         self.assertEqual(verse.pratipadartha[0].meaning, "కర్తవ్యం")
         review_verse_fields(ReviewLLM(valid=False), verse)
@@ -1275,7 +1367,7 @@ class QualityFlagTests(unittest.TestCase):
                          context_tokens=None):
                 if json_mode and "bhavam" in prompt:
                     return json.dumps(
-                        {"bhavam": "ధర్మం గురించిన భావం.", "note": ""},
+                        {"bhavam": DETAILED_BHAVAM, "note": ""},
                         ensure_ascii=False)
                 if json_mode:
                     return json.dumps({"w": [
@@ -1361,7 +1453,7 @@ class SingleCallGenerationTests(unittest.TestCase):
                           "యుద్ధం మొదలైన తరువాత ఏమి జరిగిందో "
                           "వివరంగా చెప్పమని అతడు కోరుతున్నాడు. "
                           "ఈ ప్రశ్నతో సంవాదం ప్రారంభమవుతుంది."),
-            "bhavam": "ఏమి జరిగిందో ప్రశ్న.",
+            "bhavam": DETAILED_BHAVAM,
             "note": "",
         }, ensure_ascii=False)
 
@@ -1422,7 +1514,7 @@ class SingleCallGenerationTests(unittest.TestCase):
                     "vivaranam": ("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి "
                                   "తన బాధ్యతను నెరవేర్చినవాడు అవుతాడు. "
                                   "అదే ఈ శ్లోకం యొక్క సారాంశం."),
-                    "bhavam": "కర్తవ్యం చేయాలి.",
+                    "bhavam": DETAILED_BHAVAM,
                 }, ensure_ascii=False)
 
         clean = dict(
@@ -1431,7 +1523,7 @@ class SingleCallGenerationTests(unittest.TestCase):
             tatparyam="కర్తవ్యాన్ని శ్రద్ధగా చేయాలి అని చెప్పబడింది.",
             summary=("కర్తవ్యాన్ని శ్రద్ధగా చేయడం వల్ల మనిషి తన "
                      "బాధ్యతను నెరవేర్చినవాడు అవుతాడు. అదే సారాంశం."),
-            bhavam="కర్తవ్యం చేయాలి.")
+            bhavam=DETAILED_BHAVAM)
         llm = ReviewLLM()
         generate_verse(llm, self._verse(**clean), review_mode="flagged")
         self.assertEqual(llm.calls, 0)  # clean verse: no review call

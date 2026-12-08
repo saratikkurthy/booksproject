@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from .check_setup import print_checks, run_checks
-from .config import Config
+from .config import Config, DEFAULT_IMAGE_MODEL, DEFAULT_IMAGE_STYLE
 from .pipeline import run_pipeline
 
 
@@ -13,9 +13,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="telugu-book",
         description=(
-            "Fully local Sanskrit/Hindi/English PDF -> Telugu book. "
+            "Fully local Sanskrit/Telugu/Hindi/English PDF -> Telugu book. "
             "Sanskrit: Telugu lipi, pratipadartha, tatparyam, longer "
-            "summary. Hindi/English: paragraph-wise Telugu translation. "
+            "summary. Telugu: Telugu-script Sanskrit verses with the "
+            "same fields, original shown once. Hindi/English: "
+            "paragraph-wise Telugu translation. "
             "Images; DOCX + PDF with clickable TOC; checkpoint/resume. "
             "No cloud APIs."
         ),
@@ -23,18 +25,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("input_pdf", nargs="?", type=Path, help="Scanned (or digital) source PDF")
     p.add_argument("--web", action="store_true",
                    help="Start the local web interface + chatbot (all progress in browser)")
-    p.add_argument("--host", default="0.0.0.0", help="Web UI bind address (LAN, access-code protected)")
+    p.add_argument("--host", default="0.0.0.0", help="Web UI bind address (LAN/private Tailscale, access-code protected)")
     p.add_argument("--port", type=int, default=64765, help="Web UI port")
     p.add_argument("--web-data-dir", type=Path, default=Path("web-data"),
                    help="Web UI jobs/outputs folder")
     p.add_argument("--check", action="store_true",
                    help="Verify packages, tesseract languages, fonts, LibreOffice, local model; fail fast")
     p.add_argument("--source-language", default="sanskrit",
-                   choices=["sanskrit", "hindi", "english", "sanskrit-hindi"],
+                   choices=["sanskrit", "telugu", "hindi", "english", "sanskrit-hindi"],
                    help="Source book language: sanskrit = verse mode with "
                         "pratipadartha/tatparyam/vivaranam (default; "
-                        "sanskrit-hindi is an alias); hindi/english = "
-                        "paragraph-wise Telugu translation")
+                        "sanskrit-hindi is an alias); telugu = "
+                        "Telugu-script Sanskrit verse mode with the same "
+                        "fields; hindi/english = paragraph-wise Telugu "
+                        "translation")
+    p.add_argument("--telugu", dest="source_language",
+                   action="store_const", const="telugu",
+                   help="Alias for --source-language telugu")
     p.add_argument("--english", dest="source_language",
                    action="store_const", const="english",
                    help="Alias for --source-language english")
@@ -54,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dpi", type=int, default=300)
     p.add_argument("--ocr-langs", default=None,
                    help="Tesseract languages (default: san+hin for Sanskrit, "
-                        "hin for Hindi, eng for English)")
+                        "tel for Telugu, hin for Hindi, eng for English)")
     p.add_argument("--no-ocr", dest="ocr", action="store_false",
                    help="Digital PDFs only: never OCR")
     p.add_argument("--force-ocr", action="store_true",
@@ -79,10 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--image-frequency", choices=["scene", "chapter", "verse", "section"], default="scene")
     p.add_argument("--image-every", type=int, default=12,
                    help="Scene images about every N verses")
-    p.add_argument("--image-model", default="stabilityai/stable-diffusion-xl-base-1.0")
+    p.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL)
     p.add_argument("--image-size", type=int, default=1024)
-    p.add_argument("--image-style",
-                   default="traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark")
+    p.add_argument("--image-style", default=DEFAULT_IMAGE_STYLE)
     p.add_argument("--summary-min-words", type=int, default=None,
                    help="Minimum summary words (always also longer than tatparyam)")
     p.add_argument("--generation-mode", choices=["single", "multi"],

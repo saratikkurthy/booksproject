@@ -1,8 +1,10 @@
 """Local web interface + chatbot for the Telugu book pipeline.
 
 Stdlib only (no Flask/FastAPI dependency): a ThreadingHTTPServer bound to
-0.0.0.0 by default so other devices on the same Wi-Fi can monitor jobs,
-protected by a persistent access code (localhost needs no code). The browser UI is the control room for everything:
+0.0.0.0 by default so other devices on the same Wi-Fi or the family's
+private Tailscale network can monitor jobs, protected by a persistent
+access code (localhost needs no code). It must not be exposed publicly by
+port-forwarding, Tailscale Funnel, ngrok, or a similar tunnel. The browser UI is the control room for everything:
 
 - select a PDF from local files (upload), by PDF URL (direct PDF link or
   an archive.org item link), or by Website URL (public page fetched with
@@ -30,6 +32,7 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -39,9 +42,12 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .config import Config, normalize_source_language
+from .config import (
+    DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE, Config,
+    normalize_source_language)
+from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
-from .pipeline import run_pipeline
+from .pipeline import PipelineCancelled, run_pipeline
 from .website import assert_public_url, extract_readable, fetch_website
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
@@ -294,6 +300,8 @@ def load_processed_chunks(job_dir: Path,
             if text.strip():
                 chunks.append({
                     "fields": {
+                        "source_language": v.get("source_language", ""),
+                        "kind": v.get("kind", ""),
                         "devanagari": v.get("devanagari", ""),
                         "telugu": v.get("telugu", ""),
                         "source_text": v.get("source_text", ""),
@@ -305,6 +313,11 @@ def load_processed_chunks(job_dir: Path,
                         "note": v.get("note", ""),
                     },
                     "id": v.get("id", path.stem),
+                    "has_image": bool(v.get("image_path")) or (
+                        checkpoint / "images"
+                        / f"{v.get('id', path.stem)}.png").exists(),
+                    "image_prompt": v.get("image_prompt") or "",
+                    "image_caption": v.get("image_caption") or "",
                     "quality_flags": v.get("quality_flags") or [],
                     "label": (
                         f"Paragraph {v.get('global_index') or v.get('number')} "
@@ -586,6 +599,11 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
     for key in merged:
         if key in fields:
             merged[key] = fields[key]
+    # Existing jobs keep their stored image model, but an untouched old
+    # default style is upgraded to the Hindu-authentic default.  A style
+    # the user edited is preserved exactly.
+    if str(merged.get("image_style") or "").strip() == LEGACY_IMAGE_STYLE:
+        merged["image_style"] = DEFAULT_IMAGE_STYLE
 
     options = {
         "title": _text_from(merged["title"], "Book title"),
@@ -786,6 +804,7 @@ class JobManager:
         self._lock = threading.Lock()
         self._run_lock = threading.Lock()  # one heavy job at a time (RAM)
         self.jobs: dict[str, dict] = {}
+        self._stop_events: dict[str, threading.Event] = {}
         self._subscribers: dict[str, list[queue.Queue]] = {}
         self._load_existing()
 
@@ -810,6 +829,7 @@ class JobManager:
                 }
             except Exception:
                 job["options"] = job.get("options") or {}
+            job.setdefault("operation", "process")
             if job.get("status") in {"queued", "running", "downloading"}:
                 job["status"] = "interrupted"
                 job["detail"] = ("Server restarted during processing. "
@@ -917,6 +937,7 @@ class JobManager:
             "source_url": source.get("url", ""),
             "resolved_url": source.get("resolved_url", ""),
             "status": "queued",
+            "operation": "process",
             "stage": "queued",
             "progress": 0.0,
             "detail": "Queued",
@@ -1002,6 +1023,7 @@ class JobManager:
             raise ValueError("Job is already running")
         model_note = self._apply_updates(
             job, options, model, workers, quality_model)
+        job["operation"] = "process"
         job["status"] = "queued"
         job["error"] = ""
         fresh = " Fresh restart: old checkpoints will be archived." \
@@ -1038,6 +1060,7 @@ class JobManager:
         # Adding pages is by definition not a fresh restart/sample cap on
         # the old selection; keep max_verses only if explicitly updated.
         job["options"]["fresh_restart"] = False
+        job["operation"] = "process"
         job["status"] = "queued"
         job["error"] = ""
         self.emit(job, "status",
@@ -1048,20 +1071,271 @@ class JobManager:
                   stage="queued", progress=job.get("progress", 0))
         self.start(job)
 
+
+    def _checkpoint_dir(self, job: dict) -> Path:
+        output = self.job_dir(job["id"]) / "output"
+        name = (job.get("options") or {}).get("output_name") or "telugu-book"
+        checkpoint = output / f".checkpoint-{name}"
+        if not (checkpoint / "segmentation.json").exists() and output.is_dir():
+            candidates = [d for d in output.glob(".checkpoint-*")
+                          if (d / "segmentation.json").exists()]
+            if candidates:
+                checkpoint = max(candidates, key=lambda d: d.stat().st_mtime)
+        return checkpoint
+
+    def images(self, job: dict) -> list[dict]:
+        """Existing cover/scene images for single-image regeneration."""
+        checkpoint = self._checkpoint_dir(job)
+        images = [{
+            "id": "cover", "label": "Cover image",
+            "exists": (checkpoint / "images" / "cover.png").exists(),
+            "prompt": "", "caption": "",
+        }]
+        meta_path = checkpoint / "images" / "cover.meta.json"
+        if meta_path.exists():
+            try:
+                images[0]["prompt"] = json.loads(
+                    meta_path.read_text(encoding="utf-8")).get("prompt", "")
+            except (OSError, json.JSONDecodeError):
+                pass
+        segmentation_path = checkpoint / "segmentation.json"
+        if segmentation_path.exists():
+            try:
+                segmentation = json.loads(
+                    segmentation_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                segmentation = {}
+            for segment in segmentation.get("verses") or []:
+                verse_id = segment.get("id")
+                if not verse_id:
+                    continue
+                saved = {}
+                verse_path = checkpoint / "verses" / f"{verse_id}.json"
+                if verse_path.exists():
+                    try:
+                        saved = json.loads(
+                            verse_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        saved = {}
+                exists = (checkpoint / "images" / f"{verse_id}.png").exists()
+                if not exists and not saved.get("image_path"):
+                    continue
+                unit = ("Paragraph" if saved.get("kind") == "paragraph"
+                        or saved.get("source_language") in {"hindi", "english"}
+                        else "Verse")
+                images.append({
+                    "id": verse_id,
+                    "label": f"{unit} {saved.get('number') or segment.get('number') or saved.get('global_index') or segment.get('global_index')} scene image",
+                    "exists": exists,
+                    "prompt": saved.get("image_prompt") or "",
+                    "caption": saved.get("image_caption") or "",
+                })
+        return images
+
+    def regenerate_images(self, job: dict, options: dict | None = None,
+                          target: str | None = None) -> None:
+        """Force cover/scene regeneration reusing processed text.
+
+        Only image settings may change here; OCR/text/model settings are
+        deliberately not applied, so this action can never redo text.
+        """
+        if job["status"] in {"queued", "running", "downloading"}:
+            raise ValueError("Job is already running")
+        checkpoint = self._checkpoint_dir(job)
+        if not (checkpoint / "segmentation.json").exists():
+            raise ValueError(
+                "No processed book checkpoints found for this job yet. "
+                "Process or Resume the book first; Regenerate images "
+                "reuses the processed text and does not redo it.")
+        if target is not None and not re.fullmatch(
+                r"cover|[A-Za-z0-9][A-Za-z0-9_-]{0,79}", str(target)):
+            raise ValueError("Image regeneration target is invalid")
+        updates = {key: value for key, value in dict(options or {}).items()
+                   if key in {"images", "image_frequency", "image_every",
+                              "image_model", "image_size", "image_style"}}
+        updates["images"] = True
+        existing = job.get("options") or {}
+        merged = _options_from(updates, existing=existing)
+        job["options"] = {
+            **merged,
+            **{k: existing[k] for k in
+               ("checkpoint_models", "keep_completed_on_model_change")
+               if k in existing},
+        }
+        job["operation"] = "regenerate-images"
+        job["image_regeneration_target"] = target
+        job["status"] = "queued"
+        job["error"] = ""
+        self._stop_events[job["id"]] = threading.Event()
+        settings = image_model_settings(job["options"]["image_model"])
+        what = ("cover image" if target == "cover"
+                else f"scene image {target}" if target
+                else "cover + scene images")
+        self.emit(
+            job, "status",
+            f"Regenerate images queued ({what}); "
+            f"{settings.describe(job['options']['image_model'])}; "
+            "OCR/correction/segmentation/verse text checkpoints will be "
+            "reused and Word/PDF rebuilt. Existing images/book are kept "
+            "if a new image fails.",
+            stage="images", progress=5)
+        self.start(job)
+
+    def regenerate_bhavam(self, job: dict, options: dict | None = None,
+                          target: str | None = None) -> None:
+        """Regenerate detailed bhavam only, reusing processed checkpoints.
+
+        Only model/workers may change here; OCR/other text/image settings
+        are deliberately not applied.
+        """
+        if job["status"] in {"queued", "running", "downloading"}:
+            raise ValueError("Job is already running")
+        checkpoint = self._checkpoint_dir(job)
+        if not (checkpoint / "segmentation.json").exists():
+            raise ValueError(
+                "No processed book checkpoints found for this job yet. "
+                "Process or Resume the book first; Regenerate bhavam "
+                "reuses the processed text and does not redo it.")
+        if target is not None and not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", str(target)):
+            raise ValueError("Bhavam regeneration target is invalid")
+        updates = {key: value for key, value in dict(options or {}).items()
+                   if key in {"model", "workers"}}
+        existing = job.get("options") or {}
+        merged = _options_from(updates, existing=existing)
+        job["options"] = {
+            **merged,
+            **{k: existing[k] for k in
+               ("checkpoint_models", "keep_completed_on_model_change")
+               if k in existing},
+        }
+        job["operation"] = "regenerate-bhavam"
+        job["bhavam_regeneration_target"] = target
+        job["status"] = "queued"
+        job["error"] = ""
+        self._stop_events[job["id"]] = threading.Event()
+        what = f"verse {target}" if target else "all verses"
+        self.emit(
+            job, "status",
+            f"Regenerate bhavam queued ({what}); detailed description "
+            f"with {job['options'].get('model')}; OCR/correction/"
+            "segmentation/pratipadartha/tatparyam/vivaranam/images "
+            "checkpoints will be reused and Word/PDF rebuilt. Previous "
+            "bhavam/book are kept if generation fails.",
+            stage="generation", progress=5)
+        self.start(job)
+
+
+    def stop(self, job: dict) -> None:
+        """Cooperative stop for image/bhavam regeneration."""
+        if job["status"] not in {"queued", "running", "downloading"}:
+            raise ValueError("Job is not running")
+        if job.get("operation") not in {
+                "regenerate-images", "regenerate-bhavam"}:
+            raise ValueError(
+                "Stop is available during Regenerate images/bhavam; "
+                "for a processing job, close/restart the server and "
+                "Resume from checkpoints")
+        event = self._stop_events.get(job["id"])
+        if event is None:
+            event = self._stop_events[job["id"]] = threading.Event()
+        event.set()
+        bhavam = job.get("operation") == "regenerate-bhavam"
+        self.emit(job, "status",
+                  ("Stopping bhavam regeneration after the current "
+                   "verse; completed bhavam and the previous book are kept"
+                   if bhavam else
+                   "Stopping image regeneration after the current image; "
+                   "completed images and the previous book are kept"),
+                  stage="generation" if bhavam else "images",
+                  progress=job.get("progress", 5))
+
     def _process(self, job: dict, uploaded_bytes: bytes | None) -> None:
         job_dir = self.job_dir(job["id"])
         input_pdf = job_dir / "input.pdf"
         try:
             with self._run_lock:
+                if job.get("operation") == "regenerate-bhavam":
+                    job["status"] = "running"
+                    self.emit(job, "progress",
+                              "Regenerate bhavam: reusing processed "
+                              "checkpoints; only detailed bhavam is "
+                              "regenerated",
+                              stage="generation", progress=8)
+                    config = _config_from_options(job, job_dir)
+                    config.bhavam_only = True
+                    config.regenerate_bhavam_target = job.get(
+                        "bhavam_regeneration_target")
+                    config.resume = True
+                    config.cancel_event = self._stop_events.get(job["id"])
+                    report = self.pipeline_runner(
+                        config,
+                        progress_callback=lambda msg: self._pipeline_event(
+                            job, msg))
+                    job["report"] = {**(job.get("report") or {}), **report}
+                    job["status"] = "done"
+                    warning = report.get("bhavam_warning")
+                    self.emit(
+                        job, "done",
+                        "Regenerate bhavam complete. Word/PDF rebuilt "
+                        "from processed checkpoints."
+                        + (f" {warning}" if warning else ""),
+                        stage="done", progress=100)
+                    return
+                if job.get("operation") == "regenerate-images":
+                    job["status"] = "running"
+                    self.emit(job, "progress",
+                              "Regenerate images: reusing processed text "
+                              "checkpoints; no OCR/text regeneration",
+                              stage="images", progress=8)
+                    config = _config_from_options(job, job_dir)
+                    config.images = True
+                    config.images_only = True
+                    config.force_regenerate_images = True
+                    config.regenerate_image_target = job.get(
+                        "image_regeneration_target")
+                    config.resume = True
+                    config.cancel_event = self._stop_events.get(job["id"])
+                    report = self.pipeline_runner(
+                        config,
+                        progress_callback=lambda msg: self._pipeline_event(
+                            job, msg))
+                    job["report"] = {**(job.get("report") or {}), **report}
+                    job["status"] = "done"
+                    warning = report.get("image_warning")
+                    self.emit(
+                        job, "done",
+                        "Regenerate images complete. Word/PDF rebuilt "
+                        "from processed text checkpoints."
+                        + (f" {warning}" if warning else ""),
+                        stage="done", progress=100)
+                    return
                 if job.get("source_type") == "website":
                     job["status"] = "downloading"
                     extraction_path = job_dir / "website.json"
+                    checkpoint_usable = False
                     if extraction_path.exists():
+                        try:
+                            saved = json.loads(extraction_path.read_text(
+                                encoding="utf-8"))
+                            checkpoint_usable = bool(
+                                saved.get("blocks")
+                                and str(saved.get("text") or "").strip())
+                        except (OSError, json.JSONDecodeError):
+                            checkpoint_usable = False
+                    if checkpoint_usable:
                         self.emit(job, "progress",
                                   "Website extraction reused from "
                                   "checkpoint (page not fetched again)",
                                   stage="download", progress=8)
                     else:
+                        if extraction_path.exists():
+                            self.emit(
+                                job, "progress",
+                                "Website extraction checkpoint has 0 "
+                                "readable block(s); invalidating it and "
+                                "fetching the page again",
+                                stage="download", progress=2)
                         self.emit(job, "progress",
                                   f"Fetching website {job['source_url']}",
                                   stage="download", progress=2)
@@ -1145,6 +1419,13 @@ class JobManager:
                 self.emit(job, "done",
                           "Processing complete. You can now chat about this file.",
                           stage="done", progress=100)
+        except PipelineCancelled as exc:
+            job["status"] = "interrupted"
+            job["error"] = ""
+            self.emit(job, "status", str(exc),
+                      stage=("generation" if job.get("operation")
+                             == "regenerate-bhavam" else "images"),
+                      progress=job.get("progress", 5))
         except Exception as exc:  # surfaced in UI, never swallowed
             job["status"] = "failed"
             job["error"] = str(exc)
@@ -1220,8 +1501,21 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
     if match and ("pratipadartha" in text or "done" in text
                   or "previously failed" in text):
         return "generation", None
+    match = re.search(r"regenerate bhavam (\d+)/(\d+)", text)
+    if match:
+        done, total = int(match.group(1)), int(match.group(2))
+        return "generation", 10 + 80 * max(done - 1, 0) / max(total, 1)
+    if text.startswith("regenerate bhavam"):
+        return "generation", 8
+    match = re.search(r"regenerate images (\d+)/(\d+)", text)
+    if match:
+        done, total = int(match.group(1)), int(match.group(2))
+        return "images", 10 + 80 * max(done - 1, 0) / max(total, 1)
+    if text.startswith("regenerate images"):
+        return "images", 8
     if "generating local image" in text or "image checkpoint" in text \
-            or "image skipped" in text or text.startswith("images skipped"):
+            or "image skipped" in text or text.startswith("images skipped") \
+            or text.startswith("local images:"):
         return "images", 88
     if "word book written" in text:
         return "book", 96
@@ -1274,14 +1568,20 @@ def _workers_from(value) -> int:
         return 8
 
 
-# -- LAN access code ------------------------------------------------------
+# -- LAN / private Tailscale access code ---------------------------------
 ACCESS_COOKIE = "telugu_book_access"
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no look-alike chars
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_LAN_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+LOGIN_MAX_FAILED_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 5 * 60
 
 
 def _new_access_code() -> str:
+    """12 characters grouped 4-4-4 for new/regenerated codes."""
     return "-".join("".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
-                    for _ in range(2))
+                    for _ in range(3))
 
 
 def _cookie_token(code: str) -> str:
@@ -1297,13 +1597,59 @@ def _is_loopback(ip: str) -> bool:
         return False
 
 
-def lan_urls(port: int) -> list[str]:
-    """URLs other devices on the same Wi-Fi can use (hostname + LAN IP)."""
-    urls: list[str] = []
-    host = socket.gethostname().split(".")[0]
-    if host:
-        urls.append(f"http://{host}.local:{port}")
-    ips: set[str] = set()
+def _ipv4(value: str) -> ipaddress.IPv4Address | None:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    return addr if isinstance(addr, ipaddress.IPv4Address) else None
+
+
+def _is_tailscale_ip(value: str) -> bool:
+    addr = _ipv4(value)
+    return bool(addr and addr in TAILSCALE_NETWORK)
+
+
+def _is_lan_ip(value: str) -> bool:
+    addr = _ipv4(value)
+    return bool(addr and any(addr in network for network in _LAN_NETWORKS))
+
+
+def _parse_interface_ipv4s(text: str) -> set[str]:
+    """Safely extract IPv4 addresses from ifconfig/ip address output."""
+    found: set[str] = set()
+    for value in re.findall(
+            r"\binet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})\b",
+            text or ""):
+        addr = _ipv4(value)
+        if addr is not None:
+            found.add(str(addr))
+    return found
+
+
+def _interface_ipv4s() -> set[str]:
+    """Enumerate interface IPv4s on macOS/Linux without a shell."""
+    commands: list[list[str]] = []
+    if shutil.which("ifconfig"):
+        commands.append(["ifconfig"])
+    if shutil.which("ip"):
+        commands.append(["ip", "-4", "addr", "show"])
+    for command in commands:
+        try:
+            result = subprocess.run(
+                command, text=True, capture_output=True, timeout=2,
+                check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        found = _parse_interface_ipv4s(result.stdout or "")
+        if found:
+            return found
+    return set()
+
+
+def _candidate_ipv4s() -> list[str]:
+    """Deduped interface/hostname/route IPv4s, sorted numerically."""
+    ips = set(_interface_ipv4s())
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -1319,16 +1665,42 @@ def lan_urls(port: int) -> list[str]:
             ips.add(info[4][0])
     except OSError:
         pass
-    for ip in sorted(ips):
-        try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
-            continue
-        if addr.is_private and not addr.is_loopback:
+    valid = [ip for ip in ips if _ipv4(ip) is not None]
+    return sorted(valid, key=lambda ip: int(_ipv4(ip)))
+
+
+def lan_urls(port: int, ips: list[str] | None = None) -> list[str]:
+    """Same-Wi-Fi URLs (hostname + RFC1918 LAN IPs; never Tailscale IPs)."""
+    urls: list[str] = []
+    host = socket.gethostname().split(".")[0]
+    if host:
+        urls.append(f"http://{host}.local:{port}")
+    for ip in (_candidate_ipv4s() if ips is None else ips):
+        if _is_lan_ip(ip):
             url = f"http://{ip}:{port}"
             if url not in urls:
                 urls.append(url)
     return urls
+
+
+def tailscale_urls(port: int, ips: list[str] | None = None) -> list[str]:
+    """Private Tailscale URLs (100.64.0.0/10 addresses only)."""
+    urls: list[str] = []
+    candidates = _candidate_ipv4s() if ips is None else ips
+    # Dedupe while keeping a stable numeric order for valid addresses.
+    unique = sorted({ip for ip in candidates if _ipv4(ip) is not None},
+                    key=lambda ip: int(_ipv4(ip)))
+    for ip in unique:
+        if _is_tailscale_ip(ip):
+            urls.append(f"http://{ip}:{port}")
+    return urls
+
+
+def access_urls(port: int) -> dict[str, list[str]]:
+    """Separate same-Wi-Fi and Tailscale URLs from one interface scan."""
+    ips = _candidate_ipv4s()
+    return {"urls": lan_urls(port, ips),
+            "tailscale_urls": tailscale_urls(port, ips)}
 
 
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -1341,14 +1713,15 @@ button{width:100%;padding:12px;margin-top:12px;font-size:16px;cursor:pointer}
 .bad{color:#b3261e}
 </style></head>
 <h2>Telugu Book</h2>
-<p>Enter the access code shown in the Web UI on the Mac
-(“Access from other devices” card).</p>
+<p>Enter the access code shown in Settings &amp; Access in the Web UI
+on the Mac.</p>
 __ERROR__
 <form method="post" action="/login">
 <input name="code" autocomplete="one-time-code" autocapitalize="characters"
- placeholder="XXXX-XXXX" autofocus>
+ placeholder="XXXX-XXXX-XXXX" autofocus>
 <button type="submit">Open</button></form>
-<p>Same Wi-Fi only. Do not share this code outside your home network.</p>
+<p>Use only on the same Wi-Fi or your family's private Tailscale network.
+Do not share this code publicly.</p>
 </body></html>"""
 
 
@@ -1358,6 +1731,9 @@ class WebApp:
         self.port = 8765
         self._client_ip_override: str | None = None  # tests simulate LAN
         self._code_lock = threading.Lock()
+        self._login_lock = threading.Lock()
+        # client IP -> {"failures": int, "locked_until": monotonic seconds}
+        self._login_failures: dict[str, dict[str, float]] = {}
         self._access_code = self._load_or_create_code()
 
     # -- access code -------------------------------------------------------
@@ -1400,6 +1776,49 @@ class WebApp:
         supplied = re.sub(r"[^A-Za-z0-9]", "", supplied or "").upper()
         expected = re.sub(r"[^A-Za-z0-9]", "", self.access_code).upper()
         return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+    def login_lockout_remaining(self, client_ip: str) -> int:
+        """Seconds left in this IP's login lockout (0 = not locked)."""
+        if _is_loopback(client_ip):
+            return 0
+        now = time.monotonic()
+        with self._login_lock:
+            state = self._login_failures.get(client_ip)
+            if not state:
+                return 0
+            remaining = state.get("locked_until", 0) - now
+            if remaining <= 0:
+                if state.get("locked_until"):
+                    self._login_failures.pop(client_ip, None)
+                return 0
+            return int(remaining) + (1 if remaining % 1 else 0)
+
+    def record_login_failure(self, client_ip: str) -> int:
+        """Count a wrong code; return lockout seconds if now locked."""
+        if _is_loopback(client_ip):
+            return 0
+        now = time.monotonic()
+        with self._login_lock:
+            state = self._login_failures.setdefault(
+                client_ip, {"failures": 0, "locked_until": 0})
+            if state.get("locked_until", 0) > now:
+                return self._lockout_seconds(state["locked_until"] - now)
+            if state.get("locked_until"):
+                state = {"failures": 0, "locked_until": 0}
+                self._login_failures[client_ip] = state
+            state["failures"] += 1
+            if state["failures"] >= LOGIN_MAX_FAILED_ATTEMPTS:
+                state["locked_until"] = now + LOGIN_LOCKOUT_SECONDS
+                return LOGIN_LOCKOUT_SECONDS
+            return 0
+
+    @staticmethod
+    def _lockout_seconds(remaining: float) -> int:
+        return int(remaining) + (1 if remaining % 1 else 0)
+
+    def clear_login_failures(self, client_ip: str) -> None:
+        with self._login_lock:
+            self._login_failures.pop(client_ip, None)
 
     def authorized(self, client_ip: str, cookie_header: str | None) -> bool:
         if _is_loopback(client_ip):
@@ -1457,7 +1876,7 @@ class WebApp:
                 return app.authorized(self.client_ip,
                                       self.headers.get("Cookie"))
 
-            def send_login(self, status=200, error=""):
+            def send_login(self, status=200, error="", retry_after=None):
                 body = LOGIN_HTML.replace(
                     "__ERROR__",
                     f'<p class="bad">{error}</p>' if error else ""
@@ -1465,8 +1884,19 @@ class WebApp:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                if retry_after:
+                    self.send_header("Retry-After", str(retry_after))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def send_login_lockout(self, remaining: int):
+                minutes = max(1, (remaining + 59) // 60)
+                self.send_login(
+                    429,
+                    "Too many wrong access-code attempts. "
+                    f"Try again in about {minutes} minute"
+                    f"{'s' if minutes != 1 else ''}.",
+                    retry_after=remaining)
 
             def require_auth(self) -> bool:
                 """True if request may proceed; else response already sent."""
@@ -1508,7 +1938,7 @@ class WebApp:
                     if path == "/api/access":
                         port = self.server.server_address[1]
                         payload = {"local": self.is_local,
-                                   "urls": lan_urls(port)}
+                                   **access_urls(port)}
                         if self.is_local:  # code only ever shown on the Mac
                             payload["code"] = app.access_code
                         self.send_json(payload)
@@ -1528,7 +1958,9 @@ class WebApp:
                             model=(query.get("model") or [""])[0],
                             source_language=(query.get("source_language")
                                              or ["sanskrit"])[0],
-                            ocr_langs=(query.get("ocr_langs") or [""])[0]))
+                            ocr_langs=(query.get("ocr_langs") or [""])[0],
+                            image_model=(query.get("image_model")
+                                         or [""])[0]))
                     elif path == "/api/models":
                         query = urllib.parse.parse_qs(parsed.query)
                         url = (query.get("llm_url") or
@@ -1573,6 +2005,11 @@ class WebApp:
                                          "reviewed": bool(edit.get("reviewed"))}
                                 verses.append(c)
                             self.send_json({"verses": verses})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/images", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            self.send_json({"images": manager.images(job)})
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/download/([^/]+)", path):
                         job = self.job_or_404(match.group(1))
@@ -1639,7 +2076,17 @@ class WebApp:
                     if path == "/login":
                         form = urllib.parse.parse_qs(
                             self.read_body().decode("utf-8", "replace"))
-                        if app.check_code((form.get("code") or [""])[0]):
+                        remaining = app.login_lockout_remaining(
+                            self.client_ip)
+                        if remaining:
+                            self.send_login_lockout(remaining)
+                        elif app.check_code((form.get("code") or [""])[0]):
+                            app.clear_login_failures(self.client_ip)
+                            forwarded_proto = (
+                                self.headers.get("X-Forwarded-Proto") or ""
+                            ).split(",")[0].strip().lower()
+                            secure = ("; Secure"
+                                      if forwarded_proto == "https" else "")
                             self.send_response(302)
                             self.send_header("Location", "/")
                             self.send_header(
@@ -1647,10 +2094,15 @@ class WebApp:
                                 f"{ACCESS_COOKIE}="
                                 f"{_cookie_token(app.access_code)}; "
                                 "Path=/; HttpOnly; SameSite=Lax; "
-                                "Max-Age=2592000")
+                                f"Max-Age=2592000{secure}")
                             self.end_headers()
                         else:
-                            self.send_login(401, "Wrong access code.")
+                            remaining = app.record_login_failure(
+                                self.client_ip)
+                            if remaining:
+                                self.send_login_lockout(remaining)
+                            else:
+                                self.send_login(401, "Wrong access code.")
                         return
                     if not self.require_auth():
                         return
@@ -1701,6 +2153,34 @@ class WebApp:
                                 payload.get("quality_model"),
                                 options=payload.get("options") or payload)
                             self.send_json({"job": manager.public(job)})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/regenerate-images",
+                            path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            manager.regenerate_images(
+                                job,
+                                options=payload.get("options") or payload,
+                                target=payload.get("target"))
+                            self.send_json({"job": manager.public(job)})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/regenerate-bhavam",
+                            path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            manager.regenerate_bhavam(
+                                job,
+                                options=payload.get("options") or payload,
+                                target=payload.get("target"))
+                            self.send_json({"job": manager.public(job)})
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/stop", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            manager.stop(job)
+                            self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/delete", path):
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -1731,8 +2211,8 @@ class WebApp:
                     if options["source_language"] == "auto":
                         raise ValueError(
                             "Source language Auto is for Website URL "
-                            "sources; choose Sanskrit, Hindi or English "
-                            "for a PDF")
+                            "sources; choose Sanskrit, Telugu, Hindi or "
+                            "English for a PDF")
                     job = manager.create_job(options, {
                         "type": "upload", "name": _safe_filename(filename),
                         "title": Path(filename).stem})
@@ -1761,8 +2241,8 @@ class WebApp:
                     elif options["source_language"] == "auto":
                         raise ValueError(
                             "Source language Auto is for Website URL "
-                            "sources; choose Sanskrit, Hindi or English "
-                            "for a PDF")
+                            "sources; choose Sanskrit, Telugu, Hindi or "
+                            "English for a PDF")
                     job = manager.create_job(options, {
                         "type": source_type, "url": url, "name": url,
                         "title": options.get("title") or "Telugu Book"})
@@ -1778,12 +2258,22 @@ class WebApp:
         server = ThreadingHTTPServer((host, port), self.handler_class())
         print(f"Telugu Book web UI on this Mac: http://127.0.0.1:{port}")
         if host not in {"127.0.0.1", "localhost", "::1"}:
-            for url in lan_urls(port):
+            urls = access_urls(port)
+            for url in urls["urls"]:
                 print(f"From other devices on the same Wi-Fi: {url}")
+            for url in urls["tailscale_urls"]:
+                print("Family over internet (private Tailscale): "
+                      f"{url}")
+            if not urls["tailscale_urls"]:
+                print("Family over internet: install/sign in to "
+                      "Tailscale on this Mac, then restart this server "
+                      "to see the private Tailscale address.")
             print(f"Access code for other devices: {self.access_code}")
-            print("Same Wi-Fi only. Do not port-forward / expose to the "
-                  "internet. If macOS asks, click Allow for incoming "
-                  "connections.")
+            print("Private access only: same Wi-Fi or Tailscale. Do not "
+                  "port-forward, use Tailscale Funnel, or otherwise "
+                  "expose this publicly. Anyone with the code has full "
+                  "job control. If macOS asks, click Allow for "
+                  "incoming connections.")
         print("Leave this window open. Press Ctrl+C only to stop.")
         print(f"Jobs and outputs are stored under: {self.manager.data_dir.resolve()}")
         try:
@@ -1797,7 +2287,7 @@ class WebApp:
 def health(backend: str = "ollama",
            llm_url: str = "http://127.0.0.1:11434",
            model: str = "", source_language: str = "sanskrit",
-           ocr_langs: str = "") -> dict:
+           ocr_langs: str = "", image_model: str = "") -> dict:
     """Setup status for the Web UI (the in-browser equivalent of --check)."""
     checks = []
     for label, command in [("Tesseract", "tesseract"),
@@ -1845,15 +2335,8 @@ def health(backend: str = "ollama",
                 "detail": ", ".join(models) or "none pulled yet"})
     except Exception as exc:
         checks.append({"label": label, "ok": False, "detail": str(exc)})
-    try:
-        import diffusers  # noqa: F401
-        import torch  # noqa: F401
-        checks.append({"label": "Local images", "ok": True,
-                       "detail": "diffusers + torch available"})
-    except Exception:
-        checks.append({"label": "Local images", "ok": False,
-                       "detail": "image packages not installed "
-                                 "(images will be skipped)"})
+    ok, detail = image_backend_available(image_model or None)
+    checks.append({"label": "Local images", "ok": ok, "detail": detail})
     return {"checks": checks}
 
 
@@ -1864,7 +2347,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="telugu-book-web",
         description="Local web UI + chatbot for the Telugu book pipeline")
     parser.add_argument("--host", default="0.0.0.0",
-                        help="Bind address (default LAN, access-code "
+                        help="Bind address (default LAN/private Tailscale, access-code "
                              "protected; 127.0.0.1 = this Mac only)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=Path("web-data"))
@@ -1925,7 +2408,7 @@ button:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
 .stage.active{border-color:var(--gold);color:var(--navy);font-weight:800;background:var(--goldsoft);box-shadow:0 0 0 3px rgba(201,162,39,.16)}
 .stage.done{border-color:#bfe3cf;color:var(--ok);background:#f0faf4}
 #log{overflow:auto;background:linear-gradient(180deg,#0d1c33,#0a1628);color:#dbe7fa;border:1px solid #1d3357;border-radius:14px;padding:16px 18px;font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;box-shadow:inset 0 2px 14px rgba(0,0,0,.35)}
-.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
+.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:12px}
 .jobgrid .empty{grid-column:1/-1}
 .job{border:1.5px solid var(--line);border-radius:14px;padding:13px 15px;cursor:pointer;background:#fff;transition:border-color .15s,box-shadow .15s,transform .12s;min-width:0}
 .job:hover{border-color:var(--gold);box-shadow:var(--shadow);transform:translateY(-1px)}
@@ -1969,7 +2452,7 @@ details.review-card:hover{border-color:var(--gold);box-shadow:var(--shadow)}
 details.review-card[open]{border-color:#c3cddd;box-shadow:var(--shadow)}
 .verse{white-space:pre-wrap;line-height:1.7}
 .pill{display:inline-block;background:#e9eef7;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:700;color:var(--navy);margin-right:6px}
-#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:12px}
 #downloads a{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px;text-decoration:none;color:var(--navy);box-shadow:var(--shadow);transition:border-color .15s,transform .12s}
 #downloads a:hover{border-color:var(--gold);transform:translateY(-1px)}
 #downloads .dlsize{margin-left:auto;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap}
@@ -2022,6 +2505,38 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 .bottomnav button .bicon{font-size:17px;line-height:1}
 .bottomnav button:hover{transform:none;filter:none;color:#fff}
 .bottomnav button.active{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+
+.hero{background:linear-gradient(135deg,#10233f,#1d3a68 60%,#7a5c08);color:#fff;border-radius:20px;padding:26px;margin-bottom:16px;box-shadow:var(--shadow-lift)}
+.hero h2{color:#fff;font-size:27px;margin:0 0 6px}.hero p{color:#d7e2f4;margin:0 0 18px;max-width:640px;line-height:1.55}
+.hero .primary{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:16px;padding:14px 26px;border-radius:14px}
+.nextstep{background:#fdf8e7;border:1.5px solid #e8d9a0;border-radius:14px;padding:14px 16px;margin-top:12px;line-height:1.55}
+.helptext{color:var(--muted);font-size:13px;line-height:1.55;margin:6px 0 0}
+.field-error{display:none;background:#fde8e6;color:var(--bad);border-radius:12px;padding:12px 14px;margin-top:14px;font-weight:650}
+.summarybox{background:#f4f7fc;border:1.5px solid #d5deee;border-radius:14px;padding:14px 16px;margin-top:16px;line-height:1.65}
+.summarybox b{color:var(--navy)}
+.sourcecards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;background:none;padding:0}
+.sourcecards button{background:#fff;border:2px solid var(--line2);border-radius:16px;padding:16px 12px;text-align:left;color:var(--ink);min-height:96px}
+.sourcecards button .srctitle{display:block;font-size:16px;font-weight:800;color:var(--navy);margin-bottom:5px}
+.sourcecards button .srcdesc{display:block;font-size:12.5px;color:var(--muted);line-height:1.45;font-weight:550}
+.sourcecards button.active{border-color:var(--gold);background:#fdf8e7;box-shadow:0 0 0 3px rgba(201,162,39,.2)}
+.wizardsteps{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 6px}
+.wizardsteps span{background:#ece8db;color:var(--muted);border-radius:99px;padding:7px 14px;font-size:13px;font-weight:750}
+.wizardsteps span b{color:var(--navy)}
+.jobactions{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.jobactions button,.jobactions a.btn{min-height:42px;padding:9px 15px;border-radius:11px;font-weight:750;text-decoration:none;display:inline-flex;align-items:center}
+.jobactions a.btn{background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff}
+.jobmenu{border:0;padding:0;margin-left:auto}.jobmenu summary{list-style:none;background:#fff;border:1.5px solid #c3cddd;border-radius:11px;padding:9px 14px;min-height:42px}
+.jobmenu .menulinks{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.jobmenu .menulinks button{min-height:38px;padding:7px 12px;font-size:13px}
+.loghead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.loghead .big{font-size:19px;font-weight:800;color:var(--navy)}
+.logline-error{color:#ffb4ab;font-weight:700}.logline-ok{color:#9fe8bb}
+.copyrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.copyrow button{min-height:38px;padding:7px 13px;font-size:13px}
+#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--navy);color:#fff;border-radius:14px;padding:13px 20px;font-weight:700;box-shadow:0 18px 40px -12px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.25s;z-index:80;max-width:92vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%)}
+@media(max-width:700px){.sourcecards{grid-template-columns:1fr}.sourcecards button{min-height:0}.hero{padding:20px}.hero h2{font-size:23px}.statgrid{grid-template-columns:repeat(2,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <div class="app">
 <aside class="sidebar" id="sidebar">
@@ -2029,61 +2544,68 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
  <nav class="menu" aria-label="Main menu">
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon">▦</span><span class="navlabel">Dashboard</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon">＋</span><span class="navlabel">New Book</span></button>
-  <button type="button" class="navitem" data-nav="jobs"><span class="navicon">▤</span><span class="navlabel">Books / Jobs</span></button>
-  <button type="button" class="navitem" data-nav="log"><span class="navicon">☰</span><span class="navlabel">Live Log</span></button>
+  <button type="button" class="navitem" data-nav="jobs"><span class="navicon">▤</span><span class="navlabel">My Books</span></button>
+  <button type="button" class="navitem" data-nav="log"><span class="navicon">☰</span><span class="navlabel">Progress</span></button>
   <button type="button" class="navitem" data-nav="review"><span class="navicon">✎</span><span class="navlabel">Review</span></button>
   <button type="button" class="navitem" data-nav="chat"><span class="navicon">◐</span><span class="navlabel">Chat</span></button>
   <button type="button" class="navitem" data-nav="downloads"><span class="navicon">↓</span><span class="navlabel">Downloads</span></button>
   <button type="button" class="navitem" data-nav="settings"><span class="navicon">⚙</span><span class="navlabel">Settings &amp; Access</span></button>
   <button type="button" class="navitem" data-nav="help"><span class="navicon">?</span><span class="navlabel">Help</span></button>
  </nav>
- <div class="sidefoot">Runs locally on this Mac.<br>Same Wi-Fi access in Settings.</div>
+ <div class="sidefoot">Runs locally on this Mac.<br>Same Wi-Fi / private Tailscale access in Settings.</div>
 </aside>
 <div class="scrim" id="scrim"></div>
 <div class="content">
  <div class="topbar"><button type="button" id="menuToggle" aria-label="Toggle menu">☰</button>
-  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
+  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
 <main>
 <section class="view" id="view-dashboard" data-view="dashboard">
+ <div class="hero"><h2>Make a Telugu book</h2>
+ <p>Choose a Sanskrit, Telugu, Hindi or English book or webpage. Everything runs locally on this Mac — just follow the three steps.</p>
+ <button type="button" class="primary" data-go="new">＋ Start a New Book</button></div>
  <div class="statgrid">
   <div class="stat"><div class="staticon" aria-hidden="true">▤</div><span id="dashTotal">0</span><label>Total jobs</label></div>
   <div class="stat"><div class="staticon" aria-hidden="true">▶</div><span id="dashRunning">0</span><label>Running</label></div>
   <div class="stat"><div class="staticon" aria-hidden="true">✓</div><span id="dashDone">0</span><label>Done</label></div>
   <div class="stat"><div class="staticon" aria-hidden="true">!</div><span id="dashFailed">0</span><label>Failed</label></div>
  </div>
- <div class="card"><h2>Selected job</h2><div id="dashSelected" class="muted">No job selected yet.</div>
-  <div class="row" style="margin-top:14px"><button type="button" data-go="new">＋ New Book</button>
-  <button type="button" class="secondary" data-go="log">View Live Log</button>
-  <button type="button" class="secondary" data-go="jobs">Open Books / Jobs</button>
-  <button type="button" class="secondary" data-go="downloads">Downloads</button></div></div>
- <div class="card"><h2>Recent jobs</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+ <div class="card"><h2>Your current book</h2><div id="dashSelected" class="muted">No book selected yet.</div>
+  <div id="dashNext" class="nextstep">Tap <b>Start a New Book</b> above, or pick a book below.</div>
+  <div class="row" style="margin-top:14px" id="dashActions"></div>
+  <p class="helptext" id="dashHealth">Checking setup…</p></div>
+ <div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
- <div class="card"><div class="stephead" style="margin-top:0"><span class="step">1</span>Select source</div>
-  <div class="tabs"><button id="tabLocal" class="active">PDF file</button>
-  <button id="tabUrl">PDF URL</button>
-  <button id="tabWebsite">Website URL</button></div>
-  <div id="localPane"><label>PDF from this computer</label>
+ <div class="card">
+  <div class="wizardsteps" aria-label="Three steps"><span><b>1</b> Choose source</span><span><b>2</b> Language &amp; pages</span><span><b>3</b> Model, images &amp; start</span></div>
+  <div class="stephead" style="margin-top:0"><span class="step">1</span>Where is your book?</div>
+  <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srctitle">📄 PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
+  <button id="tabUrl"><span class="srctitle">🔗 PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
+  <button id="tabWebsite"><span class="srctitle">🌐 Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
+  <div id="localPane"><label>PDF from this computer</label><p class="helptext">Scanned or digital PDF. Large books are fine.</p>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
-  <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label>
+  <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label><p class="helptext">Use this for a PDF link — not a normal webpage. For a webpage, choose Webpage above.</p>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
   <div id="websitePane" hidden><label>Public website / article URL</label>
    <input id="websiteUrl" placeholder="https://example.com/article">
-   <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Devanagari page → Hindi, otherwise English), Hindi/English, or Sanskrit for verse mode. Pages are ignored; use Maximum paragraphs / Sample mode.</p></div>
-<div class="stephead"><span class="step">2</span>Book details</div><label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
-  <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
-  <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
-  <div class="stephead"><span class="step">3</span>Language &amp; settings</div><label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
-   <option value="sanskrit" selected>Sanskrit — verses, pratipadartha, tatparyam, vivaranam</option>
-   <option value="auto">Auto — website only (Devanagari → Hindi, else English)</option>
+   <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Telugu-script page → Telugu verse mode, Devanagari page → Hindi, otherwise English), Hindi/English, Sanskrit for Devanagari verse mode, or Telugu for Telugu-script Sanskrit verses. Pages are ignored; use Maximum verses/paragraphs / Sample mode.</p></div>
+<div class="stephead"><span class="step">2</span>Language &amp; pages</div>
+<label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
+   <option value="sanskrit" selected>Sanskrit — Devanagari verses, pratipadartha, tatparyam, vivaranam</option>
+   <option value="telugu">Telugu — Telugu-script Sanskrit verses, pratipadartha, tatparyam, vivaranam</option>
+   <option value="auto">Auto — website only (Telugu script → Telugu, Devanagari → Hindi, else English)</option>
    <option value="hindi">Hindi — paragraph-wise Telugu translation</option>
    <option value="english">English — paragraph-wise Telugu translation</option></select>
-  <div class="row"><div><label>Pages</label><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
+  <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, <b>10-20</b> for a section, or leave blank for the full book.</p><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
   <div><label>Maximum verses / paragraphs</label><input id="maxVerses" data-scope="new" data-option="max_verses" type="number" min="1" max="100000" placeholder="blank = no limit"></div></div>
-  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> Sample mode — pages 1–5 (PDF) or first 12 paragraphs (website)</label>
-  <label>Local model (new jobs only)</label><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
+  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> <b>Sample first (recommended)</b> — pages 1–5 (PDF) or first 12 paragraphs (webpage). Check quality before the full book.</label>
+<label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
+  <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
+  <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
+<div class="stephead"><span class="step">3</span>Model, images &amp; start</div>
+  <label>Local model (new jobs only) — translation model</label><p class="helptext">Recommended: <b>gemma4:31b</b> if installed. Only models installed on this Mac are listed.</p><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
   <label>Quality model for auto-flagged verses only (optional)</label><select id="qualityModel" data-scope="new" data-option="quality_model" data-model-role="quality_model" data-blank="None (flag only, no re-run)"></select>
-  <label>Parallel workers</label><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
+  <label>Speed (parallel workers)</label><p class="helptext">Recommended: <b>4</b>. Higher is not always faster and can overload the model.</p><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <label class="check"><input id="images" data-scope="new" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
   <label class="check"><input id="correction" data-scope="new" data-option="ocr_correction" type="checkbox" checked> Local-LLM OCR correction</label>
   <label class="check"><input id="ForceOcr" data-scope="new" data-option="force_ocr" type="checkbox"> <b>Force OCR</b> — tick for Varuna / damaged Devanagari text layer (ignore digital text, OCR every page)</label>
@@ -2095,7 +2617,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Correction model (OCR/page/verse correction)</label><select id="CorrectionModel" data-scope="new" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="ReviewModel" data-scope="new" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
   <label>Vision model (transcribe page images instead of Tesseract)</label><select id="VisionModel" data-scope="new" data-option="vision_model" data-model-role="vision_model" data-blank="None (use Tesseract OCR)"></select>
-  <label>Generation mode (Sanskrit verses)</label><select id="GenerationMode" data-scope="new" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
+  <label>Generation mode (Sanskrit/Telugu verses)</label><select id="GenerationMode" data-scope="new" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
   <label>Quality review</label><select id="ReviewMode" data-scope="new" data-option="review_mode"><option value="flagged" selected>Review flagged only — fast (mechanical quality flags)</option><option value="full">Full review — review every verse/paragraph (slow)</option><option value="none">No review</option></select>
   <label class="check"><input id="Think" data-scope="new" data-option="think" type="checkbox"> Model thinking / reasoning (much slower; may time out)</label>
   <h3>OCR and pages</h3>
@@ -2103,7 +2625,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label class="check"><input id="Preprocess" data-scope="new" data-option="preprocess" type="checkbox" checked> Scan preprocessing (deskew / denoise / crop)</label>
   <label>Split two-page spreads</label><select id="SplitSpreads" data-scope="new" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="Dpi" data-scope="new" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
-  <label>OCR languages (blank = automatic)</label><input id="OcrLangs" data-scope="new" data-option="ocr_langs" type="text" value="" placeholder="san+hin / hin / eng" >
+  <label>OCR languages (blank = automatic)</label><input id="OcrLangs" data-scope="new" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
   <label class="check"><input id="OcrOnly" data-scope="new" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="SummaryMinWords" data-scope="new" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -2113,9 +2635,9 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <h3>Images</h3>
   <label>Image frequency</label><select id="ImageFrequency" data-scope="new" data-option="image_frequency"><option value="scene" selected>Scene images</option><option value="chapter">One per chapter</option><option value="verse">One per verse/paragraph</option><option value="section">One per section</option></select>
   <label>Scene image about every N verses/paragraphs</label><input id="ImageEvery" data-scope="new" data-option="image_every" type="number" value="12" placeholder="" min="1" max="100">
-  <label>Local image model</label><input id="ImageModel" data-scope="new" data-option="image_model" type="text" value="stabilityai/stable-diffusion-xl-base-1.0" placeholder="" >
+  <label>Local image model preset</label><select id="ImageModel" data-scope="new" data-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select><label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="new" type="text" value="" placeholder="owner/model-name"><p class="muted">First use downloads the selected model once; after that it runs locally/offline. Keep the Mac awake during the download and image generation. Sample one cover/scene first before a full book.</p>
   <label>Image size</label><input id="ImageSize" data-scope="new" data-option="image_size" type="number" value="1024" placeholder="" min="256" max="2048">
-  <label>Image style</label><textarea id="ImageStyle" data-scope="new" data-option="image_style" rows="4" placeholder="">traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark</textarea>
+  <label>Image style</label><textarea id="ImageStyle" data-scope="new" data-option="image_style" rows="4" placeholder="">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
   <h3>Local LLM server</h3>
   <label>Local LLM backend</label><select id="LlmBackend" data-scope="new" data-option="llm_backend"><option value="ollama" selected>Ollama</option><option value="llamacpp">llama.cpp</option></select>
   <label>Local LLM URL (this Mac only)</label><input id="LlmUrl" data-scope="new" data-option="llm_url" type="text" value="http://127.0.0.1:11434" placeholder="" >
@@ -2125,8 +2647,10 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <h3>Resume behaviour</h3>
   <label class="check"><input id="RetryFailed" data-scope="new" data-option="retry_failed" type="checkbox" checked> Retry failed pages/verses/images</label>
   </details>
-  <p class="muted">Tip: sample a few pages first, check the result, then run the full book.</p>
-    <button id="process" style="width:100%">Process</button>
+  <div class="summarybox" id="startSummary">Your choices will appear here before you start.</div>
+  <div class="field-error" id="wizardError" role="alert"></div>
+  <p class="muted">Tip: sample a few pages first, check the result, then run the full book. You can stop and Resume later — finished work is kept.</p>
+    <button id="process" style="width:100%">▶ Start making my Telugu book</button>
   <div id="uploadProgress" class="muted" style="margin-top:8px"></div>
  </div>
 </section>
@@ -2147,6 +2671,9 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <div id="detail"></div><div id="stages" class="stages"></div>
   <div id="stats" class="muted"></div>
   <div class="row"><button class="secondary" id="resume" disabled>Resume</button>
+  <button class="secondary" id="goRegenerateImages" disabled>Regenerate images</button>
+  <button class="secondary" id="goRegenerateBhavam" disabled>Regenerate bhavam</button>
+  <button class="secondary" id="stopImages" disabled>Stop regeneration</button>
   <button class="secondary" id="delete" disabled>Delete job</button></div>
   <details class="advanced"><summary>Resume / process more pages — settings</summary>
   <label>Process more pages in this same book/job</label>
@@ -2174,7 +2701,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label>Correction model (OCR/page/verse correction)</label><select id="moreCorrectionModel" data-scope="more" data-option="correction_model" data-model-role="correction_model" data-blank="Same as main model"></select>
   <label>Review model (cross-check each draft)</label><select id="moreReviewModel" data-scope="more" data-option="review_model" data-model-role="review_model" data-blank="Same as main model"></select>
   <label>Vision model (transcribe page images instead of Tesseract)</label><select id="moreVisionModel" data-scope="more" data-option="vision_model" data-model-role="vision_model" data-blank="None (use Tesseract OCR)"></select>
-  <label>Generation mode (Sanskrit verses)</label><select id="moreGenerationMode" data-scope="more" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
+  <label>Generation mode (Sanskrit/Telugu verses)</label><select id="moreGenerationMode" data-scope="more" data-option="generation_mode"><option value="single" selected>Single call per verse — fast (all fields in one reply, per-field fallback)</option><option value="multi">Per-field calls — slower (pratipadartha, tatparyam, vivaranam, bhavam separately)</option></select>
   <label>Quality review</label><select id="moreReviewMode" data-scope="more" data-option="review_mode"><option value="flagged" selected>Review flagged only — fast (mechanical quality flags)</option><option value="full">Full review — review every verse/paragraph (slow)</option><option value="none">No review</option></select>
   <label class="check"><input id="moreThink" data-scope="more" data-option="think" type="checkbox"> Model thinking / reasoning (much slower; may time out)</label>
   <h3>OCR and pages</h3>
@@ -2183,7 +2710,7 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label class="check"><input id="morePreprocess" data-scope="more" data-option="preprocess" type="checkbox" checked> Scan preprocessing (deskew / denoise / crop)</label>
   <label>Split two-page spreads</label><select id="moreSplitSpreads" data-scope="more" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="moreDpi" data-scope="more" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
-  <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / hin / eng" >
+  <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
   <label class="check"><input id="moreOcrOnly" data-scope="more" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="moreSummaryMinWords" data-scope="more" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -2194,9 +2721,9 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <label class="check"><input id="moreImages" data-scope="more" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
   <label>Image frequency</label><select id="moreImageFrequency" data-scope="more" data-option="image_frequency"><option value="scene" selected>Scene images</option><option value="chapter">One per chapter</option><option value="verse">One per verse/paragraph</option><option value="section">One per section</option></select>
   <label>Scene image about every N verses/paragraphs</label><input id="moreImageEvery" data-scope="more" data-option="image_every" type="number" value="12" placeholder="" min="1" max="100">
-  <label>Local image model</label><input id="moreImageModel" data-scope="more" data-option="image_model" type="text" value="stabilityai/stable-diffusion-xl-base-1.0" placeholder="" >
+  <label>Local image model preset</label><select id="moreImageModel" data-scope="more" data-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select><label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="more" type="text" value="" placeholder="owner/model-name"><p class="muted">First use downloads the selected model once; after that it runs locally/offline. Keep the Mac awake during the download and image generation. Sample one cover/scene first before a full book.</p>
   <label>Image size</label><input id="moreImageSize" data-scope="more" data-option="image_size" type="number" value="1024" placeholder="" min="256" max="2048">
-  <label>Image style</label><textarea id="moreImageStyle" data-scope="more" data-option="image_style" rows="4" placeholder="">traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark</textarea>
+  <label>Image style</label><textarea id="moreImageStyle" data-scope="more" data-option="image_style" rows="4" placeholder="">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
   <h3>Local LLM server</h3>
   <label>Local LLM backend</label><select id="moreLlmBackend" data-scope="more" data-option="llm_backend"><option value="ollama" selected>Ollama</option><option value="llamacpp">llama.cpp</option></select>
   <label>Local LLM URL (this Mac only)</label><input id="moreLlmUrl" data-scope="more" data-option="llm_url" type="text" value="http://127.0.0.1:11434" placeholder="" >
@@ -2212,7 +2739,11 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
  </div>
 </section>
 <section class="view" id="view-log" data-view="log" hidden>
- <div class="panel" id="panel-log"><div class="card"><div class="muted selectedJobLabel" style="margin-bottom:10px">No job selected</div><div id="log">Waiting for a job…</div></div></div>
+ <div class="panel" id="panel-log"><div class="card">
+ <div class="loghead"><span class="big" id="logStatus">No book selected</span><span class="muted" id="logDetail"></span>
+ <label class="check" style="margin:0 0 0 auto"><input type="checkbox" id="autoScroll" checked> Auto-scroll</label></div>
+ <p class="helptext">Plain status above; detailed log below. You can leave this page — processing continues. Stop/Resume keeps finished work.</p>
+ <div id="log" style="margin-top:12px">Waiting for a job…</div></div></div>
 </section>
 <section class="view" id="view-review" data-view="review" hidden>
  <div class="panel" id="panel-review"><div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted">Edit any field, tick Reviewed, Save review, then Resume to rebuild Word/PDF with your edits. Draft checkpoints are not overwritten.</p>
@@ -2231,28 +2762,49 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 <section class="view" id="view-downloads" data-view="downloads" hidden>
  <div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted" style="margin-top:6px">Telugu PDF, Word document, report and source files appear here when available.</p>
  <div id="downloads" style="margin:12px 0"><span class="muted">No downloads yet — select or process a job.</span></div></div>
+ <div class="card"><h2>Regenerate bhavam for this processed book</h2>
+ <p class="muted">Bhavam is now the <b>detailed description</b> (aim 80–150 words, at least as long as vivaranam), not a short essence. Existing completed verses keep their old bhavam on ordinary Resume until you click here. Regenerating reuses OCR, correction, segmentation, pratipadartha, tatparyam, vivaranam and image checkpoints — <b>only bhavam is regenerated</b> — and Word/PDF are rebuilt. Previous bhavam/book are kept if generation fails. Watch progress in <b>Live Log</b>; Stop keeps completed verses and clicking Regenerate bhavam again resumes the remaining verses. Longer bhavam means more output tokens, so this takes longer per verse than the old short bhavam.</p>
+ <label>Model for bhavam regeneration</label><select id="regenBhavamModel" data-model-role="model"></select>
+ <label>Parallel workers</label><select id="regenBhavamWorkers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option></select>
+ <div class="row" style="margin-top:12px"><button id="regenAllBhavam" disabled>Regenerate all bhavam</button>
+ <button class="secondary" id="stopBhavam" disabled>Stop bhavam regeneration</button></div></div>
+ <div class="card"><h2>Regenerate images for this processed book</h2>
+ <p class="muted">Choose an image preset/model, style, frequency and size, then regenerate the cover + scene images. OCR, correction, segmentation and verse/paragraph text checkpoints are reused — <b>no text is regenerated</b> — and Word/PDF are rebuilt. New scene prompts use the Hindu-authenticity instructions for Sanskrit/Telugu scripture. If a new image fails, the previous image and book are kept. Watch progress in <b>Live Log</b>; Stop keeps completed images and clicking Regenerate images again resumes the remaining images.</p>
+ <label>Image model preset</label><select id="regenImageModel" data-image-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select>
+ <label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="regen" type="text" value="" placeholder="owner/model-name">
+ <p class="muted">First use downloads the selected model once (sizes in the preset labels); after that it runs locally/offline. Keep the Mac awake/plugged in. Test one cover/scene first if unsure.</p>
+ <label>Image frequency</label><select id="regenImageFrequency" data-image-option="image_frequency"><option value="scene" selected>Scene images</option><option value="chapter">One per chapter</option><option value="verse">One per verse/paragraph</option><option value="section">One per section</option></select>
+ <label>Scene image about every N verses/paragraphs</label><input id="regenImageEvery" data-image-option="image_every" type="number" value="12" min="1" max="100">
+ <label>Image size</label><input id="regenImageSize" data-image-option="image_size" type="number" value="1024" min="256" max="2048">
+ <label>Image style</label><textarea id="regenImageStyle" data-image-option="image_style" rows="4">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
+ <div class="row" style="margin-top:12px"><button id="regenAllImages" disabled>Regenerate all images</button>
+ <button class="secondary" id="regenCoverImage" disabled>Regenerate cover only</button>
+ <button class="secondary" id="stopImages2" disabled>Stop image regeneration</button></div>
+ <h3>Existing images</h3><div id="imageList" class="muted">Select a processed job to list its cover/scene images.</div></div>
 </section>
 <section class="view" id="view-settings" data-view="settings" hidden>
  <div class="card"><h2>Defaults for new books</h2>
-  <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main. Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
+  <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main · Image model High quality Z-Image-Turbo for new books (existing jobs keep their stored image model until changed). Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
  <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
  <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button></details>
  <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
  <div id="accessInfo" class="muted">Checking…</div>
  <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate access code</button>
- <p class="muted">Open the address on a phone/tablet/laptop on the same Wi-Fi and enter the code once. Same Wi-Fi only — do not port-forward or share the code outside your home network. If macOS asks about incoming connections, click Allow.</p></details>
+ <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the access code has full job control. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, or paste a <b>Website URL</b> (public article page).</li>
-  <li>Choose <b>Source language</b>: Sanskrit (verses with pratipadartha, tatparyam, vivaranam), Hindi or English (paragraph-wise Telugu translation), or Auto for a website.</li>
+  <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website.</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs). Blank Pages means the full book.</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
   <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
-  <li>Get the finished PDF/Word from <b>Downloads</b>, and ask questions about the processed file in <b>Chat</b>.</li></ol></div>
+  <li>Get the finished PDF/Word from <b>Downloads</b>, and ask questions about the processed file in <b>Chat</b>.</li>
+  <li>To make bhavam detailed in an already processed book, select the job, open <b>Downloads → Regenerate bhavam</b>, choose model/workers, then <b>Regenerate all bhavam</b> (or one verse in Review). Other fields/images are reused and Word/PDF are rebuilt.</li>
+  <li>To redo pictures only, select the processed job, open <b>Downloads → Regenerate images</b>, choose the image preset/style/frequency/size, then <b>Regenerate all images</b> (or cover only / one scene image). Text checkpoints are reused and Word/PDF are rebuilt.</li></ol></div>
  <div class="card"><h2>Monitor from phone or another device</h2>
-  <p class="muted">Open <b>Settings &amp; Access</b> on this Mac, note the address and access code, then open that address on a device on the same Wi-Fi and enter the code once. Same Wi-Fi only — do not port-forward. If the Mac sleeps, the page is unreachable until it wakes.</p></div>
+  <p class="muted">Open <b>Settings &amp; Access</b> on this Mac. For the same Wi-Fi, share the Same Wi-Fi address. For family in another location, install/sign in to Tailscale on this Mac and each family device, invite family users or share only this Mac in Tailscale admin, then share the Family over internet (Tailscale) address. Keep the Mac awake/plugged in and Start Telugu Book running; family opens the Tailscale URL and enters the access code. Do not port-forward or use Funnel. If the Mac sleeps, the page is unreachable until it wakes.</p></div>
  <div class="card"><h2>Good to know</h2><p class="muted">Processing is fully local; meanings are machine drafts. Already-processed pages/verses are reused from checkpoints on Resume. Sample a few pages and approve quality before a full book.</p></div>
 </section>
 </main>
@@ -2266,55 +2818,100 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 </nav>
 </div>
 </div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
 const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'Books / Jobs',log:'Live Log',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log')$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
 $('menuToggle').onclick=()=>{if(window.innerWidth<=900)document.body.classList.toggle('nav-open');else document.body.classList.toggle('nav-collapsed')};
 $('scrim').onclick=()=>document.body.classList.remove('nav-open');
+function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),3400)}
+function plainStatus(j){if(!j)return'No book selected';const p=Math.round(j.progress||0);
+if(['running','queued','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage||'processing'}`;
+if(j.status==='done')return 'Finished ✓ — your Telugu book is ready';
+if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`;
+if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
+return `${j.status} · ${p}%`}
+function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
+if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
+if(j.status==='done')return'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
+if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
+if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
+return'<b>What next:</b> open My Books and tap Resume.'}
 function badge(st){const k=['queued','running','downloading','done','failed','error','interrupted'].includes(st)?st:'idle';return `<span class="badge ${k}">${esc(st||'idle')}</span>`}
 function jobCard(j,go){const p=Math.round(j.progress||0);const o=j.options||{};const model=o.model||'';
 const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span class="chip ${cls||''}"${title?` title="${esc(title)}"`:''}>${esc(t)}</span>`:'';
+const r=j.report||{};const counts=r.verses_found?chip(`${r.verses_found} verses/paragraphs`)+chip(r.failed_verses?`${r.failed_verses} failed`:'0 failed')+chip(r.quality_flagged_verses?`${r.quality_flagged_verses} flagged`:''):'';
+const pdf=(j.downloads||[]).find(d=>/\.pdf$/i.test(d.name));
+let primary='';
+if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">⬇ Download PDF</a>`;
+else if(['running','queued','downloading'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('log')">View progress</button>`;
+else if(['interrupted','failed','error'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Resume…</button>`;
+else primary=`<button type="button" class="secondary" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Open</button>`;
+const menu=`<details class="jobmenu" onclick="event.stopPropagation()"><summary>More…</summary><div class="menulinks">
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Downloads</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('chat')">Chat</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Regenerate images / bhavam</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('review')">Review</button></div></details>`;
 return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
 <div class="jobhead"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>${badge(j.status)}</div>
+<div class="helptext">${esc(plainStatus(j))}</div>
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
-<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'website':'pages '+(o.pages||'full book'))}${chip('workers '+(o.workers||4))}${chip(model,'model',model)}</div></div>`}
+<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'webpage':'pages '+(o.pages||'full book'))}${counts}${chip(model,'model',model)}</div>
+<div class="jobactions">${primary}${menu}</div></div>`}
 function renderDashboard(){const running=jobs.filter(j=>['queued','running','downloading'].includes(j.status)).length;
 $('dashTotal').textContent=jobs.length;$('dashRunning').textContent=running;
 $('dashDone').textContent=jobs.filter(j=>j.status==='done').length;
 $('dashFailed').textContent=jobs.filter(j=>['failed','error','interrupted'].includes(j.status)).length;
 const sel=jobs.find(j=>j.id===selected);
-$('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> · ${esc(sel.status)} · ${esc(sel.stage)} · ${Math.round(sel.progress||0)}%${sel.detail?' · '+esc(sel.detail):''}`:'No job selected yet.';
+$('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> — ${esc(plainStatus(sel))}${sel.detail?' · '+esc(sel.detail):''}`:'No book selected yet.';
+$('dashNext').innerHTML=nextStepText(sel);
+$('dashActions').innerHTML=sel?(
+ ['running','queued','downloading'].includes(sel.status)?'<button type="button" data-go="log">View progress</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
+ sel.status==='done'?'<button type="button" data-go="downloads">⬇ Download book</button><button type="button" class="secondary" data-go="chat">Chat about this book</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
+ '<button type="button" data-go="jobs">Resume this book…</button><button type="button" class="secondary" data-go="log">View progress</button>')
+ :'<button type="button" data-go="new">＋ New Book</button>';
+document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
-let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],moreModelJob=null,jobFilter='all',jobQuery='';
+let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'stabilityai/stable-diffusion-xl-base-1.0',image_size:'1024',image_style:'traditional Indian miniature devotional painting, rich natural colour, fine detailed faces and hands, authentic ancient Indian clothing and setting, ornate floral border, serene sacred atmosphere, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false};
-function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});return o}
-function ensureOption(el,value){if(value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
-function setOptions(scope,values){const o={...DEFAULT_OPTIONS,...(values||{})};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{const v=o[el.dataset.option];if(el.type==='checkbox')el.checked=!!v;else{ensureOption(el,v??'');el.value=v??''}});return o}
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false};
+const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
+function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
+function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
+function setImageModelControl(scope,value){const el=document.querySelector(`[data-scope="${scope}"][data-option="image_model"]`);const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);if(!el)return;if(IMAGE_PRESET_IDS.includes(value)){el.value=value;if(custom)custom.value=''}else{el.value='__custom__';if(custom)custom.value=value||''}}
+function setOptions(scope,values){const o={...DEFAULT_OPTIONS,...(values||{})};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{const v=o[el.dataset.option];if(el.dataset.option==='image_model')setImageModelControl(scope,v??'');else if(el.type==='checkbox')el.checked=!!v;else{ensureOption(el,v??'');el.value=v??''}});return o}
+function collectImageOptions(){const o={images:true};document.querySelectorAll('[data-image-option]').forEach(el=>{o[el.dataset.imageOption]=el.value});if(o.image_model==='__custom__'){const custom=document.querySelector('[data-custom-image-model="regen"]');o.image_model=custom?custom.value.trim():''}return o}
+function setImagePanel(job){const o={...DEFAULT_OPTIONS,...(job.options||{})};document.querySelectorAll('[data-image-option]').forEach(el=>{const v=o[el.dataset.imageOption];if(el.dataset.imageOption==='image_model'){const custom=document.querySelector('[data-custom-image-model="regen"]');if(IMAGE_PRESET_IDS.includes(v)){el.value=v;if(custom)custom.value=''}else{el.value='__custom__';if(custom)custom.value=v||''}}else el.value=v??''})}
+async function loadImages(){if(!selected)return;try{const r=await fetch(`/api/jobs/${selected}/images`);const d=await r.json();imagesList=d.images||[];renderImages()}catch(e){}}
+function renderImages(){const job=jobs.find(j=>j.id===selected);const running=job&&['queued','running','downloading'].includes(job.status);$('imageList').innerHTML=imagesList.length?imagesList.map(img=>`<div class="review-card" style="margin:8px 0"><b>${esc(img.label)}</b>${img.exists?'':' (no image yet)'}${img.caption?`<div class="muted">${esc(img.caption)}</div>`:''}${img.prompt?`<div class="muted">${esc(img.prompt)}</div>`:''}<button class="secondary" ${running?'disabled':''} onclick="regenerateImages('${esc(img.id)}')">Regenerate this image</button></div>`).join(''):'<div class="empty">No cover/scene images yet for this job.</div>'}
+window.regenerateImages=async target=>{if(!selected){alert('Select a processed job first');return}const options=collectImageOptions();if(!options.image_model){alert('Choose an image preset or enter a custom image model ID');return}const what=target==='cover'?'the cover image':target?`scene image ${target}`:'the cover + all scene images';if(!confirm(`Regenerate ${what} with ${options.image_model}? First use may download the model (see preset label). Processed text checkpoints are reused; Word/PDF are rebuilt; existing images/book are kept if a new image fails.`))return;const r=await fetch(`/api/jobs/${selected}/regenerate-images`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options,target:target||null})});const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;imagePanelJob=null;await selectJob(selected);showView('log')};
+window.regenerateBhavam=async target=>{if(!selected){alert('Select a processed job first');return}const options={model:$('regenBhavamModel').value,workers:$('regenBhavamWorkers').value};const what=target?`bhavam for verse ${target}`:'detailed bhavam for all verses';if(!confirm(`Regenerate ${what} with ${options.model}? Only bhavam is regenerated; other fields/images are reused, Word/PDF are rebuilt, and previous bhavam/book are kept if generation fails.`))return;const r=await fetch(`/api/jobs/${selected}/regenerate-bhavam`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options,target:target||null})});const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;await selectJob(selected);showView('log')};
+async function stopImages(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/stop`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}renderJob(d.job);showView('log')}
 let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
 $('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');
 function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';
 $('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');
 if(m==='website'&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
-async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs});const r=await fetch('/api/health?'+q);const d=await r.json();
-$('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}</div>`).join('')}
-$('refreshHealth').onclick=health;
+async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model});const r=await fetch('/api/health?'+q);const d=await r.json();
+$('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}${c.ok?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
+const bad=d.checks.filter(c=>!c.ok);const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
+$('refreshHealth').onclick=health;$('ImageModel').onchange=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
-$('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',hindi:'hin',english:'eng',auto:'automatic'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
+$('sourceLanguage').onchange=()=>{const langs={sanskrit:'san+hin',telugu:'tel',hindi:'hin',english:'eng',auto:'automatic'};$('ocrLangs').placeholder='blank = automatic ('+langs[$('sourceLanguage').value]+')';health()};
 function jobMatches(j){const st=j.status;
 if(jobFilter==='running'&&!['queued','running','downloading'].includes(st))return false;
 if(jobFilter==='done'&&st!=='done')return false;
@@ -2340,52 +2937,78 @@ async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await
 populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length)selectJob(jobs[0].id)}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
-renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();connectEvents(id);loadJobs()};
+renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();connectEvents(id);loadJobs()};
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
+$('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
 const tp=$('topJobPill');tp.style.display='flex';tp.innerHTML=badge(j.status)+`<span>${esc(j.title)} · ${Math.round(j.progress||0)}%</span>`;
 $('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span> ${esc(j.detail||'')}`+
 (j.error?`<div class="bad">${esc(j.error)}</div>`:'');
 const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
-const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused, ${r.images_skipped} skipped`:'';
+const r=j.report;$('stats').innerHTML=r?`Pages ${esc((r.pages_processed||[]).join(', '))} · Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
 $('downloads').innerHTML=(j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span aria-hidden="true">⬇</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>';
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages;
+const runningJob=['queued','running','downloading'].includes(j.status);
+$('goRegenerateImages').disabled=runningJob;$('regenAllImages').disabled=runningJob;$('regenCoverImage').disabled=runningJob;
+$('goRegenerateBhavam').disabled=runningJob;$('regenAllBhavam').disabled=runningJob;
+$('stopImages').disabled=!(runningJob&&['regenerate-images','regenerate-bhavam'].includes(j.operation));$('stopImages2').disabled=!(runningJob&&j.operation==='regenerate-images');$('stopBhavam').disabled=!(runningJob&&j.operation==='regenerate-bhavam');
+if(j.options&&j.options.model&&[...$('regenBhavamModel').options].some(o=>o.value===j.options.model))$('regenBhavamModel').value=j.options.model;
+if(j.options&&j.options.workers)$('regenBhavamWorkers').value=String(j.options.workers);
 document.querySelectorAll('[data-scope="more"]').forEach(el=>el.disabled=$('resume').disabled);
+document.querySelectorAll('[data-image-option],[data-custom-image-model="regen"]').forEach(el=>el.disabled=runningJob);
+if(imagePanelJob!==j.id){imagePanelJob=j.id;setImagePanel(j)}renderImages();
 // Populate this job's stored options once per selected job, without
 // resetting settings the user then changes before Resume/Process-more.
 if(moreModelJob!==j.id){moreModelJob=j.id;setOptions('more',j.options);$('moreSourceLanguage').value=j.options.source_language||'sanskrit';$('moreOutputName').value=j.options.output_name||'telugu-book'}
+$('resume').title=$('resume').disabled?'Already running':'Continue from checkpoints';
+$('delete').title=$('delete').disabled?'Stop the job before deleting':'Delete this job and its outputs';
+$('ask').title=$('ask').disabled?'Chat unlocks when processing completes':'Ask about this processed book';
 $('chatStatus').textContent=j.status==='done'?'Chat ready — grounded in this processed file.':'Chat unlocks when processing completes.'}
-function renderLog(list){$('log').textContent=(list||[]).map(e=>`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`).join('\n')||'No events yet.';
-$('log').scrollTop=$('log').scrollHeight}
-function appendLog(e){if($('log').textContent.startsWith('Waiting')||$('log').textContent==='No events yet.')$('log').textContent='';
-$('log').textContent+=($('log').textContent?'\n':'')+`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`;
-$('log').scrollTop=$('log').scrollHeight}
+function logLine(e){const m=String(e.message||'');const cls=/failed|error|✗/i.test(m)?'logline-error':/done|complete|✓/i.test(m)?'logline-ok':'';
+return `<div class="${cls}">[${new Date(e.time*1000).toLocaleTimeString()}] ${esc(m)}</div>`}
+function renderLog(list){$('log').innerHTML=(list||[]).map(logLine).join('')||'No events yet.';
+if($('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight}
+function appendLog(e){if($('log').textContent.startsWith('Waiting')||$('log').textContent==='No events yet.')$('log').innerHTML='';
+$('log').innerHTML+=logLine(e);
+if($('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight}
 function connectEvents(id){if(events)events.close();events=new EventSource('/api/jobs/'+id+'/events');
 events.onmessage=ev=>{const d=JSON.parse(ev.data);renderJob(d.job);if(d.event.kind!=='status')appendLog(d.event);
-if(d.job.status==='done'){loadVerses();loadJobs()}}}
+if(d.job.status==='done'){loadVerses();loadImages();loadJobs()}}}
 async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/verses`);
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=(f.source_text||f.translation);const fields=prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
-window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';loadVerses()}
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const teluguSource=f.source_language==='telugu';const prose=!teluguSource&&(f.translation||f.kind==='paragraph'||f.source_language==='hindi'||f.source_language==='english');const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${prose?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
+window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
-$('process').onclick=()=>{const o=options();$('process').disabled=true;
+function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):($('websiteUrl').value.trim()||'paste a webpage link');
+const lang=$('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language;
+$('startSummary').innerHTML=`<b>Ready to start:</b> ${esc(src)} · ${esc(lang)} · ${o.sample?'sample first':(mode==='website'?'webpage paragraphs':'pages '+(o.pages||'full book'))} · model ${esc(o.model||'none installed')} · workers ${esc(o.workers)} · images ${o.images?'on':'off'}${o.force_ocr?' · Force OCR on':''}.<br><span class="muted">Finished work is checkpointed; you can stop and Resume.</span>`}
+document.querySelectorAll('#view-new input,#view-new select,#view-new textarea').forEach(el=>{el.addEventListener('input',updateSummary);el.addEventListener('change',updateSummary)});
+const _setMode=setMode;setMode=function(m){_setMode(m);updateSummary()};
+$('process').onclick=()=>{const o=options();const err=$('wizardError');err.style.display='none';
+const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
+if(mode==='local'&&!$('pdfFile').files[0])return fail('Step 1: choose a PDF file first.');
+if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / archive.org link, or choose Webpage for a normal webpage.');
+if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
+if(o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
+if(!o.model)return fail('Step 3: no translation model is installed/selected. Open Settings & Access → Setup status.');
+$('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
 if(mode==='url'||mode==='website'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({...o,source_type:mode==='website'?'website':'url',url:mode==='website'?$('websiteUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
-if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);showView('log')}).catch(e=>alert(e.message)).finally(()=>$('process').disabled=false);return}
-const file=$('pdfFile').files[0];if(!file){alert('Choose a local PDF first');$('process').disabled=false;return}
+if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);toast('Book started — watch Progress');showView('log')}).catch(e=>alert(e.message)).finally(()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book'});return}
+const file=$('pdfFile').files[0];
 const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 `Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
 xhr.onload=async()=>{const d=JSON.parse(xhr.responseText);$('process').disabled=false;
 if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Upload complete.';
-await loadJobs(d.job.id);showView('log')};xhr.onerror=()=>{$('process').disabled=false;alert('Upload failed')};xhr.send(fd)};
+await loadJobs(d.job.id);toast('Upload complete — book started');showView('log')};xhr.onerror=()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book';alert('Upload failed')};xhr.send(fd)};
 function renderChat(list){if(!list||!list.length)return;$('chat').innerHTML=list.map(m=>
 `<div class="msg ${m.role}">${esc(m.content)}${m.sources?`<div class="sources">Sources: ${m.sources.map(s=>esc(s.label)).join(' · ')}</div>`:''}</div>`).join('');
 $('chat').scrollTop=$('chat').scrollHeight}
@@ -2399,20 +3022,29 @@ $('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 $('resume').onclick=async()=>{const options=collectOptions('more');if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
 const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});
-const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;selectJob(selected);showView('log')};
+const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;toast('Resumed — finished work is kept');selectJob(selected);showView('log')};
 $('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const options=collectOptions('more');
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${options.model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({pages,options})});const d=await r.json();if(!r.ok){alert(d.error);return}
 $('morePages').value='';moreModelJob=null;selectJob(selected);showView('log')};
+$('goRegenerateImages').onclick=()=>showView('downloads');$('goRegenerateBhavam').onclick=()=>showView('downloads');$('regenAllBhavam').onclick=()=>regenerateBhavam(null);$('stopBhavam').onclick=stopImages;$('regenAllImages').onclick=()=>regenerateImages(null);$('regenCoverImage').onclick=()=>regenerateImages('cover');$('stopImages').onclick=stopImages;$('stopImages2').onclick=stopImages;
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
-await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;loadJobs()};
+await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;toast('Job deleted');loadJobs()};
 async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();
 if(!d.local||!d.code)return;$('accessCard').hidden=false;
-$('accessInfo').innerHTML=(d.urls.length?d.urls.map(u=>`<div><a href="${esc(u)}">${esc(u)}</a></div>`).join(''):'<div>No LAN address found — check Wi-Fi.</div>')+`<div style="margin-top:8px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b></div>`}catch(e){}}
+const lan=d.urls||[],ts=d.tailscale_urls||[];
+const links=list=>list.map(u=>`<div class="copyrow"><a href="${esc(u)}">${esc(u)}</a><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(u)}');toast('Address copied')">Copy</button></div>`).join('');
+$('accessInfo').innerHTML=
+`<h3 style="margin:8px 0 6px">Same Wi-Fi</h3>`+
+(lan.length?links(lan):'<div>No LAN address found — check Wi-Fi.</div>')+
+`<h3 style="margin:16px 0 6px">Family over internet (Tailscale)</h3>`+
+(ts.length?links(ts)+'<div style="margin-top:6px">Share this private Tailscale address with family after they join Tailscale; they enter the access code below.</div>'
+:'<ol style="margin:6px 0 0 20px;padding:0"><li>Install Tailscale on this Mac and each family device, and sign in.</li><li>Invite family users or share only this Mac in Tailscale admin.</li><li>Keep the Mac awake/plugged in and Start Telugu Book running.</li><li>Reopen this page; family opens the Tailscale URL shown here and enters the access code.</li></ol>')+
+`<div class="copyrow" style="margin-top:14px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(d.code)}');toast('Access code copied')">Copy code</button></div>`}catch(e){}}
 $('regenCode').onclick=async()=>{if(!confirm('Regenerate access code? Other devices must enter the new code.'))return;
 await fetch('/api/access/regenerate',{method:'POST'});loadAccess()};
 showView(location.hash.slice(1)||'dashboard');
-health();loadJobs();loadAccess();
+updateSummary();health();loadJobs();loadAccess();
 </script></body></html>
 """

@@ -7,7 +7,7 @@ complete Telugu book, fully locally.
   presented in this order:
 
 **Devanagari original → Verse in Telugu lipi → Pratipadartha → Tatparyam
-→ Vivaranam (context-aware, longer) → Bhavam (short essence) → honesty
+→ Vivaranam (context-aware, longer) → Bhavam (detailed description, aim 80–150 words) → honesty
 note for doubtful readings; scene images at suitable places**
 
 - **Hindi** and **English**: prose mode. Chapters and paragraphs are
@@ -88,7 +88,7 @@ cd telugu-book-local
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pip install opencv-python-headless        # optional: deskew
-pip install -r requirements-images.txt    # optional: local images (SDXL)
+pip install -r requirements-images.txt    # optional: local image presets
 pip install -e .                          # gives the `telugu-book` command
 ```
 
@@ -102,6 +102,18 @@ processing a book: every processing option is in the browser, with basic
 options visible and the rest under **Advanced options**. The command line
 remains only as a developer alternative (see the end of this README).
 
+The Dashboard has one primary **Start a New Book** action, plain-language
+status and “what next” guidance for the current book, and a setup-health
+summary. **New Book** is a guided 3-step flow (1 Choose source — PDF file /
+PDF link / Webpage cards, 2 Language & pages, 3 Model, images & start)
+with a summary and inline validation before starting; all options remain
+available, with the rest under **Advanced options**. **My Books** cards show
+status, progress, counts and one primary next action (Download PDF / View
+progress / Resume) with secondary actions under **More…**. **Progress**
+shows a plain status header above the detailed log, with auto-scroll toggle
+and highlighted errors. On phones a bottom menu (Home / New / Jobs / Log /
+Chat) is shown.
+
 Double-click **Start Telugu Book.command** in the project folder. It
 starts the local web server and opens <http://127.0.0.1:8765> in the
 browser. Leave that server window open while using the page; no typing
@@ -109,31 +121,86 @@ in Terminal is needed.
 
 ### Monitor from other devices (same Wi-Fi)
 
-The Web UI is also reachable from a phone, tablet or another computer on
-the **same Wi-Fi**, so jobs can be monitored and controlled without
-logging into the Mac. On the Mac, the **Access from other devices** card
-(and the launcher window) shows the address, for example
+The Web UI is reachable from a phone, tablet or another computer on the
+**same Wi-Fi**, so jobs can be monitored and controlled without logging
+into the Mac. On the Mac, open **Settings & Access → Access from other
+devices**. Under **Same Wi-Fi** it shows an address such as
 `http://Sarats-MacBook-Pro.local:8765` or `http://192.168.1.20:8765`,
-plus a short **access code**. Open that address on the other device and
-enter the code once; it is remembered in a cookie. On the Mac itself no
-code is needed. **Regenerate access code** in that card invalidates the
-old code and cookies. If macOS asks whether to allow incoming
-connections, click **Allow**.
+plus the **access code**. Open that address on the other device and enter
+the code once; it is remembered in a cookie. On the Mac itself no code is
+needed. If macOS asks whether to allow incoming connections, click
+**Allow**.
 
-Same Wi-Fi only: do **not** port-forward or otherwise expose this to the
-internet, and do not share the code outside your home network. Anyone
-with the code can control jobs and download outputs.
+### Family access over the internet (private Tailscale)
+
+Family in other locations can use the tool while it runs on Sarat's Mac,
+through a **private Tailscale network** plus the app access code. This is
+not public internet exposure: do **not** port-forward the router, use
+Tailscale Funnel, ngrok, or any public tunnel.
+
+**Sarat, on the Mac (no command prompt):**
+
+1. Install the **Tailscale** app on the Mac and sign in.
+2. Ask each family member to install Tailscale on their phone/tablet/
+   computer and sign in with their own account.
+3. In the Tailscale admin console, either invite the family users to the
+   tailnet or, preferably, share **only this Mac** with each family
+   member (Machines → this Mac → Share). Family accept the invite/share
+   and make sure Tailscale shows **Connected**.
+4. Keep the Mac plugged in and awake (System Settings → Battery/Energy:
+   prevent automatic sleeping while plugged in), leave
+   **Start Telugu Book** running, and click **Allow** if macOS asks about
+   incoming connections.
+5. Open the Web UI on the Mac → **Settings & Access → Access from other
+   devices → Family over internet (Tailscale)**. Send family the
+   `http://100.x.x.x:8765` address shown there and the access code
+   privately. If no Tailscale address is shown, check Tailscale is
+   connected on the Mac and reopen the page.
+
+**Family, on their device:**
+
+1. Open Tailscale and confirm it is **Connected** and the invite/share
+   from Sarat has been accepted.
+2. Open the `http://100.x.x.x:8765` address Sarat sent.
+3. Enter the access code once; it is remembered in a cookie. Repeated
+   wrong codes temporarily lock that device out for a few minutes.
+
+**Important limits and safety:**
+
+- The Mac must stay awake with the server running; if it sleeps, is shut
+  down, or loses internet, family cannot reach the page.
+- Only **one heavy job runs at a time** on the Mac, whoever starts it.
+- Anyone with the access code has **full job control**: start, resume and
+  delete jobs, edit reviews, chat, and download outputs. Share it only
+  with trusted family.
+- Inviting users to the tailnet, and even sharing this Mac, can let
+  family reach other services on the Mac unless Tailscale access controls
+  restrict them to this Mac on **TCP 8765**. Prefer sharing only this Mac,
+  and add that restriction in Tailscale access controls if available on
+  your plan.
+- New/regenerated access codes are 12 characters (`XXXX-XXXX-XXXX`); an
+  older saved code keeps working until regenerated. **Regenerate access
+  code** in Settings & Access invalidates the old code and all cookies.
+- To revoke access: remove the family user or unshare this Mac in the
+  Tailscale admin console, then regenerate the access code on the Mac.
 
 In the browser:
 
 1. **Select source** — **PDF file** (upload), **PDF URL** (direct PDF
    link or archive.org item link; the item's PDF is resolved and
    downloaded), or **Website URL** (a public article page: headings
-   become chapters, paragraphs become Telugu paragraphs; navigation,
-   scripts and footers are stripped).
+   become chapters, paragraphs become Telugu paragraphs; loose
+   div/section/article/span text split by line breaks and
+   double-danda/numbered endings is captured, so Telugu-script
+   scripture pages without paragraph tags work; navigation, scripts
+   and footers are stripped).
 2. Enter title/subtitle/source note if wanted, choose **Source language**
-   (Sanskrit / Hindi / English; **Auto** for a website — Devanagari page
-   becomes Hindi prose, otherwise English; Sanskrit gives verse mode),
+   (Sanskrit / Telugu / Hindi / English; **Auto** for a website —
+   Telugu-script page becomes Telugu verse mode, Devanagari page
+   becomes Hindi prose, otherwise English; Sanskrit gives Devanagari
+   verse mode, Telugu gives Telugu-script Sanskrit verse mode with
+   pratipadartha/tatparyam/vivaranam/bhavam and the original Telugu
+   verse shown once),
    **Pages** (PDF only), **Maximum verses/paragraphs**,
    **Sample mode**, **Local model**, optional **Quality model**,
    **Parallel workers**, images and OCR correction.
@@ -155,8 +222,9 @@ In the browser:
    human review, and downloads (PDF, Word, report, quality flags, texts).
 5. **Setup status** in the UI checks Tesseract, OCR languages for the
    selected source language, LibreOffice, the selected local LLM
-   backend/model, installed Ollama models, and image packages. Click
-   **Recheck** after changing model/backend/URL/language settings.
+   backend/model, installed Ollama models, and image packages for the
+   selected image preset. Click **Recheck** after changing
+   model/backend/URL/language/image settings.
 6. To continue a job, select it under **Books / jobs**, adjust any
    settings in the Resume/Process-more area (including its Advanced
    options), then click **Resume** or **Process more pages**. Settings are
@@ -172,18 +240,28 @@ The only outbound network use is downloading a PDF/website URL you
 paste. Website fetching refuses private/local addresses (including
 redirect targets), embedded credentials and pages over 5 MB; the page
 is fetched once and the extraction is checkpointed, so Resume does not
-fetch it again. Pages that need JavaScript or login may extract little
+fetch it again — except a checkpoint with 0 readable blocks, which is
+invalidated and refetched on Resume. Sites answering HTTP 202 with an HTML body are accepted;
+an empty/bot-check 202 is retried once, then reported clearly (no
+CAPTCHA bypass). Pages that need JavaScript or login may extract little
 or no text. For a website, **Sample mode** means the first 12
 paragraphs and Pages is ignored; to process more of the page later,
-Resume the same job with a larger Maximum paragraphs.
+Resume the same job with a larger Maximum paragraphs. Separator blocks
+(`***`, `---`), standalone numbers and punctuation-only fragments between
+paragraphs are not paragraphs and never become failed translations; short
+real dialogue ("Yes.", "Om") is kept and one-word Telugu is accepted.
+Resuming a job created before this fix repairs it: successful
+translations, images and the introduction are reused, and the failed
+tiny blocks disappear from the rebuilt book.
 
 ### Exact Web UI samples
 
 - **Website sample:** New Book → **Website URL** tab → paste the article
-  URL → Source language **Auto** → tick **Sample mode** (first 12
-  paragraphs) → Local model `gemma4:31b` → Parallel workers `4` →
+  URL → Source language **Auto** (a Telugu-script page is detected as
+  Telugu verse mode) → tick **Sample mode** (first 12
+  paragraphs/verses) → Local model `gemma4:31b` → Parallel workers `4` →
   **Process**. Approve the sample, then Resume the same job with
-  Maximum paragraphs blank for the whole page.
+  Maximum verses/paragraphs blank for the whole page.
 - **English sample:** Select PDF → choose the English PDF → Source
   language **English** → Pages `1-5` (or tick **Sample mode**) → Local
   model `gemma4:31b` → Parallel workers `4` → Advanced options → Output
@@ -235,6 +313,101 @@ TOC links clickable and landing on the right pages.
   The run report records verse/paragraph counts, unreadable units,
   failures and summary-length violations honestly.
 
+## Images: quality presets, Hindu authenticity, regenerate
+
+New jobs default to **High quality (recommended) — Z-Image-Turbo**.
+Existing jobs keep their stored image model until you change it in
+Resume settings or in **Downloads → Regenerate images**. An untouched
+old default style is upgraded to the Hindu-authentic style; a style you
+edited is kept.
+
+| Web UI preset | Model | First download | Settings | Notes |
+|---|---|---:|---|---|
+| High quality (recommended) | `Tongyi-MAI/Z-Image-Turbo` | ~33 GB | 9 steps, guidance 0, bf16 | Apache-2.0; best default quality/speed balance to sample first |
+| Fast quality | `black-forest-labs/FLUX.2-klein-4B` | ~24 GB | 4 steps, guidance 1, bf16 | Apache-2.0; faster, sample quality |
+| Best detail, very slow | `Qwen/Qwen-Image-2512` | ~58 GB | 50 steps, true_cfg_scale 4, bf16 | Apache-2.0; very slow on Mac/MPS |
+| Balanced/current | `stabilityai/stable-diffusion-xl-base-1.0` | smaller | 40 steps, guidance 6, DPM++ Karras | Existing SDXL choice |
+| Custom model ID | your model id | depends | routed by model id / generic diffusers pipeline | Advanced option in the same dropdown |
+
+First use downloads the selected model once; after that image
+generation is local/offline. Keep the Mac awake and plugged in during
+the download and generation. **Sample first:** process a small sample
+or regenerate one cover/scene image, judge Hindu authenticity, faces,
+hands, clothing, architecture and speed, and only then regenerate a
+full book's images.
+
+For Sanskrit/Telugu scripture the default style and scene/cover prompts
+specify an authentic Hindu devotional Pahari/Rajput miniature: ancient
+India, correct named-deity iconography/attributes/vahana/weapons/
+clothing without inventing attributes, rishis/devotees in dhoti,
+angavastram or saree with tilak/sacred thread/rudraksha where
+appropriate, and Hindu temple shikhara/gopuram, diya, lotus, conch and
+kamandalu only when scene-appropriate. Other-religion architecture,
+clothing, symbols or figures are excluded unless the source scene
+explicitly requires them. For Hindi/English prose that is not Hindu
+scripture, the prompt preserves the source's own tradition/setting
+instead of forcing Hindu elements.
+
+### Regenerate bhavam for an already processed book (Web UI only)
+
+Bhavam is the detailed description (aim 80–150 words / 4–7 sentences,
+at least as long as vivaranam), not a short essence. New and unfinished
+verses get detailed bhavam automatically. Existing completed verses
+keep their old bhavam on ordinary Resume — upgrading does not force
+full text regeneration — until you explicitly regenerate it:
+
+1. Select the processed job in **Books / Jobs**, then click
+   **Regenerate bhavam** (or open **Downloads** directly).
+2. In **Regenerate bhavam for this processed book**, choose the model
+   and parallel workers, then click **Regenerate all bhavam**. For one
+   verse, use **Review → Regenerate this bhavam**.
+3. Watch **Live Log** (`Regenerate bhavam x/y`). Only bhavam is
+   regenerated; OCR, correction, segmentation, pratipadartha,
+   tatparyam, vivaranam and image checkpoints are reused, and
+   Word/PDF are rebuilt.
+4. **Stop bhavam regeneration** keeps completed verses and the previous
+   book; clicking **Regenerate bhavam** again resumes the remaining
+   verses. If generation fails for a verse, its previous bhavam is
+   kept; if nothing succeeds, the previous book is unchanged.
+
+Speed: detailed bhavam is longer output per verse than the old short
+bhavam, so generation and Regenerate-all take longer (one detailed
+local-LLM call per verse, parallel across workers).
+
+### Regenerate images for an already processed book (Web UI only)
+
+1. Open **Books / Jobs**, select the processed book, then click
+   **Regenerate images** (or open **Downloads** directly).
+2. In **Regenerate images for this processed book**, choose the image
+   preset/model, style, frequency/every and size.
+3. Click **Regenerate all images**, **Regenerate cover only**, or
+   **Regenerate this image** beside one existing scene image (also
+   available for a verse/paragraph in **Review**).
+4. Watch **Live Log** for the selected model, steps/guidance and
+   `Regenerate images x/y` progress.
+
+This reuses OCR, correction, segmentation and verse/paragraph text
+checkpoints — **no text is regenerated** — regenerates scene prompts
+and images even if fingerprints match, and rebuilds Word/PDF. Changing
+the image model/style/frequency on Resume likewise regenerates images
+only while text checkpoints are reused. A new image replaces the old
+image only after it succeeds; if generation fails, the previous image
+is kept, a backend/model-load failure stops further attempts, and the
+Live Log/report say what was skipped. **Stop image regeneration**
+stops between images, keeps completed images and the previous book,
+and clicking **Regenerate images** again with the same settings
+resumes only the remaining images.
+
+If the installed diffusers is too old for a preset, Setup status / Live
+Log show an error such as: `Local image packages are too old for
+Tongyi-MAI/Z-Image-Turbo: diffusers does not provide ZImagePipeline.
+Update the image packages through the existing setup flow, then Resume
+or Regenerate images; the existing book/images are kept and no text is
+regenerated.` Update the image packages through the existing setup
+flow, reopen the Web UI, check **Settings & Access → Setup status**,
+then Resume or Regenerate images.
+
+
 ## Parallel processing
 
 OCR correction and generation run with **8 parallel workers by default**
@@ -263,7 +436,7 @@ are stored with the job and validated on the server.
 | Web UI control | Meaning |
 |---|---|
 | Local file / URL, title, subtitle, source note | Source PDF and title-page details |
-| Source language | Sanskrit verse mode, or Hindi/English paragraph translation |
+| Source language | Sanskrit/Telugu verse mode, or Hindi/English paragraph translation |
 | Pages, Sample mode, Maximum verses/paragraphs | Page selection and sample limits |
 | Local model, Quality model, Parallel workers | Main generation, auto-flag re-run model, concurrency |
 | Images, OCR correction | Cover/scene images and LLM OCR correction on/off |
@@ -291,7 +464,7 @@ use the download links in the UI for PDF/Word/report/text files.
   extra, reordered, tautological or grammar-label meanings are re-asked.
 - Tatparyam receives same-book speaker/context and must preserve syntax;
   word-list replies are re-asked. Vivaranam that mostly copies tatparyam
-  and bhavam that is not shorter than tatparyam are also re-asked.
+  and bhavam below the detailed floor (at least 40 words, 1.8× tatparyam, and at least as long as vivaranam) are also re-asked with the required minimum named.
 - Introductions for a page/verse sample state that scope instead of
   presenting sample counts as whole-book totals.
 
@@ -311,11 +484,14 @@ use the download links in the UI for PDF/Word/report/text files.
   provides timing. Actual gain depends on how many OCR lines change and
   must be judged on the sample. Setup status in the Web UI shows whether the selected local
   model/backend is reachable.
-- Image generation needs the one-time SDXL download; if it fails for a verse,
-  that image is skipped and the book continues. Cover/scene images use a
-  traditional Indian miniature-style prompt, DPM++ Karras scheduler, 28 steps and
-  guidance 6.5; changing the image-quality version regenerates cover/scene
-  images once on resume while text checkpoints are reused.
+- Image generation needs a one-time download for the selected preset
+  (see the image table above); if it fails for a scene, the previous
+  image is kept where one exists and the book continues. Changing the
+  image-quality version regenerates cover/scene prompts/images once on
+  Resume while text checkpoints are reused. Image quality and Hindu
+  authenticity must be judged on a one-cover/scene sample on the Mac;
+  local image models can still produce wrong iconography, faces or
+  hands.
 
 ## Tests
 
@@ -341,11 +517,11 @@ remembers your last choice and otherwise defaults to
 Prompt version 15 adds optional local Sanskrit parser grounding: install `sanskrit-parser` (in requirements.txt) and long-token sandhi/compound split hints are supplied to pratipadartha, tatparyam and quality review as advisory hints. If unavailable, generation continues without hints. Prompt version 16 adds a small bundled offline Sanskrit glossary (common function words, pronouns, particles and frequent verb/noun forms with Telugu glosses) supplied as advisory hints to the same prompts, so negation, pronoun person/case and verb forms are grounded without any cloud dictionary. Printed verse numbers, when present and sequential, now govern segmentation: unnumbered half-verse fragments (including a speaker heading falling mid-verse) merge into the following numbered verse instead of inflating the verse count, and invocation/colophon lines are never counted as verses.
 
 
-Speed (prompt version 17): Sanskrit verse generation defaults to **single-call mode** — one LLM call returns pratipadartha, tatparyam, vivaranam, bhavam and note as JSON, with the verse/context/hints sent once instead of repeated across five calls. The reply must pass the same validation gates (complete token coverage, long-compound splits, no tautology/grammar labels, connected-prose tatparyam, vivaranam longer than tatparyam, bhavam shorter); after one retry an invalid reply falls back to the older per-field generation. **Quality review defaults to flagged only**: the draft-review-revise call runs only when mechanical quality flags fire; choose Full review in Advanced options to review every verse (slower), or No review. Completed prompt-16 correction/generation checkpoints are kept on Resume, so upgrading mid-book only speeds up unfinished verses.
+Speed (prompt version 17): Sanskrit verse generation defaults to **single-call mode** — one LLM call returns pratipadartha, tatparyam, vivaranam, bhavam and note as JSON, with the verse/context/hints sent once instead of repeated across five calls. The reply must pass the same validation gates (complete token coverage, long-compound splits, no tautology/grammar labels, connected-prose tatparyam, vivaranam longer than tatparyam, detailed bhavam at least as long as vivaranam); after one retry an invalid reply falls back to the older per-field generation. **Quality review defaults to flagged only**: the draft-review-revise call runs only when mechanical quality flags fire; choose Full review in Advanced options to review every verse (slower), or No review. Completed prompt-16 correction/generation checkpoints are kept on Resume, so upgrading mid-book only speeds up unfinished verses.
 
 Human review workflow: in the web UI, open a processed verse/paragraph, edit its fields (Devanagari/Telugu/pratipadartha/tatparyam/vivaranam/bhavam/note for Sanskrit; original paragraph/Telugu translation/note for Hindi/English), tick Reviewed, Save review, then Resume to rebuild Word/PDF. Edits are stored in `output/review-overrides.json` and applied over draft checkpoints without overwriting them.
 
-Auto-flag + selective re-run: after generation every verse is checked for mechanical quality flags (missing/placeholder fields, pratipadartha tautology/grammar label/mixed script, word-list or transliteration-copy tatparyam, copied/too-short vivaranam, too-long bhavam, damaged source). Flagged verses are listed in `output/quality-flags.json` and shown with ⚠ in Human review. With a **Quality model** chosen in the Web UI, only flagged verses are regenerated once with that model and the version with fewer flags is kept; unflagged verses are not regenerated, source-damage flags are not re-run, and Resume does not repeat an attempted re-run. Example for a large book: fast MoE main model + dense quality model in the two dropdowns. Flags cannot prove a meaning correct; remaining flagged verses are the human-review queue.
+Auto-flag + selective re-run: after generation every verse is checked for mechanical quality flags (missing/placeholder fields, pratipadartha tautology/grammar label/mixed script, word-list or transliteration-copy tatparyam, copied/too-short vivaranam, bhavam too short, damaged source). Flagged verses are listed in `output/quality-flags.json` and shown with ⚠ in Human review. With a **Quality model** chosen in the Web UI, only flagged verses are regenerated once with that model and the version with fewer flags is kept; unflagged verses are not regenerated, source-damage flags are not re-run, and Resume does not repeat an attempted re-run. Example for a large book: fast MoE main model + dense quality model in the two dropdowns. Flags cannot prove a meaning correct; remaining flagged verses are the human-review queue. A **bhavam too short** flag never triggers whole-verse re-run; use Regenerate bhavam below.
 
 ## Developer alternative: command line
 

@@ -5,7 +5,7 @@
 #   bash scripts/setup_mac.sh                 # core setup + --check
 #   bash scripts/setup_mac.sh --pull-model    # also download Qwen2.5-32B (~20 GB)
 #   bash scripts/setup_mac.sh --pull-model-14b
-#   bash scripts/setup_mac.sh --images        # also local SDXL python packages
+#   bash scripts/setup_mac.sh --images        # also local image-preset python packages
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

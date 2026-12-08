@@ -19,6 +19,10 @@ Prompt version 17 (single-call generation, flagged-only review) also
 keeps completed prompt-16 correction/generation checkpoints: the fields
 and quality gates are unchanged, so upgrading mid-book must not redo
 hours of finished verses. Only new/unfinished work uses version 17.
+Detailed bhavam (2026-12-07) deliberately does not bump the prompt
+version either: completed verses keep their existing bhavam on ordinary
+Resume, new/unfinished verses get the detailed description, and the
+Web UI Regenerate bhavam action updates a processed book explicitly.
 """
 from __future__ import annotations
 
@@ -33,17 +37,19 @@ from .checkpoint import CheckpointStore, fingerprint, sha256_file
 from .config import Config
 from .docx_book import LBL_INTRO, build_docx, chapter_label, convert_docx_to_pdf, pdf_outline_pages
 from .generation import (
-    correct_ocr_page, correct_verse_text, generate_verse,
+    correct_ocr_page, correct_verse_text, ensure_bhavam, generate_verse,
     translate_paragraph)
 from .images import (
     IMAGE_QUALITY_VERSION,
     ImageBackendError,
+    ImageGenerationError,
     LocalImageGenerator,
     image_backend_available,
+    image_model_settings,
     should_generate,
 )
 from .llm import LLMUnavailableError, LocalLLM, generate_local
-from .models import UNREADABLE, Verse, WordMeaning
+from .models import UNREADABLE, Chapter, Verse, WordMeaning
 from .pdf_pages import (
     devanagari_count,
     digital_text,
@@ -53,6 +59,7 @@ from .pdf_pages import (
     preprocess,
     render_page,
 )
+from .prose_text import is_tiny_noncontent
 from .prompts import (
     book_introduction, cover_prompt, image_caption, image_prompt,
     translate_heading)
@@ -83,6 +90,8 @@ def _source_letter_count(text: str, source_language: str) -> int:
     import re as _re
     if source_language == "english":
         return len(_re.findall(r"[A-Za-z]", text or ""))
+    if source_language == "telugu":
+        return len(_re.findall(r"[\u0c00-\u0c7f]", text or ""))
     return devanagari_count(text)
 
 
@@ -120,6 +129,8 @@ def _generation_fingerprint(config, verse, model, context: str,
         "review_model": config.review_model,
         "context": context,
     }
+    if config.source_language == "telugu":
+        data["source_language"] = "telugu"
     if legacy:
         data["quality_review"] = legacy_quality_review
     else:
@@ -220,9 +231,959 @@ def _log_llm_stats(log, label: str, before: dict | None, llm) -> None:
             f"{output_tokens / seconds:.1f} tokens/sec")
 
 
+class PipelineCancelled(RuntimeError):
+    """Cooperative stop (Web UI Stop during image/bhavam regeneration)."""
+
+
+def _check_cancelled(config) -> None:
+    event = getattr(config, "cancel_event", None)
+    if event is not None and event.is_set():
+        if getattr(config, "bhavam_only", False):
+            raise PipelineCancelled(
+                "Bhavam regeneration stopped. Completed new bhavam "
+                "descriptions are checkpointed and the previous book is "
+                "kept; click Regenerate bhavam again to resume the "
+                "remaining verses.")
+        raise PipelineCancelled(
+            "Image regeneration stopped. Completed new images are "
+            "checkpointed and the previous book is kept; click "
+            "Regenerate images again to resume the remaining images.")
+
+
+def _context_by_id(config, chapters, verses) -> dict[str, str]:
+    """Same-book passage context per verse/paragraph (speaker/syntax)."""
+    chapter_by_index = {c.index: c for c in chapters}
+    readable = [v for v in verses if not v.is_unreadable]
+    context_by_id: dict[str, str] = {}
+    for pos, verse in enumerate(readable):
+        chapter = chapter_by_index.get(verse.chapter_index)
+        if config.is_prose:
+            parts = []
+            if chapter and (chapter.title_source or chapter.title_devanagari):
+                parts.append(
+                    f"Chapter: {chapter.title_source or chapter.title_devanagari}")
+            if pos > 0 and readable[pos - 1].chapter_index == verse.chapter_index:
+                parts.append(
+                    "Previous paragraph: "
+                    + (readable[pos - 1].source_text
+                       or readable[pos - 1].devanagari)[:600])
+            if (pos + 1 < len(readable)
+                    and readable[pos + 1].chapter_index == verse.chapter_index):
+                parts.append(
+                    "Next paragraph: "
+                    + (readable[pos + 1].source_text
+                       or readable[pos + 1].devanagari)[:600])
+            context_by_id[verse.id] = "\n".join(parts)
+            continue
+        parts = []
+        if chapter:
+            parts.append(f"Chapter: {chapter.title_devanagari} "
+                         f"{chapter.subtitle_devanagari}".strip())
+        if verse.speaker_devanagari:
+            parts.append(f"Speaker: {verse.speaker_devanagari}")
+        window = []
+        for other in readable[max(0, pos - 5):pos + 6]:
+            if other.chapter_index != verse.chapter_index:
+                continue
+            marker = ">>>" if other is verse else "   "
+            speaker = (f" [{other.speaker_devanagari}]"
+                       if other.speaker_devanagari else "")
+            window.append(f"{marker} {other.chapter_index}."
+                          f"{other.number}{speaker} {other.devanagari}")
+        if window:
+            parts.append("Passage (>>> = this verse):\n" + "\n".join(window))
+        context_by_id[verse.id] = "\n".join(parts)
+    return context_by_id
+
+
+def _apply_review_overrides(config, verses, log):
+    """Apply Web UI human-review edits in memory; return (applied, ids)."""
+    review_path = config.output_dir / "review-overrides.json"
+    if not review_path.exists():
+        return 0, set()
+    try:
+        overrides = json.loads(review_path.read_text(encoding="utf-8"))
+        applied = 0
+        reviewed_ids: set[str] = set()
+        unit = "paragraph" if config.is_prose else "verse"
+        for verse in verses:
+            edit = overrides.get(verse.id) if isinstance(overrides, dict) else None
+            if not isinstance(edit, dict):
+                continue
+            for field_name in ("devanagari", "telugu", "tatparyam",
+                               "summary", "bhavam", "note",
+                               "source_text", "translation"):
+                if isinstance(edit.get(field_name), str):
+                    setattr(verse, field_name, edit[field_name])
+            if config.is_telugu:
+                original = None
+                for key in ("source_text", "telugu", "devanagari"):
+                    if isinstance(edit.get(key), str):
+                        original = edit[key]
+                        break
+                if original is not None:
+                    verse.source_text = original
+                    verse.devanagari = original
+                    verse.telugu = original
+            if config.is_prose:
+                if isinstance(edit.get("source_text"), str):
+                    verse.devanagari = verse.source_text
+                elif isinstance(edit.get("devanagari"), str):
+                    verse.source_text = verse.devanagari
+                if isinstance(edit.get("translation"), str):
+                    verse.telugu = verse.translation
+                elif isinstance(edit.get("telugu"), str):
+                    verse.translation = verse.telugu
+            if isinstance(edit.get("pratipadartha"), str):
+                pairs = []
+                for part in edit["pratipadartha"].split(";"):
+                    if "=" in part:
+                        word, meaning = part.split("=", 1)
+                        if word.strip() and meaning.strip():
+                            pairs.append(WordMeaning(word.strip(), meaning.strip()))
+                if pairs:
+                    verse.pratipadartha = pairs
+            applied += 1
+            if edit.get("reviewed"):
+                reviewed_ids.add(verse.id)
+        if applied:
+            log(f"Human review overrides applied to {applied} {unit}(s)")
+        return applied, reviewed_ids
+    except Exception as exc:
+        log(f"Human review overrides ignored: {exc}")
+        return 0, set()
+
+
+def _existing_image_path(checkpoint, verse=None) -> str:
+    name = "cover.png" if verse is None else f"{verse.id}.png"
+    path = checkpoint.path("images", name)
+    if path.exists():
+        return str(path)
+    stored = getattr(verse, "image_path", "") if verse is not None else ""
+    if stored and Path(stored).exists():
+        return str(stored)
+    return ""
+
+
+def _generate_image_atomic(generator, prompt: str, target: Path,
+                           width: int, height: int) -> None:
+    """Generate to a temp file; replace the old image only on success."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.stem}.regen.tmp.png")
+    if tmp.exists():
+        tmp.unlink()
+    try:
+        import inspect
+        try:
+            params = inspect.signature(generator.generate).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "width" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in params.values()):
+            generator.generate(prompt, tmp, width=width, height=height)
+        else:
+            generator.generate(prompt, tmp)
+        if not tmp.exists():
+            raise ImageGenerationError(
+                "image generator did not write an image file")
+        tmp.replace(target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _run_image_stage(config, checkpoint, log, llm, image_generator,
+                     verses, introduction: str, unit: str) -> dict:
+    """Cover/scene images: cached, forced, or single-target.
+
+    Failure-isolated and old-image-preserving: a failed new image never
+    replaces the previous image, and a backend (model load) failure
+    stops further attempts instead of repeating the load per verse.
+    """
+    result = {
+        "cover_image_path": "", "images_done": 0, "images_skipped": 0,
+        "images_regenerated": 0, "backend_failed": False,
+        "backend_error": "",
+    }
+    target = config.regenerate_image_target
+    force = bool(config.force_regenerate_images or config.images_only)
+    if not config.images:
+        for verse in verses:
+            verse.image_path = ""
+        if config.images_only:
+            raise ValueError(
+                "Images are switched off for this job; switch images on "
+                "in the Regenerate images panel first")
+        return result
+
+    # Decide scene tasks first, without mutating preserved images.
+    selected: list[Verse] = []
+    seen_chapters: set[int] = set()
+    for verse in verses:
+        scene_text = verse.translation if config.is_prose else verse.tatparyam
+        if verse.is_unreadable or not scene_text:
+            continue
+        first_in_chapter = verse.chapter_index not in seen_chapters
+        if should_generate(verse.global_index, first_in_chapter,
+                           config.image_frequency, config.image_every):
+            selected.append(verse)
+            seen_chapters.add(verse.chapter_index)
+    if target and target != "cover":
+        match = [v for v in verses if v.id == target]
+        if not match:
+            raise ValueError(f"No processed {unit} {target} in this job")
+        verse = match[0]
+        scene_text = verse.translation if config.is_prose else verse.tatparyam
+        if verse.is_unreadable or not scene_text:
+            raise ValueError(
+                f"{unit.capitalize()} {verse.global_index} has no readable "
+                "meaning to illustrate; its existing image/book are kept")
+        scene_tasks = [verse]
+    elif target == "cover":
+        scene_tasks = []
+    else:
+        scene_tasks = selected
+    cover_task = target is None or target == "cover"
+    tasks: list[tuple[str, Verse | None]] = (
+        [("cover", None)] if cover_task else []) + [
+        (v.id, v) for v in scene_tasks]
+
+    # Preserve images that are not being regenerated.
+    if not cover_task:
+        result["cover_image_path"] = _existing_image_path(checkpoint)
+    task_ids = {task_id for task_id, _ in tasks}
+    for verse in verses:
+        if verse.id in task_ids:
+            continue
+        if target is None:
+            # Frequency selection governs the rebuilt book.
+            verse.image_path = ""
+        else:
+            verse.image_path = (
+                _existing_image_path(checkpoint, verse)
+                if verse.image_path else "")
+
+    settings = image_model_settings(config.image_model)
+    effective_style = config.effective_image_style
+    log(f"Local images: {settings.describe(config.image_model)}; "
+        f"frequency {config.image_frequency} every {config.image_every}; "
+        f"style: {effective_style}")
+    if force:
+        log("Regenerate images: cover/scene prompts and images are "
+            "regenerated; OCR/correction/segmentation/verse text "
+            "checkpoints are reused (no text regeneration)")
+
+    available, detail = (
+        (True, "injected generator") if image_generator
+        else image_backend_available(config.image_model))
+    if not available:
+        result["backend_failed"] = True
+        result["backend_error"] = detail
+        result["images_skipped"] = len(tasks)
+        if cover_task:
+            result["cover_image_path"] = _existing_image_path(checkpoint)
+        for verse in scene_tasks:
+            verse.image_path = _existing_image_path(checkpoint, verse)
+        log(f"Images skipped: {detail}")
+        log("Existing images/book are kept; remaining image attempts "
+            "stopped (image backend unavailable)")
+        return result
+    if image_generator is None:
+        image_generator = LocalImageGenerator(
+            config.image_model, config.image_size, effective_style)
+
+    # Interrupted/failed forced regeneration resumes only the remaining
+    # images when the same settings are chosen again.  A completed run
+    # does not block a later intentional regeneration.
+    state_fp = fingerprint({
+        "model": config.image_model, "style": effective_style,
+        "frequency": config.image_frequency, "every": config.image_every,
+        "size": config.image_size, "source_language": config.source_language,
+        "quality": IMAGE_QUALITY_VERSION, "target": target,
+        "title": config.book_title, "introduction": introduction,
+        "scenes": {
+            v.id: [v.translation if config.is_prose else v.tatparyam,
+                   v.translation if config.is_prose else v.summary]
+            for v in scene_tasks},
+    })
+    completed: set[str] = set()
+    if force:
+        state = checkpoint.read_json("images", "regeneration-state.json")
+        if (isinstance(state, dict)
+                and state.get("fingerprint") == state_fp
+                and state.get("status") != "complete"):
+            completed = {str(x) for x in state.get("completed") or []}
+            if completed:
+                log(f"Regenerate images: resuming interrupted run; "
+                    f"{len(completed)} image(s) already regenerated "
+                    "are kept, remaining images continue")
+
+    def save_state(status: str) -> None:
+        if force:
+            checkpoint.write_json({
+                "fingerprint": state_fp, "status": status,
+                "completed": sorted(completed), "target": target,
+                "model": config.image_model,
+            }, "images", "regeneration-state.json")
+
+    llm_holder = {"llm": llm}
+
+    def ensure_llm():
+        if llm_holder["llm"] is None:
+            local = LocalLLM(
+                config.llm_backend, config.llm_model, config.llm_url,
+                timeout=config.llm_timeout, retries=config.llm_retries,
+                think=False)
+            ok, detail = local.health()
+            if not ok:
+                raise RuntimeError(
+                    "Local LLM is needed only to write new image scene "
+                    f"prompts, but it is unavailable: {detail}. Existing "
+                    "images/book are kept; start Ollama, then Regenerate "
+                    "images again.")
+            log(detail)
+            llm_holder["llm"] = local
+        return llm_holder["llm"]
+
+    def save_verse(verse: Verse) -> None:
+        checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
+
+    backend_failed = False
+    total = len(tasks)
+    for index, (task_id, verse) in enumerate(tasks, 1):
+        try:
+            _check_cancelled(config)
+        except PipelineCancelled:
+            save_state("interrupted")
+            raise
+        is_cover = verse is None
+        label = "cover" if is_cover else f"{unit} {verse.global_index}"
+        image_path = checkpoint.path(
+            "images", "cover.png" if is_cover else f"{verse.id}.png")
+        existing = _existing_image_path(checkpoint, verse)
+        if backend_failed:
+            result["images_skipped"] += 1
+            if is_cover:
+                result["cover_image_path"] = existing
+            else:
+                verse.image_path = existing
+            continue
+        if force and task_id in completed and existing:
+            if is_cover:
+                result["cover_image_path"] = existing
+            else:
+                verse.image_path = existing
+            result["images_done"] += 1
+            log(f"Regenerate images {index}/{total}: {label} already "
+                "regenerated in the interrupted run; kept")
+            continue
+        if is_cover:
+            width, height = 832, 1216
+            image_fp = fingerprint({
+                "title": config.book_title, "introduction": introduction,
+                "source_language": config.source_language,
+                "model": config.image_model, "style": effective_style,
+                "quality": IMAGE_QUALITY_VERSION, "size": "832x1216"})
+            meta = checkpoint.read_json("images", "cover.meta.json")
+            cached = bool(existing and meta
+                          and meta.get("fingerprint") == image_fp)
+        else:
+            portrait = (verse.global_index
+                        // max(1, config.image_every)) % 4 == 3
+            width, height = (832, 1216) if portrait else (1216, 832)
+            if config.is_prose:
+                fp_data = {"translation": verse.translation}
+            else:
+                fp_data = {"tatparyam": verse.tatparyam,
+                           "summary": verse.summary}
+            fp_data.update({
+                "source_language": config.source_language,
+                "model": config.image_model,
+                "size": f"{width}x{height}", "style": effective_style,
+                "quality": IMAGE_QUALITY_VERSION})
+            image_fp = fingerprint(fp_data)
+            cached = bool(existing
+                          and verse.image_fingerprint == image_fp)
+        if cached and not force:
+            if is_cover:
+                result["cover_image_path"] = existing
+                log("Cover image checkpoint reused")
+            else:
+                verse.image_path = existing
+                log(f"{unit} {verse.global_index}: image checkpoint reused")
+            result["images_done"] += 1
+            continue
+        if existing and not force:
+            log(f"{label}: image checkpoint ignored (image "
+                "settings/scene changed); regenerating")
+        try:
+            if is_cover:
+                system, prompt = cover_prompt(
+                    config.book_title, introduction,
+                    config.source_language)
+                scene = generate_local(
+                    ensure_llm(), system, prompt, temperature=0.4,
+                    max_tokens=260, context_tokens=8192)
+                log(f"Regenerate images {index}/{total}: generating "
+                    "local cover image" if force else
+                    "Generating local cover image")
+                _generate_image_atomic(
+                    image_generator, scene, image_path, width, height)
+                checkpoint.write_json(
+                    {"fingerprint": image_fp, "prompt": scene},
+                    "images", "cover.meta.json")
+                result["cover_image_path"] = str(image_path)
+            else:
+                scene_text = (verse.translation if config.is_prose
+                              else verse.tatparyam)
+                scene_summary = (verse.translation if config.is_prose
+                                 else verse.summary)
+                # Always write a fresh prompt when regenerating (new
+                # Hindu-authenticity instructions); keep the old
+                # prompt/caption/fingerprint until the new image has
+                # actually replaced the old one.
+                system, prompt = image_prompt(
+                    scene_text, scene_summary, config.source_language)
+                new_prompt = generate_local(
+                    ensure_llm(), system, prompt, temperature=0.4,
+                    max_tokens=260, context_tokens=8192)
+                log(f"Regenerate images {index}/{total}: {unit} "
+                    f"{verse.global_index}: generating local image"
+                    if force else
+                    f"{unit} {verse.global_index}: generating local image")
+                _generate_image_atomic(
+                    image_generator, new_prompt, image_path, width, height)
+                try:
+                    system, prompt = image_caption(scene_summary)
+                    new_caption = generate_local(
+                        ensure_llm(), system, prompt, temperature=0.4,
+                        max_tokens=120, context_tokens=8192)
+                except Exception:
+                    new_caption = scene_summary.split("।")[0][:120]
+                verse.image_prompt = new_prompt
+                verse.image_caption = new_caption
+                verse.image_path = str(image_path)
+                verse.image_fingerprint = image_fp
+                save_verse(verse)
+                checkpoint.clear_failed(f"{verse.id}.image")
+            completed.add(task_id)
+            save_state("running")
+            result["images_done"] += 1
+            result["images_regenerated"] += 1
+        except PipelineCancelled:
+            save_state("interrupted")
+            raise
+        except ImageBackendError as exc:
+            backend_failed = True
+            result["backend_failed"] = True
+            result["backend_error"] = str(exc)
+            result["images_skipped"] += 1
+            if is_cover:
+                result["cover_image_path"] = existing
+            else:
+                verse.image_path = existing
+                checkpoint.mark_failed(f"{verse.id}.image", "image", str(exc))
+            log(f"  image skipped for {label}: {exc}")
+            log("  remaining new images skipped (image model failed "
+                "to load once); existing images/book are kept")
+            save_state("incomplete")
+        except Exception as exc:
+            result["images_skipped"] += 1
+            if is_cover:
+                result["cover_image_path"] = existing
+            else:
+                verse.image_path = existing
+                checkpoint.mark_failed(f"{verse.id}.image", "image", str(exc))
+            log(f"  image skipped for {label}: {exc}; existing image kept")
+            save_state("incomplete")
+    save_state("complete" if result["images_skipped"] == 0 else "incomplete")
+    return result
+
+
+def _build_book(config, chapters, verses, introduction: str,
+                cover_image_path: str, log):
+    """DOCX-first build to temp files; replace the old book on success."""
+    docx_path = config.output_dir / f"{config.output_name}.docx"
+    pdf_path = config.output_dir / f"{config.output_name}.pdf"
+    tmp_docx = config.output_dir / f".{config.output_name}.rebuild.tmp.docx"
+    tmp_pdf = config.output_dir / f".{config.output_name}.rebuild.tmp.pdf"
+    for tmp in (tmp_docx, tmp_pdf):
+        if tmp.exists():
+            tmp.unlink()
+    try:
+        build_docx(chapters, verses, tmp_docx, config.book_title,
+                   telugu_font=config.telugu_font,
+                   devanagari_font=config.devanagari_font,
+                   show_devanagari=config.show_devanagari,
+                   subtitle=config.subtitle or "",
+                   source_note=config.source_note or "",
+                   introduction=introduction, cover_image=cover_image_path,
+                   source_language=config.source_language)
+        convert_docx_to_pdf(tmp_docx, tmp_pdf,
+                            telugu_font=config.telugu_font)
+        outline = pdf_outline_pages(tmp_pdf) if tmp_pdf.exists() else {}
+        toc_pages: dict[str, int] = {}
+        if introduction and LBL_INTRO in outline:
+            toc_pages["introduction"] = outline[LBL_INTRO]
+        for chapter in chapters:
+            heading = chapter_label(chapter, verses, config.source_language)
+            if heading in outline:
+                toc_pages[chapter.bookmark] = outline[heading]
+        if toc_pages:
+            build_docx(chapters, verses, tmp_docx, config.book_title,
+                       telugu_font=config.telugu_font,
+                       devanagari_font=config.devanagari_font,
+                       show_devanagari=config.show_devanagari,
+                       toc_page_numbers=toc_pages,
+                       subtitle=config.subtitle or "",
+                       source_note=config.source_note or "",
+                       introduction=introduction,
+                       cover_image=cover_image_path,
+                       source_language=config.source_language)
+            convert_docx_to_pdf(tmp_docx, tmp_pdf,
+                                telugu_font=config.telugu_font)
+            log(f"TOC page numbers updated from PDF outline: {toc_pages}")
+        else:
+            log("TOC page numbers: update the TOC field in Word "
+                "(right-click > Update Field); PDF bookmarks/links are "
+                "already clickable.")
+        if tmp_docx.exists():
+            tmp_docx.replace(docx_path)
+        if tmp_pdf.exists():
+            tmp_pdf.replace(pdf_path)
+    finally:
+        for tmp in (tmp_docx, tmp_pdf):
+            if tmp.exists():
+                tmp.unlink()
+    log(f"Word book written: {docx_path}")
+    log(f"PDF book written: {pdf_path}")
+    return docx_path, pdf_path
+
+
+def _finish_book(config, checkpoint, log, chapters, verses,
+                 introduction: str, image_result: dict,
+                 report_base: dict, unit: str) -> dict:
+    if (getattr(config, "bhavam_only", False)
+            and report_base.get("bhavam_skipped")
+            and not report_base.get("bhavam_regenerated")):
+        raise RuntimeError(
+            "Regenerate bhavam did not replace any bhavam: "
+            f"{report_base.get('bhavam_error') or 'generation failed'}. "
+            "The previous bhavam and book are kept unchanged; check the "
+            "local model, then click Regenerate bhavam again.")
+    if (config.images_only and image_result["images_skipped"]
+            and not image_result["images_regenerated"]):
+        detail = image_result.get("backend_error") or (
+            "the new image could not be generated")
+        raise RuntimeError(
+            f"Regenerate images did not replace any image: {detail}. "
+            "The previous images and book are kept unchanged; fix the "
+            "image model/packages, then click Regenerate images again.")
+    _check_cancelled(config)
+    docx_path, pdf_path = _build_book(
+        config, chapters, verses, introduction,
+        image_result["cover_image_path"], log)
+    violations = [] if config.is_prose else [
+        v.id for v in verses
+        if v.tatparyam and v.summary
+        and word_count(v.summary) <= word_count(v.tatparyam)]
+    total_images = (1 if image_result["cover_image_path"] else 0) + sum(
+        1 for v in verses if v.image_path)
+    report = {
+        **report_base,
+        "summary_length_violations": violations,
+        "images_generated_or_reused": total_images,
+        "images_regenerated": image_result["images_regenerated"],
+        "images_skipped": image_result["images_skipped"],
+        "image_model": config.image_model,
+        "image_style": config.effective_image_style,
+        "docx": str(docx_path),
+        "pdf": str(pdf_path),
+        "checkpoint": str(checkpoint.root),
+        "failures": checkpoint.failures(),
+    }
+    if report_base.get("bhavam_skipped"):
+        report["bhavam_warning"] = (
+            f"{report_base['bhavam_skipped']} verse(s) could not get a "
+            "new detailed bhavam and the previous bhavam was kept for "
+            "each; see the Live Log.")
+        log(report["bhavam_warning"])
+    if image_result["images_skipped"]:
+        report["image_warning"] = (
+            f"{image_result['images_skipped']} image(s) could not be "
+            "regenerated and the previous image was kept for each; "
+            "see the Live Log.")
+        log(report["image_warning"])
+    checkpoint.write_json(report, "run_report.json")
+    (config.output_dir / f"{config.output_name}.report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"Done: {report['verses_found']} {unit}s, "
+        f"{report['unreadable_verses']} unreadable, "
+        f"{report['failed_verses']} failed, {total_images} images. "
+        "Sample-first gate: approve this sample before a full-book run.")
+    return report
+
+
+def _load_processed_book(config, checkpoint, log, action="images"):
+    """Load a processed book's checkpoints for image/bhavam regeneration.
+
+    No OCR, correction, segmentation or verse-text generation happens
+    here; incomplete text checkpoints are reported, not regenerated.
+    """
+    segmentation = checkpoint.read_json("segmentation.json")
+    if not isinstance(segmentation, dict) or not segmentation.get("verses"):
+        raise ValueError(
+            "No processed book checkpoints found for this job yet. "
+            "Process or Resume the book first; Regenerate "
+            f"{action} reuses the processed text and does not redo it.")
+    chapters = [Chapter.from_dict(c)
+                for c in segmentation.get("chapters") or []]
+    verses: list[Verse] = []
+    incomplete = 0
+    for segment in segmentation["verses"]:
+        saved = checkpoint.read_json("verses", f"{segment.get('id')}.json")
+        verse = Verse.from_dict(saved or segment)
+        verses.append(verse)
+        if saved is None:
+            incomplete += 1
+        elif verse.is_unreadable or verse.status == "failed":
+            pass
+        elif config.is_prose and not verse.translation:
+            incomplete += 1
+        elif not config.is_prose and not (
+                verse.pratipadartha and verse.tatparyam
+                and verse.summary
+                and (verse.bhavam or action == "bhavam")):
+            incomplete += 1
+    if config.source_language == "auto":
+        languages = [v.source_language for v in verses if v.source_language]
+        config.source_language = (
+            max(set(languages), key=languages.count)
+            if languages else "sanskrit")
+        log(f"Source language from processed checkpoints: "
+            f"{config.source_language}")
+    if incomplete:
+        raise ValueError(
+            f"Regenerate {action} needs a processed book: {incomplete} "
+            "verse(s)/paragraph(s) have no completed text checkpoint. "
+            f"Resume processing first; {action} regeneration does not "
+            "redo OCR or other text.")
+    _apply_review_overrides(config, verses, log)
+    # Prose chapter-heading translations are cached; reuse them without
+    # any LLM call so the rebuilt book keeps its translated headings.
+    if config.is_prose:
+        title_cache = checkpoint.read_json("chapter_titles.json") or {}
+        if isinstance(title_cache, dict):
+            for chapter in chapters:
+                heading = chapter.title_source or chapter.title_devanagari
+                if not heading:
+                    continue
+                chapter.title_source = heading
+                fp = fingerprint({
+                    "heading": heading,
+                    "source_language": config.source_language,
+                    "model": config.llm_model,
+                    "prompt_version": PROMPT_VERSION})
+                cached = title_cache.get(fp)
+                if cached and contains_telugu(str(cached)):
+                    chapter.title_translation = str(cached)
+                    chapter.title_telugu = chapter.title_translation
+    introduction = config.introduction or ""
+    if not introduction:
+        saved_intro = checkpoint.read_json("introduction.json")
+        if isinstance(saved_intro, dict):
+            introduction = str(saved_intro.get("text") or "")
+    previous = checkpoint.read_json("run_report.json")
+    if not isinstance(previous, dict):
+        previous = {}
+    log(f"Regenerate {action}: reusing processed checkpoints "
+        f"({len(chapters)} chapter(s), {len(verses)} "
+        f"{'paragraph(s)' if config.is_prose else 'verse(s)'}); "
+        "OCR/correction/segmentation/other verse text are not regenerated")
+    return chapters, verses, introduction, previous
+
+
+def _run_images_only(config, checkpoint, log, llm, image_generator) -> dict:
+    chapters, verses, introduction, previous = _load_processed_book(
+        config, checkpoint, log)
+    unit = "paragraph" if config.is_prose else "verse"
+    image_result = _run_image_stage(
+        config, checkpoint, log, llm, image_generator, verses,
+        introduction, unit)
+    report_base = {
+        "title": config.book_title,
+        "source_language": config.source_language,
+        "pages_processed": previous.get("pages_processed") or [],
+        "source_type": previous.get(
+            "source_type", "website" if config.is_website else "pdf"),
+        "website_url": previous.get("website_url") or config.website_url,
+        "chapters": len(chapters),
+        "verses_found": len(verses),
+        "paragraphs_found": len(verses) if config.is_prose else 0,
+        "segments_found": len(verses),
+        "unreadable_verses": sum(1 for v in verses if v.is_unreadable),
+        "failed_verses": sum(1 for v in verses if v.status == "failed"),
+        "quality_flagged_verses": sum(
+            1 for v in verses if v.quality_flags),
+        "quality_rerun_improved_verses": previous.get(
+            "quality_rerun_improved_verses", 0),
+        "quality_model": config.quality_model,
+        "note": previous.get("note") or (
+            "Machine-generated Telugu translation is a draft; verify "
+            "before publication." if config.is_prose else
+            "Machine-generated meanings are a draft; verify before "
+            "publication."),
+    }
+    return _finish_book(config, checkpoint, log, chapters, verses,
+                        introduction, image_result, report_base, unit)
+
+
+def _clear_bhavam_review_override(config, verse_id: str) -> None:
+    """A regenerated bhavam must not be overwritten by an old review edit."""
+    review_path = config.output_dir / "review-overrides.json"
+    if not review_path.exists():
+        return
+    try:
+        overrides = json.loads(review_path.read_text(encoding="utf-8"))
+        edit = overrides.get(verse_id) if isinstance(overrides, dict) else None
+        if isinstance(edit, dict) and "bhavam" in edit:
+            edit.pop("bhavam", None)
+            edit["reviewed"] = False
+            review_path.write_text(
+                json.dumps(overrides, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+    except Exception:
+        pass  # checkpoint already saved; override cleanup is best-effort
+
+
+def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
+    """Regenerate detailed bhavam only for a processed verse book.
+
+    OCR/correction/segmentation/pratipadartha/tatparyam/vivaranam/images
+    checkpoints are reused. A verse keeps its old bhavam until a new one
+    has generated successfully; stop/failure preserves the old book.
+    """
+    if config.is_prose:
+        raise ValueError(
+            "Regenerate bhavam is for Sanskrit/Telugu verse books; "
+            "Hindi/English prose books have paragraph translations, "
+            "not bhavam.")
+    chapters, verses, introduction, previous = _load_processed_book(
+        config, checkpoint, log, action="bhavam")
+    target = config.regenerate_bhavam_target
+    if target:
+        tasks = [v for v in verses if v.id == target]
+        if not tasks:
+            raise ValueError(f"No processed verse {target} in this job")
+        verse = tasks[0]
+        if verse.is_unreadable or not verse.tatparyam or not verse.summary:
+            raise ValueError(
+                f"Verse {verse.global_index} has no completed "
+                "tatparyam/vivaranam to describe; its existing bhavam/"
+                "book are kept")
+    else:
+        tasks = [v for v in verses
+                 if not v.is_unreadable and v.status != "failed"
+                 and v.tatparyam and v.summary]
+    if not tasks:
+        raise ValueError(
+            "No completed verses with tatparyam/vivaranam found; "
+            "Resume processing first.")
+    if llm is None:
+        llm = LocalLLM(
+            config.llm_backend, config.llm_model, config.llm_url,
+            timeout=config.llm_timeout, retries=config.llm_retries,
+            think=False)
+        ok, detail = llm.health()
+        if not ok:
+            raise RuntimeError(
+                "Local LLM is needed to regenerate bhavam, but it is "
+                f"unavailable: {detail}. Previous bhavam/book are kept; "
+                "start Ollama, then Regenerate bhavam again.")
+        log(detail)
+    context_by_id = _context_by_id(config, chapters, verses)
+    state_fp = fingerprint({
+        "action": "regenerate-bhavam-detailed-v1",
+        "model": config.llm_model, "backend": config.llm_backend,
+        "source_language": config.source_language, "target": target,
+        "verses": {v.id: [v.devanagari, v.tatparyam, v.summary,
+                          context_by_id.get(v.id, "")]
+                   for v in tasks},
+    })
+    completed: set[str] = set()
+    state = checkpoint.read_json("bhavam-regeneration-state.json")
+    if (isinstance(state, dict) and state.get("fingerprint") == state_fp
+            and state.get("status") != "complete"):
+        completed = {str(x) for x in state.get("completed") or []}
+        if completed:
+            log("Regenerate bhavam: resuming interrupted run; "
+                f"{len(completed)} verse(s) already regenerated are "
+                "kept, remaining verses continue")
+    state_lock = threading.Lock()
+
+    def save_state(status: str) -> None:
+        with state_lock:
+            checkpoint.write_json({
+                "fingerprint": state_fp, "status": status,
+                "completed": sorted(completed), "target": target,
+                "model": config.llm_model,
+            }, "bhavam-regeneration-state.json")
+
+    regenerated = skipped = 0
+    first_error = ""
+    counter_lock = threading.Lock()
+    stop_event = threading.Event()
+    total = len(tasks)
+    log(f"Regenerate bhavam: detailed description for {total} verse(s) "
+        f"with {config.llm_model}, {config.effective_workers} worker(s); "
+        "other fields and images are reused")
+
+    def work(index: int, verse: Verse) -> None:
+        nonlocal regenerated, skipped, first_error
+        _check_cancelled(config)
+        if stop_event.is_set():
+            return
+        if verse.id in completed:
+            log(f"Regenerate bhavam {index}/{total}: verse "
+                f"{verse.global_index} already regenerated in the "
+                "interrupted run; kept")
+            return
+        log(f"Regenerate bhavam {index}/{total}: verse "
+            f"{verse.global_index} detailed bhavam")
+        candidate = Verse.from_dict(verse.to_dict())
+        old_note = verse.note
+        candidate.bhavam = ""
+        try:
+            ensure_bhavam(
+                llm, candidate, force=True,
+                context=context_by_id.get(verse.id, ""),
+                progress=lambda msg, v=verse: log(
+                    f"  verse {v.global_index}: {msg}"))
+        except LLMUnavailableError as exc:
+            stop_event.set()
+            with counter_lock:
+                skipped += 1
+                first_error = first_error or str(exc)
+            log(f"  verse {verse.global_index}: bhavam regeneration "
+                f"stopped ({exc}); previous bhavam kept")
+            save_state("incomplete")
+            return
+        except Exception as exc:
+            with counter_lock:
+                skipped += 1
+                first_error = first_error or str(exc)
+            log(f"  verse {verse.global_index}: bhavam regeneration "
+                f"failed ({exc}); previous bhavam kept")
+            save_state("incomplete")
+            return
+        verse.bhavam = candidate.bhavam
+        verse.note = candidate.note or old_note
+        verse.quality_flags = quality_flags(verse)
+        checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
+        _clear_bhavam_review_override(config, verse.id)
+        with counter_lock:
+            regenerated += 1
+            completed.add(verse.id)
+        save_state("running")
+        log(f"Regenerate bhavam {index}/{total}: verse "
+            f"{verse.global_index} done ({word_count(verse.bhavam)} words)")
+
+    try:
+        with ThreadPoolExecutor(
+                max_workers=config.effective_workers) as executor:
+            futures = [executor.submit(work, i, v)
+                       for i, v in enumerate(tasks, 1)]
+            _wait_with_heartbeat(log, "Regenerate bhavam", futures,
+                                 time.monotonic())
+    except PipelineCancelled:
+        save_state("interrupted")
+        raise
+    save_state("complete" if skipped == 0 else "incomplete")
+    cover_image_path = _existing_image_path(checkpoint)
+    for verse in verses:
+        verse.image_path = (_existing_image_path(checkpoint, verse)
+                            if verse.image_path else "")
+    image_result = {
+        "cover_image_path": cover_image_path,
+        "images_done": 0, "images_skipped": 0,
+        "images_regenerated": 0, "backend_failed": False,
+        "backend_error": "",
+    }
+    flagged = []
+    for verse in verses:
+        verse.quality_flags = quality_flags(verse)
+        if verse.quality_flags:
+            flagged.append({
+                "id": verse.id, "verse": verse.global_index,
+                "chapter": verse.chapter_index, "number": verse.number,
+                "source_page": verse.source_page,
+                "flags": verse.quality_flags,
+                "quality_rerun_model": verse.quality_rerun_model,
+            })
+        checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
+    (config.output_dir / "quality-flags.json").write_text(
+        json.dumps(flagged, ensure_ascii=False, indent=2), encoding="utf-8")
+    report_base = {
+        "title": config.book_title,
+        "source_language": config.source_language,
+        "pages_processed": previous.get("pages_processed") or [],
+        "source_type": previous.get(
+            "source_type", "website" if config.is_website else "pdf"),
+        "website_url": previous.get("website_url") or config.website_url,
+        "chapters": len(chapters),
+        "verses_found": len(verses),
+        "paragraphs_found": 0,
+        "segments_found": len(verses),
+        "unreadable_verses": sum(1 for v in verses if v.is_unreadable),
+        "failed_verses": sum(1 for v in verses if v.status == "failed"),
+        "quality_flagged_verses": len(flagged),
+        "quality_rerun_improved_verses": previous.get(
+            "quality_rerun_improved_verses", 0),
+        "quality_model": config.quality_model,
+        "bhavam_regenerated": regenerated,
+        "bhavam_skipped": skipped,
+        "bhavam_error": first_error,
+        "note": previous.get("note") or (
+            "Machine-generated meanings are a draft; verify before "
+            "publication."),
+    }
+    return _finish_book(config, checkpoint, log, chapters, verses,
+                        introduction, image_result, report_base, "verse")
+
+
 def run_pipeline(config: Config, llm=None, image_generator=None,
                  progress_callback=None) -> dict:
     config.validate()
+    if config.bhavam_only:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+        log = RunLog(config.output_dir / "run.log", progress_callback)
+        checkpoint = CheckpointStore(
+            config.output_dir / f".checkpoint-{config.output_name}",
+            resume=True, log=log)
+        try:
+            return _run_bhavam_only(config, checkpoint, log, llm)
+        except PipelineCancelled as exc:
+            log(str(exc))
+            raise
+        finally:
+            log.close()
+    if config.images_only:
+        # Already-processed book: source file/website is not needed and
+        # checkpoints are always resumed (never archived).
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+        log = RunLog(config.output_dir / "run.log", progress_callback)
+        checkpoint = CheckpointStore(
+            config.output_dir / f".checkpoint-{config.output_name}",
+            resume=True, log=log)
+        try:
+            return _run_images_only(
+                config, checkpoint, log, llm, image_generator)
+        except PipelineCancelled as exc:
+            log(str(exc))
+            raise
+        finally:
+            log.close()
     if config.is_website:
         if config.input_website and not config.input_website.exists() \
                 and not config.website_url:
@@ -254,12 +1215,29 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
 
 def _load_website(config, log) -> dict:
     """Extracted website blocks: reuse the saved extraction on Resume,
-    fetch (SSRF-guarded) only when it is missing."""
+    fetch (SSRF-guarded) only when it is missing or unusable.
+
+    A 0-block / empty-text checkpoint (e.g. saved before div/br
+    extraction existed) is invalidated and refetched on Resume instead
+    of failing forever with "no readable text".
+    """
     if config.input_website and config.input_website.exists():
-        data = json.loads(config.input_website.read_text(encoding="utf-8"))
-        log(f"Website extraction checkpoint reused: {data.get('title')!r} "
-            f"({len(data.get('blocks', []))} block(s))")
-        return data
+        try:
+            data = json.loads(
+                config.input_website.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if data and data.get("blocks") and str(
+                data.get("text") or "").strip():
+            log(f"Website extraction checkpoint reused: "
+                f"{data.get('title')!r} "
+                f"({len(data.get('blocks', []))} block(s))")
+            return data
+        if config.website_url:
+            log("Website extraction checkpoint has 0 readable block(s); "
+                "invalidating it and fetching the page again")
+        elif data is not None:
+            return data
     if not config.website_url:
         raise FileNotFoundError(
             f"Website extraction not found: {config.input_website}")
@@ -294,11 +1272,14 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             config.source_language = detect_source_language(
                 website.get("text", ""))
             log(f"Source language auto-detected: {config.source_language} "
-                "(Devanagari page = Hindi prose, otherwise English prose; "
-                "choose Sanskrit for verse mode)")
+                "(Telugu script = Telugu verse mode, Devanagari page = "
+                "Hindi prose, otherwise English prose; choose Sanskrit "
+                "for Devanagari verse mode)")
         log(f"Input: website {url} ({website.get('title')!r}); "
             "headings = chapters, paragraphs = "
-            + ("verses (Sanskrit mode)" if not config.is_prose
+            + ("verses (Telugu-script Sanskrit mode)"
+               if config.is_telugu else
+               "verses (Sanskrit mode)" if not config.is_prose
                else "paragraphs"))
     else:
         total_pages = pdf_page_count(config.input_pdf)
@@ -308,7 +1289,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
 
     log(f"Source language: {config.source_language}"
         + (" (paragraph-wise Telugu translation)" if config.is_prose
-           else " (verse mode)"))
+           else " (Telugu-script Sanskrit verse mode)"
+           if config.is_telugu else " (verse mode)"))
     needs_llm = not config.ocr_only and (config.ocr_correction or True)
     quality_llm = None
     correction_llm = None
@@ -403,10 +1385,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "preprocess": config.preprocess, "split": config.split_spreads,
             "preprocess_version": PREPROCESS_VERSION,
         }
-        if config.is_prose:
+        if config.source_language != "sanskrit":
             # Sanskrit keeps its legacy fingerprint so existing checkpoints
-            # are not invalidated; prose modes can never collide with it or
-            # with each other.
+            # are not invalidated; other modes can never collide with it
+            # or with each other.
             source_fp_data["source_language"] = config.source_language
         source_fp = fingerprint(source_fp_data)
         raw_pages: list[tuple[int, str]] = []
@@ -581,7 +1563,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     "model": model if correction_on else None,
                     "prompt_version": prompt_version,
                 }
-                if config.is_prose:
+                if config.source_language != "sanskrit":
                     data["source_language"] = config.source_language
                 return fingerprint(data)
 
@@ -703,6 +1685,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     )
 
     # ---- Stage 4+5: segmentation + deterministic transliteration ---------
+    # Remember the previous segmentation before overwriting it: a job
+    # segmented before tiny separator/number blocks were dropped has
+    # extra failed paragraphs, and removing them shifts paragraph ids.
+    # That specific Resume repair reuses successful checkpoints by exact
+    # source text (below) instead of redoing finished translations.
+    old_segmentation = checkpoint.read_json("segmentation.json")
     if website is not None:
         chapters, verses = segment_website(
             website.get("blocks", []), website.get("title", ""),
@@ -728,12 +1716,25 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
          "verses": [v.to_dict() for v in verses]},
         "segmentation.json",
     )
+    old_verses = (old_segmentation.get("verses")
+                  if isinstance(old_segmentation, dict) else None) or []
+    tiny_old = [v for v in old_verses if isinstance(v, dict)
+                and is_tiny_noncontent(
+                    v.get("source_text") or v.get("devanagari") or "")]
+    tiny_repair = bool(config.is_prose and tiny_old
+                       and len(verses) < len(old_verses))
+    if tiny_repair:
+        log(f"Tiny-paragraph repair: {len(tiny_old)} separator/number "
+            f"block(s) from the previous segmentation are no longer "
+            f"paragraphs ({len(old_verses)} -> {len(verses)}); successful "
+            "translations/images/introduction are reused by source text, "
+            "failed tiny blocks are not retried")
 
     # Verse-level OCR correction: page correction often leaves single
     # character errors that then corrupt every meaning. Correct each
     # short verse separately, checkpointed by fingerprint.
     if (config.ocr_correction and not config.ocr_only and not config.is_prose
-            and website is None):
+            and not config.is_telugu and website is None):
         pending_verse_correction: dict[str, list[Verse]] = {}
         readable_for_context = [v for v in verses if not v.is_unreadable]
         correction_context: dict[str, str] = {}
@@ -811,57 +1812,38 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 _wait_with_heartbeat(log, "Verse OCR correction", futures,
                                      time.monotonic())
 
-    # Story context for vivaranam: neighbouring verses from the same
-    # book only, as in the Muse Varuna Purana output.
-    chapter_by_index = {c.index: c for c in chapters}
-    readable = [v for v in verses if not v.is_unreadable]
-    context_by_id: dict[str, str] = {}
-    for pos, verse in enumerate(readable):
-        chapter = chapter_by_index.get(verse.chapter_index)
-        if config.is_prose:
-            parts = []
-            if chapter and (chapter.title_source or chapter.title_devanagari):
-                parts.append(
-                    f"Chapter: {chapter.title_source or chapter.title_devanagari}")
-            if pos > 0 and readable[pos - 1].chapter_index == verse.chapter_index:
-                parts.append(
-                    "Previous paragraph: "
-                    + (readable[pos - 1].source_text
-                       or readable[pos - 1].devanagari)[:600])
-            if (pos + 1 < len(readable)
-                    and readable[pos + 1].chapter_index == verse.chapter_index):
-                parts.append(
-                    "Next paragraph: "
-                    + (readable[pos + 1].source_text
-                       or readable[pos + 1].devanagari)[:600])
-            context_by_id[verse.id] = "\n".join(parts)
-            continue
-        parts = []
-        if chapter:
-            parts.append(f"Chapter: {chapter.title_devanagari} "
-                         f"{chapter.subtitle_devanagari}".strip())
-        if verse.speaker_devanagari:
-            parts.append(f"Speaker: {verse.speaker_devanagari}")
-        # Wider story window (5 before / 5 after, same chapter) so the
-        # model can track speaker, subject and object across the passage
-        # instead of guessing from one isolated verse.
-        window = []
-        for other in readable[max(0, pos - 5):pos + 6]:
-            if other.chapter_index != verse.chapter_index:
-                continue
-            marker = ">>>" if other is verse else "   "
-            speaker = (f" [{other.speaker_devanagari}]"
-                       if other.speaker_devanagari else "")
-            window.append(f"{marker} {other.chapter_index}."
-                          f"{other.number}{speaker} {other.devanagari}")
-        if window:
-            parts.append("Passage (>>> = this verse):\n" + "\n".join(window))
-        context_by_id[verse.id] = "\n".join(parts)
+    context_by_id = _context_by_id(config, chapters, verses)
 
     # ---- Stage 6-8: verse fields, or paragraph translation -------------
     unit = "paragraph" if config.is_prose else "verse"
     def save_verse(verse: Verse) -> None:
         checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
+
+    # Successful prose checkpoints by exact source text, for the
+    # tiny-paragraph Resume repair only (ids shifted when separator
+    # blocks were dropped; the translation itself is unchanged).
+    content_checkpoints: dict[str, dict] = {}
+    if tiny_repair:
+        verses_dir = checkpoint.path("verses")
+        if verses_dir.exists():
+            for path in sorted(verses_dir.glob("*.json")):
+                saved = checkpoint.read_json("verses", path.name)
+                if not isinstance(saved, dict):
+                    continue
+                source_text = saved.get("source_text") or saved.get(
+                    "devanagari") or ""
+                translation = saved.get("translation") or saved.get(
+                    "telugu") or ""
+                if (not source_text or saved.get("status") == "failed"
+                        or not translation
+                        or saved.get("source_language")
+                        not in (config.source_language, None, "")):
+                    continue
+                previous = content_checkpoints.get(source_text)
+                if previous is None or (
+                        saved.get("image_path")
+                        and not previous.get("image_path")):
+                    content_checkpoints[source_text] = saved
 
     generation_cache: dict[str, tuple] = {}
     pending_generation: dict[str, list[Verse]] = {}
@@ -876,6 +1858,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             verse.devanagari = verse.source_text
             verse.source_language = config.source_language
             verse.telugu = verse.translation or ""
+        elif config.is_telugu:
+            verse.source_text = verse.source_text or verse.devanagari
+            verse.devanagari = verse.source_text
+            verse.telugu = verse.source_text
+            verse.source_language = "telugu"
         else:
             verse.telugu = devanagari_to_telugu(verse.devanagari)
 
@@ -898,9 +1885,19 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             for review_flag in (True, False)]
         saved = checkpoint.read_json("verses", f"{verse.id}.json") if config.resume else None
         kept_from_previous_model = False
-        if (saved
+        matched_by_content = False
+        if tiny_repair and not (
+                saved
                 and saved.get("generation_fingerprint") in candidate_gen_fps
                 and saved.get("devanagari") == verse.devanagari):
+            by_content = content_checkpoints.get(verse.source_text)
+            if by_content is not None:
+                saved = by_content
+                matched_by_content = True
+        if (saved
+                and (matched_by_content or (
+                    saved.get("generation_fingerprint") in candidate_gen_fps
+                    and saved.get("devanagari") == verse.devanagari))):
             restored = Verse.from_dict(saved)
             kept_from_previous_model = (
                 saved.get("generation_fingerprint") != gen_fp)
@@ -934,6 +1931,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         complete = bool(verse.translation) if config.is_prose else bool(
             verse.pratipadartha and verse.tatparyam
             and verse.summary and verse.bhavam)
+        if complete and tiny_repair:
+            # A failed marker at this id may belong to a dropped tiny
+            # block from the old segmentation, not to this paragraph.
+            checkpoint.clear_failed(verse.id)
         if complete:
             generation_cache[gen_fp] = (
                 [WordMeaning(w.word, w.meaning) for w in verse.pratipadartha],
@@ -968,6 +1969,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if complete and not (config.retry_failed and checkpoint.is_failed(verse.id)):
             kept = " (completed with previous model; kept)" \
                 if kept_from_previous_model else ""
+            if matched_by_content:
+                kept = " (by source text after tiny-paragraph repair)"
             generation_resolved += 1
             log(f"{unit} {verse.global_index}/{len(verses)} done "
                 f"({generation_resolved}/{len(verses)} generation complete; "
@@ -1165,7 +2168,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "review_mode": config.review_mode,
                 "context": context_by_id.get(verse.id, ""),
             }
-            if config.is_prose:
+            if config.is_prose or config.is_telugu:
                 attempt_data["source_language"] = config.source_language
                 attempt_data["source_text"] = verse.source_text
             attempt_fp = fingerprint(attempt_data)
@@ -1286,49 +2289,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "flagged for human review")
 
     # ---- Human review overrides (web UI edits win over drafts) ----------
-    review_path = config.output_dir / "review-overrides.json"
-    if review_path.exists():
-        try:
-            overrides = json.loads(review_path.read_text(encoding="utf-8"))
-            applied = 0
-            reviewed_ids: set[str] = set()
-            for verse in verses:
-                edit = overrides.get(verse.id) if isinstance(overrides, dict) else None
-                if not isinstance(edit, dict):
-                    continue
-                for field_name in ("devanagari", "telugu", "tatparyam",
-                                   "summary", "bhavam", "note",
-                                   "source_text", "translation"):
-                    if isinstance(edit.get(field_name), str):
-                        setattr(verse, field_name, edit[field_name])
-                if config.is_prose:
-                    # Keep original/translation mirrors in sync whichever
-                    # field the reviewer edited.
-                    if isinstance(edit.get("source_text"), str):
-                        verse.devanagari = verse.source_text
-                    elif isinstance(edit.get("devanagari"), str):
-                        verse.source_text = verse.devanagari
-                    if isinstance(edit.get("translation"), str):
-                        verse.telugu = verse.translation
-                    elif isinstance(edit.get("telugu"), str):
-                        verse.translation = verse.telugu
-                if isinstance(edit.get("pratipadartha"), str):
-                    pairs = []
-                    for part in edit["pratipadartha"].split(";"):
-                        if "=" in part:
-                            word, meaning = part.split("=", 1)
-                            if word.strip() and meaning.strip():
-                                pairs.append(WordMeaning(word.strip(), meaning.strip()))
-                    if pairs:
-                        verse.pratipadartha = pairs
-                applied += 1
-                if edit.get("reviewed"):
-                    reviewed_ids.add(verse.id)
-            if applied:
-                log(f"Human review overrides applied to {applied} {unit}(s)")
-                flagged_count = write_quality_flags(reviewed_ids)
-        except Exception as exc:
-            log(f"Human review overrides ignored: {exc}")
+    applied, reviewed_ids = _apply_review_overrides(config, verses, log)
+    if applied:
+        flagged_count = write_quality_flags(reviewed_ids)
 
     # ---- Chapter heading translation (prose modes) ----------------------
     if config.is_prose and llm is not None:
@@ -1372,6 +2335,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             chapter.title_telugu = chapter.title_translation
         if cache_changed:
             checkpoint.write_json(title_cache, "chapter_titles.json")
+        checkpoint.write_json(
+            {"chapters": [c.to_dict() for c in chapters],
+             "verses": [v.to_dict() for v in verses]},
+            "segmentation.json")
 
     # ---- Book introduction (Muse-style front matter) --------------------
     introduction = config.introduction or ""
@@ -1401,13 +2368,17 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "closing": done_texts[-1] if done_texts else "",
             "source_note": config.source_note or "", "scope": intro_scope,
             "model": config.llm_model, "prompt_version": PROMPT_VERSION}
-        if config.is_prose:
+        if config.source_language != "sanskrit":
             intro_data["source_language"] = config.source_language
         intro_fp = fingerprint(intro_data)
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
-        if saved_intro and saved_intro.get("fingerprint") == intro_fp:
+        if saved_intro and (saved_intro.get("fingerprint") == intro_fp
+                            or (tiny_repair and saved_intro.get("text"))):
             introduction = saved_intro.get("text", "")
-            log("Book introduction checkpoint reused")
+            log("Book introduction checkpoint reused"
+                + (" (tiny-paragraph repair; not regenerated)"
+                   if tiny_repair
+                   and saved_intro.get("fingerprint") != intro_fp else ""))
         else:
             try:
                 system, prompt = book_introduction(
@@ -1428,185 +2399,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 introduction = ""
 
     # ---- Stage 9: local images, cached, failure-isolated -----------------
-    images_done = images_skipped = 0
-    cover_image_path = ""
-    if config.images:
-        available, detail = (True, "injected generator") if image_generator else image_backend_available()
-        if not available:
-            log(f"Images skipped: {detail}")
-            images_skipped = len(verses)
-        else:
-            if image_generator is None:
-                image_generator = LocalImageGenerator(
-                    config.image_model, config.image_size, config.image_style
-                )
-            seen_chapters: set[int] = set()
-            backend_failed = False
-            # Dedicated vertical cover art, separate from scene images.
-            cover_path = checkpoint.path("images", "cover.png")
-            cover_fp = fingerprint({
-                "title": config.book_title, "introduction": introduction,
-                "model": config.image_model, "style": config.image_style,
-                "quality": IMAGE_QUALITY_VERSION, "size": "832x1216"})
-            cover_meta = checkpoint.read_json("images", "cover.meta.json") if config.resume else None
-            if cover_path.exists() and cover_meta and cover_meta.get("fingerprint") == cover_fp:
-                cover_image_path = str(cover_path)
-                log("Cover image checkpoint reused")
-            else:
-                try:
-                    system, prompt = cover_prompt(
-                        config.book_title, introduction,
-                        config.source_language)
-                    scene = generate_local(
-                        llm, system, prompt, temperature=0.4,
-                        max_tokens=140, context_tokens=8192)
-                    log("Generating local cover image")
-                    try:
-                        image_generator.generate(scene, cover_path, width=832, height=1216)
-                    except TypeError:
-                        image_generator.generate(scene, cover_path)
-                    checkpoint.write_json({"fingerprint": cover_fp, "prompt": scene},
-                                          "images", "cover.meta.json")
-                    cover_image_path = str(cover_path)
-                    images_done += 1
-                except ImageBackendError as exc:
-                    backend_failed = True
-                    images_skipped += 1
-                    log(f"Cover image skipped: {exc}")
-                except Exception as exc:
-                    images_skipped += 1
-                    log(f"Cover image skipped: {exc}")
-            for verse in verses:
-                scene_text = verse.translation if config.is_prose else verse.tatparyam
-                scene_summary = verse.translation if config.is_prose else verse.summary
-                if verse.is_unreadable or not scene_text:
-                    verse.image_path = ""
-                    continue
-                first_in_chapter = verse.chapter_index not in seen_chapters
-                if not should_generate(verse.global_index, first_in_chapter,
-                                       config.image_frequency, config.image_every):
-                    # Do not let an older per-verse image checkpoint leak
-                    # into a book now configured for one image per chapter.
-                    verse.image_path = ""
-                    continue
-                seen_chapters.add(verse.chapter_index)
-                image_path = checkpoint.path("images", f"{verse.id}.png")
-                meta_name = f"{verse.id}.image"
-                portrait = (verse.global_index // max(1, config.image_every)) % 4 == 3
-                width, height = (832, 1216) if portrait else (1216, 832)
-                if config.is_prose:
-                    image_fp = fingerprint({
-                        "translation": verse.translation,
-                        "source_language": config.source_language,
-                        "model": config.image_model,
-                        "size": f"{width}x{height}",
-                        "style": config.image_style,
-                        "quality": IMAGE_QUALITY_VERSION,
-                    })
-                else:
-                    image_fp = fingerprint({
-                        "tatparyam": verse.tatparyam, "summary": verse.summary,
-                        "model": config.image_model, "size": f"{width}x{height}",
-                        "style": config.image_style,
-                        "quality": IMAGE_QUALITY_VERSION,
-                    })
-                if (config.resume and image_path.exists()
-                        and verse.image_fingerprint == image_fp):
-                    verse.image_path = str(image_path)
-                    log(f"{unit} {verse.global_index}: image checkpoint reused")
-                    images_done += 1
-                    continue
-                if image_path.exists() and verse.image_fingerprint != image_fp:
-                    log(f"{unit} {verse.global_index}: image checkpoint ignored "
-                        "(image settings/scene changed); regenerating")
-                    verse.image_prompt = ""
-                    verse.image_caption = ""
-                if backend_failed:
-                    # Model could not load; do not repeat the load (or an
-                    # LLM scene-prompt call) for every remaining verse.
-                    # Checkpointed images above are still reused.
-                    images_skipped += 1
-                    continue
-                try:
-                    if not verse.image_prompt:
-                        system, prompt = image_prompt(scene_text, scene_summary)
-                        verse.image_prompt = generate_local(
-                            llm, system, prompt, temperature=0.4,
-                            max_tokens=120, context_tokens=8192)
-                        save_verse(verse)
-                    log(f"{unit} {verse.global_index}: generating local image")
-                    try:
-                        image_generator.generate(verse.image_prompt, image_path,
-                                                 width=width, height=height)
-                    except TypeError:
-                        image_generator.generate(verse.image_prompt, image_path)
-                    if not verse.image_caption:
-                        try:
-                            system, prompt = image_caption(scene_summary)
-                            verse.image_caption = generate_local(
-                                llm, system, prompt, temperature=0.4,
-                                max_tokens=120, context_tokens=8192)
-                        except Exception:
-                            verse.image_caption = scene_summary.split("।")[0][:120]
-                    verse.image_path = str(image_path)
-                    verse.image_fingerprint = image_fp
-                    save_verse(verse)
-                    checkpoint.clear_failed(meta_name)
-                    images_done += 1
-                except ImageBackendError as exc:
-                    backend_failed = True
-                    images_skipped += 1
-                    checkpoint.mark_failed(meta_name, "image", str(exc))
-                    log(f"  image skipped for {unit} {verse.global_index}: {exc}")
-                    log("  remaining new images skipped (image model failed "
-                        "to load once); the book will still be built")
-                except Exception as exc:
-                    images_skipped += 1
-                    checkpoint.mark_failed(meta_name, "image", str(exc))
-                    log(f"  image skipped for {unit} {verse.global_index}: {exc}")
+    image_result = _run_image_stage(
+        config, checkpoint, log, llm, image_generator, verses,
+        introduction, unit)
 
     # ---- Stage 10: DOCX first, LibreOffice PDF, TOC page-number pass -----
-    docx_path = config.output_dir / f"{config.output_name}.docx"
-    pdf_path = config.output_dir / f"{config.output_name}.pdf"
-    build_docx(chapters, verses, docx_path, config.book_title,
-               telugu_font=config.telugu_font, devanagari_font=config.devanagari_font,
-               show_devanagari=config.show_devanagari,
-               subtitle=config.subtitle or "",
-               source_note=config.source_note or "",
-               introduction=introduction, cover_image=cover_image_path,
-               source_language=config.source_language)
-    log(f"Word book written: {docx_path}")
-    convert_docx_to_pdf(docx_path, pdf_path, telugu_font=config.telugu_font)
-    log(f"PDF book written: {pdf_path}")
-
-    outline = pdf_outline_pages(pdf_path)
-    toc_pages: dict[str, int] = {}
-    if introduction and LBL_INTRO in outline:
-        toc_pages["introduction"] = outline[LBL_INTRO]
-    for chapter in chapters:
-        heading = chapter_label(chapter, verses, config.source_language)
-        if heading in outline:
-            toc_pages[chapter.bookmark] = outline[heading]
-    if toc_pages:
-        # Second pass: same layout, now with true TOC page numbers.
-        build_docx(chapters, verses, docx_path, config.book_title,
-                   telugu_font=config.telugu_font, devanagari_font=config.devanagari_font,
-                   show_devanagari=config.show_devanagari, toc_page_numbers=toc_pages,
-                   subtitle=config.subtitle or "",
-                   source_note=config.source_note or "",
-                   introduction=introduction, cover_image=cover_image_path,
-               source_language=config.source_language)
-        convert_docx_to_pdf(docx_path, pdf_path, telugu_font=config.telugu_font)
-        log(f"TOC page numbers updated from PDF outline: {toc_pages}")
-    else:
-        log("TOC page numbers: update the TOC field in Word (right-click > Update Field); "
-            "PDF bookmarks/links are already clickable.")
-
-    violations = [] if config.is_prose else [
-        v.id for v in verses
-        if v.tatparyam and v.summary and word_count(v.summary) <= word_count(v.tatparyam)
-    ]
-    report = {
+    report_base = {
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": pages,
@@ -1622,22 +2420,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "quality_flagged_verses": flagged_count,
         "quality_rerun_improved_verses": quality_rerun_count,
         "quality_model": config.quality_model,
-        "summary_length_violations": violations,
-        "images_generated_or_reused": images_done,
-        "images_skipped": images_skipped,
-        "docx": str(docx_path),
-        "pdf": str(pdf_path),
-        "checkpoint": str(checkpoint.root),
-        "failures": checkpoint.failures(),
         "note": ("Machine-generated Telugu translation is a draft; "
                  "verify before publication." if config.is_prose else
                  "Machine-generated meanings are a draft; verify before publication."),
     }
-    checkpoint.write_json(report, "run_report.json")
-    (config.output_dir / f"{config.output_name}.report.json").write_text(
-        __import__("json").dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    log(f"Done: {report['verses_found']} {unit}s, {report['unreadable_verses']} unreadable, "
-        f"{report['failed_verses']} failed, {images_done} images. "
-        "Sample-first gate: approve this sample before a full-book run.")
-    return report
+    return _finish_book(config, checkpoint, log, chapters, verses,
+                        introduction, image_result, report_base, unit)

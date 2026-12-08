@@ -31,9 +31,13 @@ from typing import Callable
 from . import prompts
 from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
+from .prose_text import is_tiny_noncontent, is_very_short_source
+from .quality import bhavam_min_words
 from .glossary import glossary_hints
 from .parser_grounding import parser_hints
-from .transliteration import contains_telugu, word_count
+from .transliteration import (
+    contains_telugu, devanagari_to_telugu, telugu_to_devanagari,
+    word_count)
 
 
 class GenerationError(RuntimeError):
@@ -47,7 +51,20 @@ def _devanagari_count(text: str) -> int:
 def _source_letter_count(text: str, source_language: str) -> int:
     if source_language == "english":
         return len(re.findall(r"[A-Za-z]", text or ""))
+    if source_language == "telugu":
+        return len(re.findall(r"[\u0c00-\u0c7f]", text or ""))
     return _devanagari_count(text)
+
+
+def _hints(text: str, source_language: str) -> tuple[str, str]:
+    """Parser/glossary hints; Telugu-script source is transliterated
+    to Devanagari for lookup, then hints are shown back in Telugu lipi
+    so they match the numbered tokens in the prompt."""
+    if source_language == "telugu":
+        devanagari = telugu_to_devanagari(text)
+        return (devanagari_to_telugu(parser_hints(devanagari)),
+                devanagari_to_telugu(glossary_hints(devanagari)))
+    return parser_hints(text), glossary_hints(text)
 
 
 def _correction_guardrail(raw_text: str, corrected: str,
@@ -383,8 +400,9 @@ def _pratipadartha_for_chunk(
     attempts: int,
     progress: Callable[[str], None] | None,
     depth: int = 0,
+    source_language: str = "sanskrit",
 ) -> list[WordMeaning]:
-    if not re.search(r"[\u0900-\u097f]", chunk):
+    if not re.search(r"[\u0900-\u097f\u0c00-\u0c7f]", chunk):
         return []  # verse number/danda-only fragment: no words to gloss
     last: Exception | None = None
     response = ""
@@ -398,10 +416,12 @@ def _pratipadartha_for_chunk(
                     "{\"w\": [[token_number, \"word\", \"meaning\"]]} "
                     "covering every numbered token in order; do not return "
                     "{} , unindexed pairs, tautologies or grammar labels.")
+            parser_hint, glossary_hint = _hints(chunk, source_language)
             system, prompt = prompts.pratipadartha(
                 chunk, retry_feedback=feedback,
-                parser_hints=parser_hints(chunk),
-                glossary_hints=glossary_hints(chunk))
+                parser_hints=parser_hint,
+                glossary_hints=glossary_hint,
+                source_language=source_language)
             response = generate_local(
                 llm, system, prompt,
                 json_mode=True,
@@ -429,7 +449,8 @@ def _pratipadartha_for_chunk(
                     for part in parts:
                         words.extend(_pratipadartha_for_chunk(
                             llm, part, label, attempts, progress,
-                            depth=depth + 1))
+                            depth=depth + 1,
+                            source_language=source_language))
                     return words
             try:
                 return _word_meanings_from_data(
@@ -473,7 +494,8 @@ def ensure_pratipadartha(
             progress(label)
         try:
             all_words.extend(_pratipadartha_for_chunk(
-                llm, chunk, label, attempts, progress))
+                llm, chunk, label, attempts, progress,
+                source_language=verse.source_language or "sanskrit"))
         except GenerationError:
             # Generic last resort for any book: gloss token by token so
             # one difficult compound cannot fail the whole verse.
@@ -482,11 +504,13 @@ def ensure_pratipadartha(
             for token in prompts.source_tokens(chunk):
                 try:
                     all_words.extend(_pratipadartha_for_chunk(
-                        llm, token, label, attempts, progress))
+                        llm, token, label, attempts, progress,
+                        source_language=verse.source_language
+                        or "sanskrit"))
                 except GenerationError:
-                    from .transliteration import devanagari_to_telugu
                     all_words.append(WordMeaning(
-                        devanagari_to_telugu(token),
+                        token if verse.source_language == "telugu"
+                        else devanagari_to_telugu(token),
                         "[అర్థం తయారుకాలేదు — సరిచూడండి]"))
     verse.pratipadartha = all_words
 
@@ -518,11 +542,14 @@ def ensure_tatparyam(llm, verse: Verse, attempts: int = 3,
                     f"{last}. Rewrite as connected Telugu prose, preserving "
                     "speaker, subject, verb, object, vocative, negation "
                     "and question form.")
+            parser_hint, glossary_hint = _hints(
+                verse.devanagari, verse.source_language or "sanskrit")
             system, prompt = prompts.tatparyam(
                 verse.devanagari, "", pratipadartha_text(verse),
                 context=context, retry_feedback=feedback,
-                parser_hints=parser_hints(verse.devanagari),
-                glossary_hints=glossary_hints(verse.devanagari),
+                parser_hints=parser_hint,
+                glossary_hints=glossary_hint,
+                source_language=verse.source_language or "sanskrit",
             )
             text = generate_local(
                 llm, system, prompt,
@@ -650,10 +677,44 @@ def ensure_summary(
     raise GenerationError(f"summary failed after {attempts} tries: {last}")
 
 
+def _validate_bhavam_text(tatparyam: str, bhavam: str,
+                          vivaranam: str = "") -> None:
+    """Detailed bhavam gate: usable Telugu at/above the detailed floor,
+    no grammar labels, no mere copy of tatparyam/vivaranam."""
+    if not contains_telugu(bhavam) or word_count(bhavam) < 2:
+        raise ValueError("bhavam is not usable Telugu")
+    if any(label in bhavam for label in _GRAMMAR_LABELS):
+        raise ValueError("bhavam contains a grammar label")
+    minimum = bhavam_min_words(tatparyam, vivaranam)
+    if word_count(bhavam) < minimum:
+        raise ValueError(
+            f"bhavam too short: {word_count(bhavam)} words, detailed "
+            f"bhavam needs at least {minimum} words (aim 80-150 words "
+            "in 4-7 sentences, at least as long as vivaranam)")
+    for label, other in (("tatparyam", tatparyam),
+                         ("vivaranam", vivaranam)):
+        if other:
+            similarity = difflib.SequenceMatcher(
+                None, _normalise_telugu(other),
+                _normalise_telugu(bhavam)).ratio()
+            if similarity > 0.82:
+                raise ValueError(
+                    f"bhavam mostly copies {label} "
+                    f"(similarity {similarity:.2f})")
+
+
 def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
-                  progress: Callable[[str], None] | None = None) -> None:
-    if verse.bhavam:
+                  progress: Callable[[str], None] | None = None,
+                  context: str = "", force: bool = False) -> None:
+    """Detailed bhavam; best usable Telugu is kept after retries.
+
+    force=True regenerates even when a (short) bhavam already exists;
+    the caller passes a candidate copy when the old bhavam must be
+    preserved on failure.
+    """
+    if verse.bhavam and not force:
         return
+    minimum = bhavam_min_words(verse.tatparyam, verse.summary)
     last: Exception | None = None
     last_usable = ("", "")
     for attempt in range(1, attempts + 1):
@@ -662,29 +723,34 @@ def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
             if attempt > 1:
                 feedback = (
                     "IMPORTANT: the previous reply failed validation: "
-                    f"{last}. Bhavam must be shorter than the tatparyam.")
+                    f"{last}. Bhavam is the detailed description: write "
+                    f"at least {minimum} Telugu words (aim 80-150 words "
+                    "in 4-7 sentences, at least as long as vivaranam), "
+                    "explaining context, speaker intent, how the ideas "
+                    "relate, and spiritual/philosophical implication, "
+                    "without copying tatparyam/vivaranam or inventing "
+                    "names/events.")
             system, prompt = prompts.bhavam_and_note(
                 verse.devanagari, verse.tatparyam, verse.summary,
-                retry_feedback=feedback)
+                retry_feedback=feedback,
+                source_language=verse.source_language or "sanskrit",
+                context=_compact_context(context))
             response = generate_local(
                 llm, system, prompt, json_mode=True, temperature=0.2,
-                max_tokens=500, context_tokens=8192)
+                max_tokens=1100, context_tokens=8192)
             data = parse_json_response(response)
             if not isinstance(data, dict):
                 raise ValueError("bhavam JSON is not an object")
             bhavam = str(data.get("bhavam") or "").strip()
             note = str(data.get("note") or "").strip()
-            if contains_telugu(bhavam) and word_count(bhavam) >= 2:
+            if (contains_telugu(bhavam) and word_count(bhavam) >= 2
+                    and not any(label in bhavam
+                                for label in _GRAMMAR_LABELS)
+                    and word_count(bhavam) > word_count(last_usable[0])):
                 last_usable = (bhavam, note)
-            if not contains_telugu(bhavam) or word_count(bhavam) < 2:
-                raise ValueError("bhavam is not usable Telugu")
-            if any(label in bhavam for label in _GRAMMAR_LABELS):
-                raise ValueError("bhavam contains a grammar label")
-            tatparyam_words = word_count(verse.tatparyam)
-            if tatparyam_words > 3 and word_count(bhavam) >= tatparyam_words:
-                raise ValueError("bhavam is not shorter than tatparyam")
+            _validate_bhavam_text(verse.tatparyam, bhavam, verse.summary)
             verse.bhavam = bhavam
-            verse.note = note
+            verse.note = note or verse.note
             return
         except LLMUnavailableError:
             raise
@@ -694,8 +760,11 @@ def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
                 progress(f"bhavam retry {attempt + 1}/{attempts}: {exc}")
     if last_usable[0]:
         if progress:
-            progress("bhavam: accepting best usable Telugu after retries")
-        verse.bhavam, verse.note = last_usable
+            progress("bhavam: accepting best usable Telugu after retries "
+                     f"({word_count(last_usable[0])} words; detailed "
+                     f"minimum is {minimum})")
+        verse.bhavam = last_usable[0]
+        verse.note = last_usable[1] or verse.note
         return
     raise GenerationError(f"bhavam failed after {attempts} tries: {last}")
 
@@ -704,14 +773,17 @@ def review_verse_fields(llm, verse: Verse, context: str = "",
                         progress: Callable[[str], None] | None = None) -> None:
     """Generic draft-review-revise pass; keep draft if review is invalid."""
     try:
+        parser_hint, glossary_hint = _hints(
+            verse.devanagari, verse.source_language or "sanskrit")
         system, prompt = prompts.review_fields(
             verse.devanagari, pratipadartha_text(verse), verse.tatparyam,
             verse.summary, verse.bhavam, context=_compact_context(context),
-            parser_hints=parser_hints(verse.devanagari),
-            glossary_hints=glossary_hints(verse.devanagari))
+            parser_hints=parser_hint,
+            glossary_hints=glossary_hint,
+            source_language=verse.source_language or "sanskrit")
         response = generate_local(
             llm, system, prompt, json_mode=True, temperature=0.1,
-            max_tokens=1800, context_tokens=8192)
+            max_tokens=2600, context_tokens=8192)
         data = parse_json_response(response)
         if not isinstance(data, dict):
             raise ValueError("review JSON is not an object")
@@ -722,8 +794,7 @@ def review_verse_fields(llm, verse: Verse, context: str = "",
         _validate_telugu_prose(vivaranam, "vivaranam")
         if word_count(vivaranam) <= word_count(tatparyam):
             raise ValueError("review vivaranam is not longer than tatparyam")
-        if not contains_telugu(bhavam) or word_count(bhavam) >= word_count(tatparyam):
-            raise ValueError("review bhavam is not shorter than tatparyam")
+        _validate_bhavam_text(tatparyam, bhavam, vivaranam)
         reviewed_words: list[WordMeaning] = []
         for part in str(data.get("pratipadartha") or "").split(";"):
             if "=" in part:
@@ -802,21 +873,11 @@ def _validate_vivaranam_text(tatparyam: str, text: str) -> None:
             f"vivaranam mostly copies tatparyam (similarity {similarity:.2f})")
 
 
-def _validate_bhavam_text(tatparyam: str, bhavam: str) -> None:
-    if not contains_telugu(bhavam) or word_count(bhavam) < 2:
-        raise ValueError("bhavam is not usable Telugu")
-    if any(label in bhavam for label in _GRAMMAR_LABELS):
-        raise ValueError("bhavam contains a grammar label")
-    if word_count(tatparyam) > 3 and \
-            word_count(bhavam) >= word_count(tatparyam):
-        raise ValueError("bhavam is not shorter than tatparyam")
-
-
 def _mechanical_flags(verse: Verse) -> list[str]:
     """Quality flags a review pass could plausibly fix (not source flags)."""
-    from .quality import SOURCE_FLAGS, quality_flags
+    from .quality import NON_RERUN_FLAGS, quality_flags
     return [flag for flag in quality_flags(verse)
-            if flag not in SOURCE_FLAGS]
+            if flag not in NON_RERUN_FLAGS]
 
 
 def _resolve_review_mode(review_mode: str | None,
@@ -853,20 +914,25 @@ def _single_call_verse(
                 f"{last}. Return ONLY the complete JSON object with "
                 "every numbered token covered in order (split long "
                 "compounds), connected-prose tatparyam, vivaranam "
-                "longer than tatparyam, and bhavam shorter than "
-                "tatparyam.")
+                "longer than tatparyam, and bhavam as the detailed "
+                "description (aim 80-150 words, at least as long as "
+                "vivaranam).")
+        parser_hint, glossary_hint = _hints(
+            verse.devanagari, verse.source_language or "sanskrit")
         system, prompt = prompts.single_verse(
             verse.devanagari, context=_compact_context(context),
             summary_min_words=summary_min_words,
             retry_feedback=feedback,
-            parser_hints=parser_hints(verse.devanagari),
-            glossary_hints=glossary_hints(verse.devanagari))
+            parser_hints=parser_hint,
+            glossary_hints=glossary_hint,
+            source_language=verse.source_language or "sanskrit")
         try:
             response = generate_local(
                 llm, system, prompt, json_mode=True,
                 temperature=0.15 + 0.1 * (attempt - 1),
-                # Typical verse: ~800-1200 output tokens for all fields.
-                max_tokens=min(3200, max(1600, len(verse.devanagari) * 12)),
+                # Typical verse with detailed bhavam: ~1200-1800
+                # output tokens for all fields.
+                max_tokens=min(4200, max(2400, len(verse.devanagari) * 14)),
                 context_tokens=8192)
             data = parse_json_response(response)
             if not isinstance(data, dict):
@@ -879,7 +945,7 @@ def _single_call_verse(
             note = str(data.get("note") or "").strip()
             _validate_tatparyam_text(verse, tatparyam)
             _validate_vivaranam_text(tatparyam, vivaranam)
-            _validate_bhavam_text(tatparyam, bhavam)
+            _validate_bhavam_text(tatparyam, bhavam, vivaranam)
         except LLMUnavailableError:
             raise
         except Exception as exc:
@@ -955,7 +1021,7 @@ def generate_verse(
             checkpoint(verse)
         if progress:
             progress("bhavam")
-        ensure_bhavam(llm, verse, progress=progress)
+        ensure_bhavam(llm, verse, progress=progress, context=context)
         if checkpoint:
             checkpoint(verse)
     if review == "full":
@@ -1010,10 +1076,56 @@ def translate_paragraph(
     """
     source = verse.source_text or verse.devanagari
     language = verse.source_language or "english"
-    if verse.translation and contains_telugu(verse.translation):
+    if is_tiny_noncontent(source):
+        # Separator/number/punctuation block that reached generation
+        # (legacy checkpoint, other segmentation path): preserve as-is
+        # instead of 3 doomed LLM retries and a failed placeholder.
+        verse.translation = source.strip()
         verse.telugu = verse.translation
         verse.status = "done"
         verse.error = ""
+        if progress:
+            progress("tiny non-content paragraph preserved as-is "
+                     "(no translation needed)")
+        if checkpoint:
+            checkpoint(verse)
+        return
+    if verse.translation and (contains_telugu(verse.translation)
+                              or is_very_short_source(source)):
+        verse.telugu = verse.translation
+        verse.status = "done"
+        verse.error = ""
+        return
+    if is_very_short_source(source):
+        # Short real content ("Yes.", "Om", "Chapter 1"): faithful
+        # Telugu may be one word or an unchanged proper noun, so the
+        # normal >=2-Telugu-word gate must not fail it. One attempt;
+        # empty/unusable reply preserves the source, never fails.
+        text = ""
+        try:
+            system, prompt = prompts.translate_paragraph(
+                source, language, context=_compact_context(context))
+            text = _clean_translation(generate_local(
+                llm, system, prompt, temperature=0.15,
+                max_tokens=200, context_tokens=8192))
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            if progress:
+                progress(f"short paragraph kept as-is ({exc})")
+        verse.translation = text or source.strip()
+        verse.telugu = verse.translation
+        verse.pratipadartha = []
+        verse.tatparyam = ""
+        verse.summary = ""
+        verse.bhavam = ""
+        verse.status = "done"
+        verse.error = ""
+        if progress:
+            progress("short paragraph translated/preserved "
+                     "(one-word Telugu accepted)")
+        if checkpoint:
+            checkpoint(verse)
         return
     last: Exception | None = None
     last_usable = ""

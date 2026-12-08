@@ -131,6 +131,8 @@ def digital_text(path: Path, page_no: int,
     # A scanned page sometimes carries a junk OCR layer of a few characters.
     if source_language == "english":
         letters = len(re.findall(r"[A-Za-z]", text))
+    elif source_language == "telugu":
+        letters = len(re.findall(r"[\u0c00-\u0c7f]", text))
     else:
         letters = len(re.findall(r"[\u0900-\u097f]", text))
     return text if letters >= 40 else ""

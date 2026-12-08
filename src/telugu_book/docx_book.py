@@ -20,6 +20,7 @@ import zipfile
 from pathlib import Path
 
 from .models import Chapter, Verse
+from .prose_text import is_tiny_noncontent
 
 # Telugu UI labels
 LBL_TOC = "విషయ సూచిక"
@@ -80,8 +81,15 @@ def chapter_label(chapter: Chapter, verses: list[Verse],
         if own:
             label += f" ({len(own)} పేరాలు)"
         return label
-    if chapter.subtitle_telugu:
-        label += f" — {chapter.subtitle_telugu}"
+    subtitle = chapter.subtitle_telugu
+    if source_language == "telugu" and not subtitle:
+        title = (chapter.title_telugu or chapter.title_source or "").strip()
+        # A meaningful Telugu heading names the chapter; a bare
+        # "అధ్యాయం" heading adds nothing beyond the ordinal.
+        if title and title not in {"అధ్యాయం", "అధ్యాయము"}:
+            subtitle = title
+    if subtitle:
+        label += f" — {subtitle}"
     if own:
         label += f" ({len(own)} శ్లోకాలు)"
     return label
@@ -219,6 +227,7 @@ def build_docx(
     retained_chapters = {v.chapter_index for v in verses}
     chapters = [c for c in chapters if c.index in retained_chapters]
     prose = source_language in {"hindi", "english"}
+    telugu_source = source_language == "telugu"
     from docx import Document
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.enum.text import (
@@ -387,13 +396,17 @@ def build_docx(
             chapter_label(chapter, verses, source_language)),
                  telugu_font, 17, bold=True, color="6B3410")
         _add_bookmark(heading, chapter.bookmark, chapter.index)
-        if chapter.invocation_devanagari:
+        if telugu_source and chapter.invocation_telugu:
+            para(chapter.invocation_telugu, size=12,
+                 align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
+        elif chapter.invocation_devanagari:
             para(chapter.invocation_devanagari, size=12,
                  align=WD_ALIGN_PARAGRAPH.CENTER, font=devanagari_font,
                  lang="hi-IN", space_after=4)
             para(chapter.invocation_telugu, size=12,
                  align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
-        if not prose and show_devanagari and chapter.title_devanagari:
+        if not prose and not telugu_source and show_devanagari \
+                and chapter.title_devanagari:
             para(f"{chapter.title_devanagari} · {chapter.title_telugu}",
                  size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=16)
 
@@ -404,6 +417,9 @@ def build_docx(
                 if verse.is_unreadable:
                     para(LBL_UNREADABLE_PROSE, italic=True)
                     continue
+                if is_tiny_noncontent(
+                        verse.source_text or verse.devanagari):
+                    continue  # separator/number block: not book content
                 translation = verse.translation or verse.telugu
                 if verse.status == "failed" and not translation:
                     para(LBL_FAILED_PROSE, italic=True)
@@ -447,16 +463,22 @@ def build_docx(
             if verse.is_unreadable:
                 para(LBL_UNREADABLE, italic=True)
                 continue
-            if verse.speaker_devanagari:
+            if telugu_source and (verse.speaker_telugu
+                                  or verse.speaker_devanagari):
+                para(verse.speaker_telugu or verse.speaker_devanagari,
+                     size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8)
+            elif verse.speaker_devanagari:
                 para(f"{verse.speaker_devanagari} · {verse.speaker_telugu}",
                      size=12, align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8)
-            if show_devanagari:
+            if show_devanagari and not telugu_source:
                 for line in verse.devanagari.splitlines():
                     if line.strip():
                         para(line.strip(), size=12, font=devanagari_font,
                              lang="hi-IN", space_after=2, line_spacing=1.45)
                 para("", size=6, space_after=4)
-            for line in verse.telugu.splitlines():
+            original = (verse.source_text or verse.telugu) \
+                if telugu_source else verse.telugu
+            for line in original.splitlines():
                 if line.strip():
                     para(line.strip(), size=12, space_after=2, line_spacing=1.45)
             para("", size=6, space_after=4)
@@ -495,7 +517,11 @@ def build_docx(
                 if verse.image_caption:
                     para(verse.image_caption, size=10.5, italic=True,
                          align=WD_ALIGN_PARAGRAPH.CENTER, space_after=10)
-        if not prose and chapter.colophon_devanagari:
+        if telugu_source and chapter.colophon_telugu:
+            para(chapter.colophon_telugu, size=12,
+                 align=WD_ALIGN_PARAGRAPH.CENTER,
+                 space_before=18, space_after=4)
+        elif not prose and chapter.colophon_devanagari:
             para(chapter.colophon_devanagari, size=12,
                  align=WD_ALIGN_PARAGRAPH.CENTER, font=devanagari_font,
                  lang="hi-IN", space_before=18, space_after=4)

@@ -1,6 +1,9 @@
-# Local image generation only (Stable Diffusion via diffusers, MPS on Apple Silicon)
-diffusers>=0.30
+# Local image generation only (diffusers pipelines on MPS/CUDA/CPU).
+# diffusers >=0.37.1 is required for ZImagePipeline, Flux2KleinPipeline
+# and QwenImagePipeline used by the Web UI image presets.
+diffusers>=0.37.1
 torch
 transformers
 accelerate
 safetensors
+peft

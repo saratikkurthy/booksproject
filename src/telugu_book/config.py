@@ -7,18 +7,68 @@ from urllib.parse import urlparse
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
-SOURCE_LANGUAGES = ("sanskrit", "hindi", "english")
-# "auto" is only for website sources: Devanagari page -> Hindi prose,
-# otherwise English prose; resolved in the pipeline after extraction.
+SOURCE_LANGUAGES = ("sanskrit", "telugu", "hindi", "english")
+# "auto" is only for website sources: Telugu-script page -> Telugu verse
+# mode, Devanagari page -> Hindi prose, otherwise English prose; resolved
+# in the pipeline after extraction.
 SOURCE_LANGUAGE_CHOICES = SOURCE_LANGUAGES + ("auto",)
 # Backward-compatible alias: the original tool was described as
 # Sanskrit/Hindi, but its verse/pratipadartha mode is the Sanskrit mode.
 SOURCE_LANGUAGE_ALIASES = {"sanskrit-hindi": "sanskrit"}
 DEFAULT_OCR_LANGS = {
     "sanskrit": "san+hin",
+    "telugu": "tel",
     "hindi": "hin",
     "english": "eng",
 }
+
+# Image presets shown in the Web UI.  The model id is stored in the
+# existing image_model job option; a custom Hugging Face/local model id
+# can still be entered in the UI.  Download sizes are first-use,
+# approximate, and deliberately shown in the labels so a large model is
+# never selected by surprise.
+DEFAULT_IMAGE_MODEL = "Tongyi-MAI/Z-Image-Turbo"
+IMAGE_MODEL_PRESETS = (
+    {
+        "id": "Tongyi-MAI/Z-Image-Turbo",
+        "label": "High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps",
+    },
+    {
+        "id": "black-forest-labs/FLUX.2-klein-4B",
+        "label": "Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps",
+    },
+    {
+        "id": "Qwen/Qwen-Image-2512",
+        "label": "Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS",
+    },
+    {
+        "id": "stabilityai/stable-diffusion-xl-base-1.0",
+        "label": "Balanced/current — SDXL base · smaller download · 40 steps",
+    },
+)
+DEFAULT_IMAGE_STYLE = (
+    "authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, "
+    "sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography "
+    "for the named deity including correct attributes, vahana, weapons and clothing, "
+    "rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread "
+    "and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, "
+    "conch and kamandalu only when scene-appropriate, rich natural colour, fine "
+    "detailed faces and hands, ornate floral border, no text, no letters, no watermark"
+)
+LEGACY_IMAGE_STYLE = (
+    "traditional Indian miniature devotional painting, rich natural colour, "
+    "fine detailed faces and hands, authentic ancient Indian clothing and setting, "
+    "ornate floral border, serene sacred atmosphere, no text, no letters, no watermark"
+)
+# Used only when a Hindi/English prose book still carries the untouched
+# Hindu default style: preserve that source's own tradition instead of
+# forcing Hindu elements onto a book that may not be Hindu scripture.
+SOURCE_FAITHFUL_IMAGE_STYLE = (
+    "traditional detailed book illustration faithful to the source's own period, "
+    "culture and tradition, rich natural colour, fine detailed faces and hands, "
+    "period-accurate clothing and setting, ornate floral border, serene atmosphere, "
+    "no text, no letters, no watermark"
+)
 
 
 def normalize_source_language(value: str | None) -> str:
@@ -26,8 +76,9 @@ def normalize_source_language(value: str | None) -> str:
     language = SOURCE_LANGUAGE_ALIASES.get(language, language)
     if language not in SOURCE_LANGUAGE_CHOICES:
         raise ValueError(
-            "--source-language must be sanskrit, hindi, english or auto "
-            "(website only; sanskrit-hindi is an alias for sanskrit)")
+            "--source-language must be sanskrit, telugu, hindi, english "
+            "or auto (website only; sanskrit-hindi is an alias for "
+            "sanskrit)")
     return language
 
 
@@ -49,7 +100,8 @@ class Config:
     introduction: str | None = None
     pages: str | None = None  # e.g. "1-2" or "1-5,9"
     dpi: int = 300
-    # sanskrit = existing verse mode (pratipadartha/tatparyam/vivaranam);
+    # sanskrit = Devanagari verse mode (pratipadartha/tatparyam/vivaranam);
+    # telugu = Telugu-script Sanskrit verse mode with the same fields;
     # hindi/english = prose paragraph translation to Telugu.
     source_language: str = "sanskrit"
 
@@ -86,13 +138,9 @@ class Config:
     images: bool = True
     image_frequency: str = "scene"  # scene | chapter | verse (section = chapter alias)
     image_every: int = 12
-    image_model: str = "stabilityai/stable-diffusion-xl-base-1.0"
+    image_model: str = DEFAULT_IMAGE_MODEL
     image_size: int = 1024
-    image_style: str = (
-        "traditional Indian miniature devotional painting, rich natural colour, "
-        "fine detailed faces and hands, authentic ancient Indian clothing and setting, "
-        "ornate floral border, serene sacred atmosphere, no text, no letters, no watermark"
-    )
+    image_style: str = DEFAULT_IMAGE_STYLE
 
     summary_min_words: int | None = None
     # Verse generation: "single" = one LLM call returns pratipadartha +
@@ -132,6 +180,23 @@ class Config:
     retry_failed: bool = False
     ocr_only: bool = False
     max_verses: int | None = None
+    # Internal one-shot actions set by the Web UI "Regenerate images"
+    # button.  They are not stored as ordinary job options: images_only
+    # loads OCR/correction/segmentation/verse checkpoints and rebuilds
+    # the book without regenerating text; force_regenerate_images
+    # regenerates cover/scene prompts and images even when fingerprints
+    # match; regenerate_image_target is "cover" or one verse id.
+    images_only: bool = False
+    force_regenerate_images: bool = False
+    regenerate_image_target: str | None = None
+    # Internal one-shot action set by the Web UI "Regenerate bhavam"
+    # button: loads processed checkpoints, regenerates only the detailed
+    # bhavam (all verses, or regenerate_bhavam_target verse id), reuses
+    # OCR/correction/segmentation/other fields/images, rebuilds book.
+    bhavam_only: bool = False
+    regenerate_bhavam_target: str | None = None
+    # Cooperative stop for image/bhavam regeneration (between units).
+    cancel_event: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.generation_mode = (self.generation_mode or "single").strip().lower()
@@ -153,6 +218,26 @@ class Config:
         """Hindi/English books are translated paragraph by paragraph."""
         return self.source_language in {"hindi", "english"}
 
+    @property
+    def is_telugu(self) -> bool:
+        """Telugu-script Sanskrit: verse fields, original shown once."""
+        return self.source_language == "telugu"
+
+    @property
+    def effective_image_style(self) -> str:
+        """Style actually sent to the image model.
+
+        Sanskrit/Telugu scripture uses the Hindu-authentic default.  If a
+        Hindi/English prose job still has that untouched default, use a
+        source-faithful style instead of forcing Hindu elements onto a
+        book whose own tradition may be different.  A style the user
+        edited is always respected.
+        """
+        if (self.source_language in {"hindi", "english"}
+                and self.image_style.strip() == DEFAULT_IMAGE_STYLE):
+            return SOURCE_FAITHFUL_IMAGE_STYLE
+        return self.image_style
+
     def validate(self) -> None:
         # Re-normalize in case a caller mutated the field after creation.
         self.generation_mode = (self.generation_mode or "single").strip().lower()
@@ -167,7 +252,7 @@ class Config:
         if self.source_language == "auto" and not self.is_website:
             raise ValueError(
                 "Source language Auto is for Website URL sources; "
-                "choose Sanskrit, Hindi or English for a PDF")
+                "choose Sanskrit, Telugu, Hindi or English for a PDF")
         if self.generation_mode not in {"single", "multi"}:
             raise ValueError("--generation-mode must be single or multi")
         if self.review_mode not in {"flagged", "full", "none"}:
@@ -218,6 +303,10 @@ class Config:
         if self.images and (not self.image_model.strip()
                             or not self.image_style.strip()):
             raise ValueError("Image model and image style cannot be blank")
+        if self.regenerate_image_target is not None and not re.fullmatch(
+                r"cover|[A-Za-z0-9][A-Za-z0-9_-]{0,79}",
+                self.regenerate_image_target):
+            raise ValueError("Image regeneration target is invalid")
         # Hard guarantee for this project: the LLM endpoint must be local.
         parsed_url = urlparse(self.llm_url)
         host = parsed_url.hostname
@@ -257,4 +346,8 @@ class Config:
         data.pop("input_website", None)
         data.pop("output_dir", None)
         data.pop("title", None)
+        data.pop("images_only", None)
+        data.pop("force_regenerate_images", None)
+        data.pop("regenerate_image_target", None)
+        data.pop("cancel_event", None)
         return data
