@@ -2408,7 +2408,7 @@ button:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none}
 .stage.active{border-color:var(--gold);color:var(--navy);font-weight:800;background:var(--goldsoft);box-shadow:0 0 0 3px rgba(201,162,39,.16)}
 .stage.done{border-color:#bfe3cf;color:var(--ok);background:#f0faf4}
 #log{overflow:auto;background:linear-gradient(180deg,#0d1c33,#0a1628);color:#dbe7fa;border:1px solid #1d3357;border-radius:14px;padding:16px 18px;font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;box-shadow:inset 0 2px 14px rgba(0,0,0,.35)}
-.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px}
+.jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:12px}
 .jobgrid .empty{grid-column:1/-1}
 .job{border:1.5px solid var(--line);border-radius:14px;padding:13px 15px;cursor:pointer;background:#fff;transition:border-color .15s,box-shadow .15s,transform .12s;min-width:0}
 .job:hover{border-color:var(--gold);box-shadow:var(--shadow);transform:translateY(-1px)}
@@ -2452,7 +2452,7 @@ details.review-card:hover{border-color:var(--gold);box-shadow:var(--shadow)}
 details.review-card[open]{border-color:#c3cddd;box-shadow:var(--shadow)}
 .verse{white-space:pre-wrap;line-height:1.7}
 .pill{display:inline-block;background:#e9eef7;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:700;color:var(--navy);margin-right:6px}
-#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+#downloads{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:12px}
 #downloads a{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px;text-decoration:none;color:var(--navy);box-shadow:var(--shadow);transition:border-color .15s,transform .12s}
 #downloads a:hover{border-color:var(--gold);transform:translateY(-1px)}
 #downloads .dlsize{margin-left:auto;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap}
@@ -2505,6 +2505,38 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 .bottomnav button .bicon{font-size:17px;line-height:1}
 .bottomnav button:hover{transform:none;filter:none;color:#fff}
 .bottomnav button.active{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+
+.hero{background:linear-gradient(135deg,#10233f,#1d3a68 60%,#7a5c08);color:#fff;border-radius:20px;padding:26px;margin-bottom:16px;box-shadow:var(--shadow-lift)}
+.hero h2{color:#fff;font-size:27px;margin:0 0 6px}.hero p{color:#d7e2f4;margin:0 0 18px;max-width:640px;line-height:1.55}
+.hero .primary{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-size:16px;padding:14px 26px;border-radius:14px}
+.nextstep{background:#fdf8e7;border:1.5px solid #e8d9a0;border-radius:14px;padding:14px 16px;margin-top:12px;line-height:1.55}
+.helptext{color:var(--muted);font-size:13px;line-height:1.55;margin:6px 0 0}
+.field-error{display:none;background:#fde8e6;color:var(--bad);border-radius:12px;padding:12px 14px;margin-top:14px;font-weight:650}
+.summarybox{background:#f4f7fc;border:1.5px solid #d5deee;border-radius:14px;padding:14px 16px;margin-top:16px;line-height:1.65}
+.summarybox b{color:var(--navy)}
+.sourcecards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;background:none;padding:0}
+.sourcecards button{background:#fff;border:2px solid var(--line2);border-radius:16px;padding:16px 12px;text-align:left;color:var(--ink);min-height:96px}
+.sourcecards button .srctitle{display:block;font-size:16px;font-weight:800;color:var(--navy);margin-bottom:5px}
+.sourcecards button .srcdesc{display:block;font-size:12.5px;color:var(--muted);line-height:1.45;font-weight:550}
+.sourcecards button.active{border-color:var(--gold);background:#fdf8e7;box-shadow:0 0 0 3px rgba(201,162,39,.2)}
+.wizardsteps{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 6px}
+.wizardsteps span{background:#ece8db;color:var(--muted);border-radius:99px;padding:7px 14px;font-size:13px;font-weight:750}
+.wizardsteps span b{color:var(--navy)}
+.jobactions{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.jobactions button,.jobactions a.btn{min-height:42px;padding:9px 15px;border-radius:11px;font-weight:750;text-decoration:none;display:inline-flex;align-items:center}
+.jobactions a.btn{background:linear-gradient(180deg,var(--navy2),var(--navy));color:#fff}
+.jobmenu{border:0;padding:0;margin-left:auto}.jobmenu summary{list-style:none;background:#fff;border:1.5px solid #c3cddd;border-radius:11px;padding:9px 14px;min-height:42px}
+.jobmenu .menulinks{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.jobmenu .menulinks button{min-height:38px;padding:7px 12px;font-size:13px}
+.loghead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.loghead .big{font-size:19px;font-weight:800;color:var(--navy)}
+.logline-error{color:#ffb4ab;font-weight:700}.logline-ok{color:#9fe8bb}
+.copyrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.copyrow button{min-height:38px;padding:7px 13px;font-size:13px}
+#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(20px);background:var(--navy);color:#fff;border-radius:14px;padding:13px 20px;font-weight:700;box-shadow:0 18px 40px -12px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.25s;z-index:80;max-width:92vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%)}
+@media(max-width:700px){.sourcecards{grid-template-columns:1fr}.sourcecards button{min-height:0}.hero{padding:20px}.hero h2{font-size:23px}.statgrid{grid-template-columns:repeat(2,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <div class="app">
 <aside class="sidebar" id="sidebar">
@@ -2512,8 +2544,8 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
  <nav class="menu" aria-label="Main menu">
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon">▦</span><span class="navlabel">Dashboard</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon">＋</span><span class="navlabel">New Book</span></button>
-  <button type="button" class="navitem" data-nav="jobs"><span class="navicon">▤</span><span class="navlabel">Books / Jobs</span></button>
-  <button type="button" class="navitem" data-nav="log"><span class="navicon">☰</span><span class="navlabel">Live Log</span></button>
+  <button type="button" class="navitem" data-nav="jobs"><span class="navicon">▤</span><span class="navlabel">My Books</span></button>
+  <button type="button" class="navitem" data-nav="log"><span class="navicon">☰</span><span class="navlabel">Progress</span></button>
   <button type="button" class="navitem" data-nav="review"><span class="navicon">✎</span><span class="navlabel">Review</span></button>
   <button type="button" class="navitem" data-nav="chat"><span class="navicon">◐</span><span class="navlabel">Chat</span></button>
   <button type="button" class="navitem" data-nav="downloads"><span class="navicon">↓</span><span class="navlabel">Downloads</span></button>
@@ -2528,46 +2560,52 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div></div>
 <main>
 <section class="view" id="view-dashboard" data-view="dashboard">
+ <div class="hero"><h2>Make a Telugu book</h2>
+ <p>Choose a Sanskrit, Telugu, Hindi or English book or webpage. Everything runs locally on this Mac — just follow the three steps.</p>
+ <button type="button" class="primary" data-go="new">＋ Start a New Book</button></div>
  <div class="statgrid">
   <div class="stat"><div class="staticon" aria-hidden="true">▤</div><span id="dashTotal">0</span><label>Total jobs</label></div>
   <div class="stat"><div class="staticon" aria-hidden="true">▶</div><span id="dashRunning">0</span><label>Running</label></div>
   <div class="stat"><div class="staticon" aria-hidden="true">✓</div><span id="dashDone">0</span><label>Done</label></div>
   <div class="stat"><div class="staticon" aria-hidden="true">!</div><span id="dashFailed">0</span><label>Failed</label></div>
  </div>
- <div class="card"><h2>Selected job</h2><div id="dashSelected" class="muted">No job selected yet.</div>
-  <div class="row" style="margin-top:14px"><button type="button" data-go="new">＋ New Book</button>
-  <button type="button" class="secondary" data-go="log">View Live Log</button>
-  <button type="button" class="secondary" data-go="jobs">Open Books / Jobs</button>
-  <button type="button" class="secondary" data-go="downloads">Downloads</button></div></div>
- <div class="card"><h2>Recent jobs</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+ <div class="card"><h2>Your current book</h2><div id="dashSelected" class="muted">No book selected yet.</div>
+  <div id="dashNext" class="nextstep">Tap <b>Start a New Book</b> above, or pick a book below.</div>
+  <div class="row" style="margin-top:14px" id="dashActions"></div>
+  <p class="helptext" id="dashHealth">Checking setup…</p></div>
+ <div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
- <div class="card"><div class="stephead" style="margin-top:0"><span class="step">1</span>Select source</div>
-  <div class="tabs"><button id="tabLocal" class="active">PDF file</button>
-  <button id="tabUrl">PDF URL</button>
-  <button id="tabWebsite">Website URL</button></div>
-  <div id="localPane"><label>PDF from this computer</label>
+ <div class="card">
+  <div class="wizardsteps" aria-label="Three steps"><span><b>1</b> Choose source</span><span><b>2</b> Language &amp; pages</span><span><b>3</b> Model, images &amp; start</span></div>
+  <div class="stephead" style="margin-top:0"><span class="step">1</span>Where is your book?</div>
+  <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srctitle">📄 PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
+  <button id="tabUrl"><span class="srctitle">🔗 PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
+  <button id="tabWebsite"><span class="srctitle">🌐 Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
+  <div id="localPane"><label>PDF from this computer</label><p class="helptext">Scanned or digital PDF. Large books are fine.</p>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
-  <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label>
+  <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label><p class="helptext">Use this for a PDF link — not a normal webpage. For a webpage, choose Webpage above.</p>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
   <div id="websitePane" hidden><label>Public website / article URL</label>
    <input id="websiteUrl" placeholder="https://example.com/article">
    <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Telugu-script page → Telugu verse mode, Devanagari page → Hindi, otherwise English), Hindi/English, Sanskrit for Devanagari verse mode, or Telugu for Telugu-script Sanskrit verses. Pages are ignored; use Maximum verses/paragraphs / Sample mode.</p></div>
-<div class="stephead"><span class="step">2</span>Book details</div><label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
-  <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
-  <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
-  <div class="stephead"><span class="step">3</span>Language &amp; settings</div><label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
+<div class="stephead"><span class="step">2</span>Language &amp; pages</div>
+<label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
    <option value="sanskrit" selected>Sanskrit — Devanagari verses, pratipadartha, tatparyam, vivaranam</option>
    <option value="telugu">Telugu — Telugu-script Sanskrit verses, pratipadartha, tatparyam, vivaranam</option>
    <option value="auto">Auto — website only (Telugu script → Telugu, Devanagari → Hindi, else English)</option>
    <option value="hindi">Hindi — paragraph-wise Telugu translation</option>
    <option value="english">English — paragraph-wise Telugu translation</option></select>
-  <div class="row"><div><label>Pages</label><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
+  <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, <b>10-20</b> for a section, or leave blank for the full book.</p><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
   <div><label>Maximum verses / paragraphs</label><input id="maxVerses" data-scope="new" data-option="max_verses" type="number" min="1" max="100000" placeholder="blank = no limit"></div></div>
-  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> Sample mode — pages 1–5 (PDF) or first 12 paragraphs (website)</label>
-  <label>Local model (new jobs only)</label><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
+  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> <b>Sample first (recommended)</b> — pages 1–5 (PDF) or first 12 paragraphs (webpage). Check quality before the full book.</label>
+<label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
+  <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
+  <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
+<div class="stephead"><span class="step">3</span>Model, images &amp; start</div>
+  <label>Local model (new jobs only) — translation model</label><p class="helptext">Recommended: <b>gemma4:31b</b> if installed. Only models installed on this Mac are listed.</p><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
   <label>Quality model for auto-flagged verses only (optional)</label><select id="qualityModel" data-scope="new" data-option="quality_model" data-model-role="quality_model" data-blank="None (flag only, no re-run)"></select>
-  <label>Parallel workers</label><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
+  <label>Speed (parallel workers)</label><p class="helptext">Recommended: <b>4</b>. Higher is not always faster and can overload the model.</p><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <label class="check"><input id="images" data-scope="new" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
   <label class="check"><input id="correction" data-scope="new" data-option="ocr_correction" type="checkbox" checked> Local-LLM OCR correction</label>
   <label class="check"><input id="ForceOcr" data-scope="new" data-option="force_ocr" type="checkbox"> <b>Force OCR</b> — tick for Varuna / damaged Devanagari text layer (ignore digital text, OCR every page)</label>
@@ -2609,8 +2647,10 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
   <h3>Resume behaviour</h3>
   <label class="check"><input id="RetryFailed" data-scope="new" data-option="retry_failed" type="checkbox" checked> Retry failed pages/verses/images</label>
   </details>
-  <p class="muted">Tip: sample a few pages first, check the result, then run the full book.</p>
-    <button id="process" style="width:100%">Process</button>
+  <div class="summarybox" id="startSummary">Your choices will appear here before you start.</div>
+  <div class="field-error" id="wizardError" role="alert"></div>
+  <p class="muted">Tip: sample a few pages first, check the result, then run the full book. You can stop and Resume later — finished work is kept.</p>
+    <button id="process" style="width:100%">▶ Start making my Telugu book</button>
   <div id="uploadProgress" class="muted" style="margin-top:8px"></div>
  </div>
 </section>
@@ -2699,7 +2739,11 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
  </div>
 </section>
 <section class="view" id="view-log" data-view="log" hidden>
- <div class="panel" id="panel-log"><div class="card"><div class="muted selectedJobLabel" style="margin-bottom:10px">No job selected</div><div id="log">Waiting for a job…</div></div></div>
+ <div class="panel" id="panel-log"><div class="card">
+ <div class="loghead"><span class="big" id="logStatus">No book selected</span><span class="muted" id="logDetail"></span>
+ <label class="check" style="margin:0 0 0 auto"><input type="checkbox" id="autoScroll" checked> Auto-scroll</label></div>
+ <p class="helptext">Plain status above; detailed log below. You can leave this page — processing continues. Stop/Resume keeps finished work.</p>
+ <div id="log" style="margin-top:12px">Waiting for a job…</div></div></div>
 </section>
 <section class="view" id="view-review" data-view="review" hidden>
  <div class="panel" id="panel-review"><div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted">Edit any field, tick Reviewed, Save review, then Resume to rebuild Word/PDF with your edits. Draft checkpoints are not overwritten.</p>
@@ -2774,35 +2818,70 @@ main{padding:18px 13px 96px}.topbar{padding:11px 14px}.statgrid{grid-template-co
 </nav>
 </div>
 </div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
 const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'Books / Jobs',log:'Live Log',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Select a job to see progress, resume it, or process more pages',log:'Everything happening in the selected job, as it happens',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF or website, choose language and settings, then Process',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log')$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
 $('menuToggle').onclick=()=>{if(window.innerWidth<=900)document.body.classList.toggle('nav-open');else document.body.classList.toggle('nav-collapsed')};
 $('scrim').onclick=()=>document.body.classList.remove('nav-open');
+function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),3400)}
+function plainStatus(j){if(!j)return'No book selected';const p=Math.round(j.progress||0);
+if(['running','queued','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage||'processing'}`;
+if(j.status==='done')return 'Finished ✓ — your Telugu book is ready';
+if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`;
+if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
+return `${j.status} · ${p}%`}
+function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
+if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
+if(j.status==='done')return'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
+if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
+if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
+return'<b>What next:</b> open My Books and tap Resume.'}
 function badge(st){const k=['queued','running','downloading','done','failed','error','interrupted'].includes(st)?st:'idle';return `<span class="badge ${k}">${esc(st||'idle')}</span>`}
 function jobCard(j,go){const p=Math.round(j.progress||0);const o=j.options||{};const model=o.model||'';
 const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span class="chip ${cls||''}"${title?` title="${esc(title)}"`:''}>${esc(t)}</span>`:'';
+const r=j.report||{};const counts=r.verses_found?chip(`${r.verses_found} verses/paragraphs`)+chip(r.failed_verses?`${r.failed_verses} failed`:'0 failed')+chip(r.quality_flagged_verses?`${r.quality_flagged_verses} flagged`:''):'';
+const pdf=(j.downloads||[]).find(d=>/\.pdf$/i.test(d.name));
+let primary='';
+if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">⬇ Download PDF</a>`;
+else if(['running','queued','downloading'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('log')">View progress</button>`;
+else if(['interrupted','failed','error'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Resume…</button>`;
+else primary=`<button type="button" class="secondary" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Open</button>`;
+const menu=`<details class="jobmenu" onclick="event.stopPropagation()"><summary>More…</summary><div class="menulinks">
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Downloads</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('chat')">Chat</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Regenerate images / bhavam</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('review')">Review</button></div></details>`;
 return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
 <div class="jobhead"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>${badge(j.status)}</div>
+<div class="helptext">${esc(plainStatus(j))}</div>
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
-<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'website':'pages '+(o.pages||'full book'))}${chip('workers '+(o.workers||4))}${chip(model,'model',model)}</div></div>`}
+<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'webpage':'pages '+(o.pages||'full book'))}${counts}${chip(model,'model',model)}</div>
+<div class="jobactions">${primary}${menu}</div></div>`}
 function renderDashboard(){const running=jobs.filter(j=>['queued','running','downloading'].includes(j.status)).length;
 $('dashTotal').textContent=jobs.length;$('dashRunning').textContent=running;
 $('dashDone').textContent=jobs.filter(j=>j.status==='done').length;
 $('dashFailed').textContent=jobs.filter(j=>['failed','error','interrupted'].includes(j.status)).length;
 const sel=jobs.find(j=>j.id===selected);
-$('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> · ${esc(sel.status)} · ${esc(sel.stage)} · ${Math.round(sel.progress||0)}%${sel.detail?' · '+esc(sel.detail):''}`:'No job selected yet.';
+$('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> — ${esc(plainStatus(sel))}${sel.detail?' · '+esc(sel.detail):''}`:'No book selected yet.';
+$('dashNext').innerHTML=nextStepText(sel);
+$('dashActions').innerHTML=sel?(
+ ['running','queued','downloading'].includes(sel.status)?'<button type="button" data-go="log">View progress</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
+ sel.status==='done'?'<button type="button" data-go="downloads">⬇ Download book</button><button type="button" class="secondary" data-go="chat">Chat about this book</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
+ '<button type="button" data-go="jobs">Resume this book…</button><button type="button" class="secondary" data-go="log">View progress</button>')
+ :'<button type="button" data-go="new">＋ New Book</button>';
+document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -2827,7 +2906,8 @@ function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden
 $('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');
 if(m==='website'&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
 async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model});const r=await fetch('/api/health?'+q);const d=await r.json();
-$('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}</div>`).join('')}
+$('healthDetails').open=d.checks.some(c=>!c.ok);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':'bad'}">${c.ok?'✓':'✗'} <b>${esc(c.label)}</b> · ${esc(c.detail)}${c.ok?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
+const bad=d.checks.filter(c=>!c.ok);const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
@@ -2860,6 +2940,7 @@ window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);con
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();connectEvents(id);loadJobs()};
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
+$('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
 const tp=$('topJobPill');tp.style.display='flex';tp.innerHTML=badge(j.status)+`<span>${esc(j.title)} · ${Math.round(j.progress||0)}%</span>`;
 $('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span> ${esc(j.detail||'')}`+
 (j.error?`<div class="bad">${esc(j.error)}</div>`:'');
@@ -2882,12 +2963,17 @@ if(imagePanelJob!==j.id){imagePanelJob=j.id;setImagePanel(j)}renderImages();
 // Populate this job's stored options once per selected job, without
 // resetting settings the user then changes before Resume/Process-more.
 if(moreModelJob!==j.id){moreModelJob=j.id;setOptions('more',j.options);$('moreSourceLanguage').value=j.options.source_language||'sanskrit';$('moreOutputName').value=j.options.output_name||'telugu-book'}
+$('resume').title=$('resume').disabled?'Already running':'Continue from checkpoints';
+$('delete').title=$('delete').disabled?'Stop the job before deleting':'Delete this job and its outputs';
+$('ask').title=$('ask').disabled?'Chat unlocks when processing completes':'Ask about this processed book';
 $('chatStatus').textContent=j.status==='done'?'Chat ready — grounded in this processed file.':'Chat unlocks when processing completes.'}
-function renderLog(list){$('log').textContent=(list||[]).map(e=>`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`).join('\n')||'No events yet.';
-$('log').scrollTop=$('log').scrollHeight}
-function appendLog(e){if($('log').textContent.startsWith('Waiting')||$('log').textContent==='No events yet.')$('log').textContent='';
-$('log').textContent+=($('log').textContent?'\n':'')+`[${new Date(e.time*1000).toLocaleTimeString()}] ${e.message}`;
-$('log').scrollTop=$('log').scrollHeight}
+function logLine(e){const m=String(e.message||'');const cls=/failed|error|✗/i.test(m)?'logline-error':/done|complete|✓/i.test(m)?'logline-ok':'';
+return `<div class="${cls}">[${new Date(e.time*1000).toLocaleTimeString()}] ${esc(m)}</div>`}
+function renderLog(list){$('log').innerHTML=(list||[]).map(logLine).join('')||'No events yet.';
+if($('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight}
+function appendLog(e){if($('log').textContent.startsWith('Waiting')||$('log').textContent==='No events yet.')$('log').innerHTML='';
+$('log').innerHTML+=logLine(e);
+if($('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight}
 function connectEvents(id){if(events)events.close();events=new EventSource('/api/jobs/'+id+'/events');
 events.onmessage=ev=>{const d=JSON.parse(ev.data);renderJob(d.job);if(d.event.kind!=='status')appendLog(d.event);
 if(d.job.status==='done'){loadVerses();loadImages();loadJobs()}}}
@@ -2896,21 +2982,33 @@ verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
 $('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const teluguSource=f.source_language==='telugu';const prose=!teluguSource&&(f.translation||f.kind==='paragraph'||f.source_language==='hindi'||f.source_language==='english');const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:prose?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${prose?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
-window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';loadVerses()}
+window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
-$('process').onclick=()=>{const o=options();$('process').disabled=true;
+function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):($('websiteUrl').value.trim()||'paste a webpage link');
+const lang=$('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language;
+$('startSummary').innerHTML=`<b>Ready to start:</b> ${esc(src)} · ${esc(lang)} · ${o.sample?'sample first':(mode==='website'?'webpage paragraphs':'pages '+(o.pages||'full book'))} · model ${esc(o.model||'none installed')} · workers ${esc(o.workers)} · images ${o.images?'on':'off'}${o.force_ocr?' · Force OCR on':''}.<br><span class="muted">Finished work is checkpointed; you can stop and Resume.</span>`}
+document.querySelectorAll('#view-new input,#view-new select,#view-new textarea').forEach(el=>{el.addEventListener('input',updateSummary);el.addEventListener('change',updateSummary)});
+const _setMode=setMode;setMode=function(m){_setMode(m);updateSummary()};
+$('process').onclick=()=>{const o=options();const err=$('wizardError');err.style.display='none';
+const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
+if(mode==='local'&&!$('pdfFile').files[0])return fail('Step 1: choose a PDF file first.');
+if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / archive.org link, or choose Webpage for a normal webpage.');
+if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
+if(o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
+if(!o.model)return fail('Step 3: no translation model is installed/selected. Open Settings & Access → Setup status.');
+$('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
 if(mode==='url'||mode==='website'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({...o,source_type:mode==='website'?'website':'url',url:mode==='website'?$('websiteUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
-if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);showView('log')}).catch(e=>alert(e.message)).finally(()=>$('process').disabled=false);return}
-const file=$('pdfFile').files[0];if(!file){alert('Choose a local PDF first');$('process').disabled=false;return}
+if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);toast('Book started — watch Progress');showView('log')}).catch(e=>alert(e.message)).finally(()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book'});return}
+const file=$('pdfFile').files[0];
 const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 `Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
 xhr.onload=async()=>{const d=JSON.parse(xhr.responseText);$('process').disabled=false;
 if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Upload complete.';
-await loadJobs(d.job.id);showView('log')};xhr.onerror=()=>{$('process').disabled=false;alert('Upload failed')};xhr.send(fd)};
+await loadJobs(d.job.id);toast('Upload complete — book started');showView('log')};xhr.onerror=()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book';alert('Upload failed')};xhr.send(fd)};
 function renderChat(list){if(!list||!list.length)return;$('chat').innerHTML=list.map(m=>
 `<div class="msg ${m.role}">${esc(m.content)}${m.sources?`<div class="sources">Sources: ${m.sources.map(s=>esc(s.label)).join(' · ')}</div>`:''}</div>`).join('');
 $('chat').scrollTop=$('chat').scrollHeight}
@@ -2924,7 +3022,7 @@ $('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 $('resume').onclick=async()=>{const options=collectOptions('more');if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
 const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});
-const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;selectJob(selected);showView('log')};
+const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;toast('Resumed — finished work is kept');selectJob(selected);showView('log')};
 $('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const options=collectOptions('more');
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${options.model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
@@ -2932,21 +3030,21 @@ body:JSON.stringify({pages,options})});const d=await r.json();if(!r.ok){alert(d.
 $('morePages').value='';moreModelJob=null;selectJob(selected);showView('log')};
 $('goRegenerateImages').onclick=()=>showView('downloads');$('goRegenerateBhavam').onclick=()=>showView('downloads');$('regenAllBhavam').onclick=()=>regenerateBhavam(null);$('stopBhavam').onclick=stopImages;$('regenAllImages').onclick=()=>regenerateImages(null);$('regenCoverImage').onclick=()=>regenerateImages('cover');$('stopImages').onclick=stopImages;$('stopImages2').onclick=stopImages;
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
-await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;loadJobs()};
+await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;toast('Job deleted');loadJobs()};
 async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();
 if(!d.local||!d.code)return;$('accessCard').hidden=false;
 const lan=d.urls||[],ts=d.tailscale_urls||[];
-const links=list=>list.map(u=>`<div><a href="${esc(u)}">${esc(u)}</a></div>`).join('');
+const links=list=>list.map(u=>`<div class="copyrow"><a href="${esc(u)}">${esc(u)}</a><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(u)}');toast('Address copied')">Copy</button></div>`).join('');
 $('accessInfo').innerHTML=
 `<h3 style="margin:8px 0 6px">Same Wi-Fi</h3>`+
 (lan.length?links(lan):'<div>No LAN address found — check Wi-Fi.</div>')+
 `<h3 style="margin:16px 0 6px">Family over internet (Tailscale)</h3>`+
 (ts.length?links(ts)+'<div style="margin-top:6px">Share this private Tailscale address with family after they join Tailscale; they enter the access code below.</div>'
 :'<ol style="margin:6px 0 0 20px;padding:0"><li>Install Tailscale on this Mac and each family device, and sign in.</li><li>Invite family users or share only this Mac in Tailscale admin.</li><li>Keep the Mac awake/plugged in and Start Telugu Book running.</li><li>Reopen this page; family opens the Tailscale URL shown here and enters the access code.</li></ol>')+
-`<div style="margin-top:14px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b></div>`}catch(e){}}
+`<div class="copyrow" style="margin-top:14px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(d.code)}');toast('Access code copied')">Copy code</button></div>`}catch(e){}}
 $('regenCode').onclick=async()=>{if(!confirm('Regenerate access code? Other devices must enter the new code.'))return;
 await fetch('/api/access/regenerate',{method:'POST'});loadAccess()};
 showView(location.hash.slice(1)||'dashboard');
-health();loadJobs();loadAccess();
+updateSummary();health();loadJobs();loadAccess();
 </script></body></html>
 """

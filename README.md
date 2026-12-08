@@ -102,6 +102,18 @@ processing a book: every processing option is in the browser, with basic
 options visible and the rest under **Advanced options**. The command line
 remains only as a developer alternative (see the end of this README).
 
+The Dashboard has one primary **Start a New Book** action, plain-language
+status and “what next” guidance for the current book, and a setup-health
+summary. **New Book** is a guided 3-step flow (1 Choose source — PDF file /
+PDF link / Webpage cards, 2 Language & pages, 3 Model, images & start)
+with a summary and inline validation before starting; all options remain
+available, with the rest under **Advanced options**. **My Books** cards show
+status, progress, counts and one primary next action (Download PDF / View
+progress / Resume) with secondary actions under **More…**. **Progress**
+shows a plain status header above the detailed log, with auto-scroll toggle
+and highlighted errors. On phones a bottom menu (Home / New / Jobs / Log /
+Chat) is shown.
+
 Double-click **Start Telugu Book.command** in the project folder. It
 starts the local web server and opens <http://127.0.0.1:8765> in the
 browser. Leave that server window open while using the page; no typing
