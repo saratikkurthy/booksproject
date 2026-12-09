@@ -75,6 +75,10 @@ from . import productive_ops as _pops
 from . import book_studio as _studio
 from . import book_processing as _bproc
 from . import book_design as _bdesign
+from . import book_analysis as _banalysis
+from . import editorial as _editorial
+from .source_importers import parse_source_import, import_summary
+import base64 as _b64
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -885,13 +889,13 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
 def _config_from_options(job: dict, job_dir: Path) -> Config:
     """Build the pipeline Config from a job's stored web options."""
     options = _options_from({}, existing=job.get("options") or {})
-    is_website = job.get("source_type") == "website"
+    is_website = job.get("source_type") in {"website", "import"}
     is_youtube = job.get("source_type") == "youtube"
     return Config(
         input_pdf=None if (is_website or is_youtube)
         else job_dir / "input.pdf",
         input_website=(job_dir / "website.json") if is_website else None,
-        website_url=job.get("source_url") if is_website else None,
+        website_url=(job.get("source_url") if job.get("source_type") == "website" else None),
         youtube_url=job.get("source_url") if is_youtube else None,
         youtube_use_captions=options["youtube_use_captions"],
         youtube_transcription_engine=options[
@@ -1298,7 +1302,7 @@ class JobManager:
     # -- creation / processing ---------------------------------------------
     def create_job(self, options: dict, source: dict) -> dict:
         options = _options_from(options)
-        if source.get("type") in {"website", "youtube"}:
+        if source.get("type") in {"website", "youtube", "import"}:
             options["pages"] = None
         job_id = uuid.uuid4().hex[:12]
         job = {
@@ -1727,6 +1731,23 @@ class JobManager:
                                     raw, re.DOTALL)}
         return {}
 
+    def _studio_snapshot_data(self, job, state, chapters=None):
+        if chapters is None:
+            try: chapters = self.studio_chapters(job)
+            except Exception: chapters = []
+        fields = {}
+        for c in chapters or []:
+            for v in c.get("verses") or []:
+                if v.get("id"):
+                    fields[v["id"]] = {k: v.get(k) for k in
+                        ("devanagari","telugu","source_text","translation","tatparyam","summary","vivaranam","bhavam","note") if v.get(k)}
+        return {"fields": fields, "design": state.get("design") or {},
+                "print": state.get("print") or {}, "author": state.get("author") or "",
+                "front_back": state.get("front_back") or {},
+                "metadata": {"title": job.get("title") or "",
+                             "subtitle": (job.get("options") or {}).get("subtitle") or "",
+                             "source_note": (job.get("options") or {}).get("source_note") or ""}}
+
     def studio_overview(self, job):
         state = self._studio_state(job)
         try:
@@ -1797,6 +1818,22 @@ class JobManager:
                 job.get("title") or "", author=state.get("author") or ""),
             "accessibility": _bproc.accessibility_check(chapters) if chapters else None,
             "preferred_model": state.get("preferred_model") or "",
+            "editorial": {
+                "workflow": state.get("workflow") or _editorial.new_workflow(),
+                "summary": _editorial.workflow_summary(state.get("workflow") or _editorial.new_workflow()),
+                "versions": [{k: v.get(k) for k in ("id","label","actor","created_at","content_hash")} for v in state.get("versions") or []],
+                "annotations": state.get("annotations") or [],
+                "change_list": _editorial.change_summary(
+                    (state.get("last_build_snapshot") or {}).get("data"),
+                    self._studio_snapshot_data(job, state, chapters)),
+            },
+            "front_back": state.get("front_back") or _banalysis.normalize_front_back_matter({}),
+            "export_profiles": _banalysis.export_profiles(),
+            "export_profile": state.get("export_profile") or "",
+            "image_prompts": state.get("image_prompts") or {},
+            "image_prompt_consistency": _banalysis.check_image_prompt_consistency(
+                [{"prompt": (state.get("image_prompts") or {}).get(im.get("id")) or im.get("prompt") or "",
+                  "verse_id": im.get("id"), "label": im.get("label")} for im in images if ((state.get("image_prompts") or {}).get(im.get("id")) or im.get("prompt"))]),
         }
 
     def studio_action(self, job, action, payload):
@@ -1967,6 +2004,112 @@ class JobManager:
             self._save_studio_state(job, state)
             return {"print": state["print"],
                     "pdf_metadata": _bproc.pdf_metadata(job.get("title") or "")}
+        if action == "version_snapshot":
+            snap = _editorial.make_snapshot(str(payload.get("label") or "Snapshot"),
+                self._studio_snapshot_data(job, state, need_chapters()),
+                actor=str(payload.get("actor") or "editor"))
+            versions = list(state.get("versions") or []); versions.append(snap)
+            state["versions"] = versions[-50:]
+            if payload.get("mark_build"):
+                state["last_build_snapshot"] = snap
+            self._save_studio_state(job, state)
+            return {"version": {k: snap.get(k) for k in ("id","label","actor","created_at","content_hash")},
+                    "count": len(state["versions"])}
+        if action in {"version_diff", "version_restore"}:
+            versions = {v.get("id"): v for v in state.get("versions") or []}
+            snap = versions.get(str(payload.get("version_id") or ""))
+            if not snap: raise ValueError("Choose a saved version")
+            if action == "version_diff":
+                other = versions.get(str(payload.get("other_id") or ""))
+                current = other or _editorial.make_snapshot("current", self._studio_snapshot_data(job, state, need_chapters()))
+                return {"changes": _editorial.diff_snapshots(snap, current)[:300]}
+            data = _editorial.restore_snapshot(snap)
+            for key in ("design","print","author","front_back"):
+                if key in data: state[key] = data[key]
+            restored = 0
+            for verse_id, fields in (data.get("fields") or {}).items():
+                try:
+                    save_review_override(self.job_dir(job["id"]), verse_id,
+                        {**fields, "summary": fields.get("summary") or fields.get("vivaranam") or ""})
+                    restored += 1
+                except Exception: pass
+            self._save_studio_state(job, state)
+            return {"restored_fields": restored,
+                    "message": "Version restored into design/metadata/front-back matter and review overrides. Resume/rebuild to apply to Word/PDF."}
+        if action in {"workflow_transition","workflow_assign","comment_add","comment_resolve"}:
+            wf = state.get("workflow") or _editorial.new_workflow()
+            actor = str(payload.get("actor") or "editor")
+            if action == "workflow_transition":
+                wf = _editorial.transition(wf, str(payload.get("status") or ""), actor=actor,
+                    note=str(payload.get("note") or ""))
+            elif action == "workflow_assign":
+                wf = _editorial.assign(wf, str(payload.get("assignee") or ""), actor=actor)
+            elif action == "comment_add":
+                wf = _editorial.add_comment(wf, actor, str(payload.get("text") or ""),
+                    target=str(payload.get("target") or ""))
+            else:
+                wf = _editorial.resolve_comment(wf, str(payload.get("comment_id") or ""),
+                    resolved_by=actor, resolution=str(payload.get("resolution") or ""))
+            state["workflow"] = wf; self._save_studio_state(job, state)
+            return {"workflow": wf, "summary": _editorial.workflow_summary(wf)}
+        if action in {"annotations_export","annotations_import","change_list"}:
+            if action == "annotations_export":
+                return {"text": _editorial.export_annotations(state.get("annotations") or [],
+                        format=str(payload.get("format") or "json"))}
+            if action == "annotations_import":
+                anns = _editorial.import_annotations(str(payload.get("text") or ""))
+                state["annotations"] = anns; self._save_studio_state(job, state)
+                return {"annotations": anns, "count": len(anns)}
+            return _editorial.change_summary((state.get("last_build_snapshot") or {}).get("data"),
+                self._studio_snapshot_data(job, state, need_chapters()))
+        if action in {"proofread","sanskrit_analysis","parallel_export"}:
+            verses = [v for c in need_chapters() for v in c.get("verses") or []]
+            if action == "proofread":
+                dictionary = [e.get("meaning") or e.get("term") for e in state.get("dictionary") or [] if isinstance(e, dict)]
+                return _banalysis.proofread_telugu(verses, dictionary=dictionary or None)
+            if action == "sanskrit_analysis":
+                return _banalysis.analyze_sanskrit(verses)
+            fmt = str(payload.get("format") or "markdown").lower()
+            return {"format": fmt, "text": _banalysis.export_parallel(verses, fmt, title=job.get("title") or "")}
+        if action == "front_back_save":
+            fb = _banalysis.normalize_front_back_matter(payload.get("front_back") or {})
+            state["front_back"] = fb; self._save_studio_state(job, state)
+            return {"front_back": fb,
+                    "message": "Front/back matter saved. Resume/rebuild applies stored design choices; check ISBN errors if shown."}
+        if action == "export_profile_apply":
+            profile = _banalysis.get_export_profile(str(payload.get("profile") or ""))
+            state["export_profile"] = profile.get("id") or profile.get("name")
+            print_opts = dict(state.get("print") or {})
+            if profile.get("page_size"): print_opts["page_size"] = str(profile["page_size"]).upper()
+            if profile.get("margin_mm") is not None:
+                m = profile["margin_mm"]; print_opts["margins_mm"] = {"top":m,"bottom":m,"left":m,"right":m}
+            if profile.get("bleed_mm") is not None: print_opts["bleed_mm"] = profile["bleed_mm"]
+            state["print"] = print_opts; self._save_studio_state(job, state)
+            return {"profile": profile, "print": print_opts,
+                    "message": "Export profile saved to print/design settings. Resume/rebuild to apply; Phone/Kindle are reflowable EPUB guidance, A4 book layout remains the PDF base."}
+        if action in {"image_prompt_save","image_replace_upload"}:
+            image_id = str(payload.get("image_id") or "")
+            if not re.fullmatch(r"cover|[A-Za-z0-9][A-Za-z0-9_-]{0,79}", image_id):
+                raise ValueError("Choose an image")
+            if action == "image_prompt_save":
+                prompt = str(payload.get("prompt") or "")
+                check = _banalysis.validate_image_prompt(prompt)
+                if not check.get("valid"): raise ValueError("; ".join(check.get("errors") or ["Invalid prompt"]))
+                prompts = dict(state.get("image_prompts") or {}); prompts[image_id] = prompt
+                state["image_prompts"] = prompts; self._save_studio_state(job, state)
+                return {"image_prompts": prompts, "check": check,
+                        "message": "Scene prompt saved. Regenerate this image from Downloads to use a new image; prompt is kept here for consistency."}
+            raw = str(payload.get("data_base64") or "")
+            if "," in raw and raw[:30].lower().startswith("data:"): raw = raw.split(",",1)[1]
+            try: data = _b64.b64decode(raw, validate=True)
+            except Exception: raise ValueError("Uploaded image could not be read")
+            if len(data) > 25*1024*1024: raise ValueError("Image is larger than 25 MB")
+            if not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8\xff") or data[:4]==b"RIFF"):
+                raise ValueError("Upload a PNG, JPEG or WebP image")
+            checkpoint = self._checkpoint_dir(job); (checkpoint/"images").mkdir(parents=True, exist_ok=True)
+            target = checkpoint/"images"/f"{image_id}.png"
+            tmp = target.with_suffix(".tmp"); tmp.write_bytes(data); tmp.replace(target)
+            return {"message": "Your image replaced this scene/cover image. Resume/rebuild to rebuild Word/PDF with it."}
         raise ValueError(f"Unknown Book Studio action: {action}")
 
     # -- scanned features: history/search/editor/tools --------------------
@@ -2674,6 +2817,12 @@ class JobManager:
                             f"Website fetched: {data['title']!r}, "
                             f"{len(data['blocks'])} readable block(s)",
                             stage="download", progress=9)
+                elif job.get("source_type") == "import":
+                    if not (job_dir / "website.json").exists():
+                        raise ValueError("Imported book text is missing; create the import job again")
+                    self.emit(job, "progress",
+                              "Imported EPUB/DOCX/TXT/MD/HTML text ready; starting processing",
+                              stage="download", progress=9)
                 elif uploaded_bytes is not None:
                     job["status"] = "running"
                     self.emit(job, "progress",
@@ -2710,6 +2859,8 @@ class JobManager:
                 self.emit(job, "progress",
                           "YouTube transcript ready; starting processing"
                           if job.get("source_type") == "youtube"
+                          else "Imported text ready; starting processing"
+                          if job.get("source_type") == "import"
                           else "Website text ready; starting processing"
                           if job.get("source_type") == "website"
                           else "PDF ready; starting processing",
@@ -4740,7 +4891,10 @@ class WebApp:
                         action = str(payload.get("action") or "")
                         read_actions = {"ocr_diff", "dict_export", "terminology",
                                         "compare_models", "consistency",
-                                        "incremental_plan"}
+                                        "incremental_plan", "version_diff",
+                                        "annotations_export", "change_list",
+                                        "proofread", "sanskrit_analysis",
+                                        "parallel_export"}
                         if action not in read_actions and not self.require_editor("edit"):
                             return
                         self.send_json(manager.studio_action(
@@ -4826,6 +4980,30 @@ class WebApp:
                 body = self.read_body()
                 if content_type.startswith("multipart/form-data"):
                     fields, files = parse_multipart(body, content_type)
+                    if "import_file" in files:
+                        filename, data = files["import_file"]
+                        parsed = parse_source_import(Path(filename).name, data)
+                        options = _options_from(fields)
+                        options["pages"] = None
+                        if options["sample"] and not options["max_verses"]:
+                            options["max_verses"] = 12
+                        if not options.get("title"): options["title"] = parsed.get("title") or Path(filename).stem
+                        if not options.get("source_note"):
+                            options["source_note"] = f"Imported from {filename}" + (f" by {parsed['author']}" if parsed.get("author") else "")
+                        job = manager.create_job(options, {"type": "import", "name": Path(filename).name, "title": options["title"]})
+                        blocks = []
+                        for chapter in parsed.get("chapters") or []:
+                            if chapter.get("title"): blocks.append({"kind":"heading","level":2,"text":chapter["title"]})
+                            for para in chapter.get("paragraphs") or []:
+                                blocks.append({"kind":"paragraph","level":0,"text":para})
+                        payload = {"title": parsed.get("title") or options["title"], "blocks": blocks,
+                                   "text": parsed.get("text") or "", "import_summary": import_summary(parsed)}
+                        (manager.job_dir(job["id"])/"website.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                        (manager.job_dir(job["id"])/"source-import.json").write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+                        manager.emit(job, "progress", f"Imported {filename}: {len(blocks)} block(s)", stage="download", progress=5)
+                        manager.start(job)
+                        self.send_json({"job": manager.public(job), "jobs": [manager.public(job)]}, 201)
+                        return
                     pdf_files = [files[k] for k in sorted(files)
                                  if k == "pdf" or k.startswith("pdf_")]
                     if not pdf_files:
@@ -5636,6 +5814,10 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <button type="button" data-studio-tab="index" aria-selected="false">Index &amp; volumes</button>
    <button type="button" data-studio-tab="incremental" aria-selected="false">Incremental</button>
    <button type="button" data-studio-tab="print" aria-selected="false">Print &amp; export</button>
+   <button type="button" data-studio-tab="editorial" aria-selected="false">Versions &amp; editorial</button>
+   <button type="button" data-studio-tab="analysis" aria-selected="false">Proof &amp; Sanskrit</button>
+   <button type="button" data-studio-tab="matter" aria-selected="false">Matter &amp; profiles</button>
+   <button type="button" data-studio-tab="imageprompts" aria-selected="false">Image prompts</button>
   </div>
   <div data-studio-pane="preflight">
    <div id="studioPreflight" class="muted">Load a processed book.</div>
@@ -5718,6 +5900,67 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <p data-editor-only><button type="button" id="printSave">Save print options</button></p>
    <div id="printResult" class="muted"></div>
   </div>
+  <div data-studio-pane="editorial" hidden>
+   <div id="editorialStatus" class="muted">Load a book.</div>
+   <div class="row"><label>Version label <input id="versionLabel" placeholder="Before review"></label>
+   <label>Your name <input id="editorialActor" placeholder="Editor"></label>
+   <label class="check"><input id="versionMarkBuild" type="checkbox"> Mark as last build</label></div>
+   <p data-editor-only><button type="button" id="versionSnapshot">Save version snapshot</button></p>
+   <div class="row"><div><label>Saved version</label><select id="versionSelect"></select></div>
+   <button type="button" class="secondary" id="versionDiff">Diff vs current</button></div>
+   <p data-editor-only><button type="button" id="versionRestore">Restore selected version</button></p>
+   <h3>Editorial workflow</h3>
+   <div class="row"><div><label>Status</label><select id="workflowStatus"><option>draft</option><option>review</option><option>approved</option><option>published</option></select></div>
+   <label>Assignee <input id="workflowAssignee" placeholder="Name"></label></div>
+   <p data-editor-only><button type="button" id="workflowTransition">Move status</button>
+   <button type="button" class="secondary" id="workflowAssign">Assign</button></p>
+   <div class="row"><label>Comment target <input id="commentTarget" placeholder="1.5 / chapter 2"></label>
+   <label>Comment <input id="commentText" placeholder="Please check…"></label></div>
+   <p data-editor-only><button type="button" id="commentAdd">Add comment</button></p>
+   <div id="workflowComments"></div>
+   <h3>Proof annotations &amp; change list</h3>
+   <textarea id="annotationsText" rows="5" placeholder="Annotations JSON/CSV"></textarea>
+   <p><button type="button" class="secondary" id="annotationsExport">Export annotations</button>
+   <button type="button" class="secondary" id="changeListBtn">Change list since last build</button></p>
+   <p data-editor-only><button type="button" id="annotationsImport">Import annotations</button></p>
+   <div id="editorialResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="analysis" hidden>
+   <p class="muted">Telugu proofreading (repeated words, punctuation, mixed script; spelling only against your custom dictionary), Sanskrit sandhi/metre/speaker-entity analysis, and parallel/interlinear export. Sandhi/metre hints are labelled heuristic unless from pratipadartha.</p>
+   <p><button type="button" id="proofreadBtn">Run Telugu proofreading</button>
+   <button type="button" class="secondary" id="sanskritBtn">Sanskrit analysis</button>
+   <button type="button" class="secondary" id="parallelMd">Export parallel Markdown</button>
+   <button type="button" class="secondary" id="parallelHtml">Export interlinear HTML</button></p>
+   <textarea id="parallelText" rows="6" placeholder="Parallel export appears here"></textarea>
+   <div id="analysisResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="matter" hidden>
+   <label>Dedication</label><textarea id="matterDedication" rows="2"></textarea>
+   <label>Acknowledgements</label><textarea id="matterAck" rows="2"></textarea>
+   <div class="row"><label>Copyright holder <input id="matterHolder"></label>
+   <label>Year <input id="matterYear" type="number"></label>
+   <label>Publisher <input id="matterPublisher"></label>
+   <label>ISBN <input id="matterIsbn" placeholder="978-…"></label></div>
+   <label>Colophon</label><textarea id="matterColophon" rows="2"></textarea>
+   <p data-editor-only><button type="button" id="matterSave">Save front/back matter</button></p>
+   <h3>Export profile</h3>
+   <div class="row"><div><label>Profile</label><select id="exportProfile">
+    <option value="phone">Phone</option><option value="kindle">Kindle</option>
+    <option value="print">Print</option><option value="a4">A4</option>
+    <option value="a5">A5</option><option value="large_print">Large print</option></select></div></div>
+   <p data-editor-only><button type="button" id="exportProfileApply">Apply export profile</button></p>
+   <div id="matterResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="imageprompts" hidden>
+   <p class="muted">Edit a scene prompt, check style consistency, or replace an image with your own PNG/JPEG/WebP. Regenerate from Downloads for a new generated image.</p>
+   <div id="imagePromptConsistency" class="muted"></div>
+   <div class="row"><label>Image id <input id="imagePromptId" placeholder="cover or verse id"></label></div>
+   <label>Scene prompt</label><textarea id="imagePromptText" rows="4"></textarea>
+   <p data-editor-only><button type="button" id="imagePromptSave">Save scene prompt</button></p>
+   <label>Replace with your own image</label><input id="imageReplaceFile" type="file" accept="image/png,image/jpeg,image/webp">
+   <p data-editor-only><button type="button" id="imageReplaceBtn">Upload replacement image</button></p>
+   <div id="imagePromptResult" class="muted"></div>
+  </div>
  </div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
@@ -5727,11 +5970,15 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></span><span class="srctitle">PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
   <button id="tabUrl"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></span><span class="srctitle">PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
   <button id="tabYoutube"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="4"/><path d="m10 9.5 5 2.5-5 2.5z"/></svg></span><span class="srctitle">YouTube URL</span><span class="srcdesc">Video/playlist audio → local transcript → Telugu book</span></button>
+  <button id="tabImport"><span class="srctitle">EPUB / DOCX / text</span><span class="srcdesc">EPUB, Word, TXT, Markdown or HTML book file</span></button>
   <button id="tabWebsite"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span><span class="srctitle">Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
   <div id="localPane"><label>PDF from this computer</label><p class="helptext">Scanned or digital PDF. Large books are fine.</p>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
   <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label><p class="helptext">Use this for a PDF link — not a normal webpage. For a webpage, choose Webpage above.</p>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
+  <div id="importPane" hidden><label>EPUB / DOCX / TXT / Markdown / HTML file</label>
+   <p class="helptext">Chapters/headings and paragraphs are imported locally into a book job. Choose Source language Auto/English/Hindi/Sanskrit/Telugu; pages are ignored, Sample = first 12 paragraphs.</p>
+   <input id="importFile" type="file" accept=".epub,.docx,.txt,.md,.markdown,.html,.htm"></div>
   <div id="websitePane" hidden><label>Public website / article URL</label>
    <input id="websiteUrl" placeholder="https://example.com/article">
    <label class="check"><input id="websiteCrawl" data-scope="new" data-option="website_crawl" type="checkbox"> <b>Multi-chapter website book</b> — follow same-site chapter links (index/sidebar/next chapter) into one book</label>
@@ -6324,10 +6571,10 @@ window.regenerateBhavam=async target=>{if(!selected){alert('Select a processed j
 async function stopImages(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/stop`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}renderJob(d.job);showView('log')}
 let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
-$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');
-function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';
-$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');
-if((m==='website'||m==='youtube')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
+$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');$('tabImport').onclick=()=>setMode('import');
+function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';$('importPane').hidden=m!=='import';
+$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');$('tabImport').classList.toggle('active',m==='import');
+if((m==='website'||m==='youtube'||m==='import')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
 function openYoutubeInstall(){showView('settings');$('healthDetails').open=true;setTimeout(()=>{const b=$('installYoutubeTools');if(b){b.scrollIntoView({behavior:'smooth',block:'center'});if(!b.disabled)b.focus()}},80)}
 window.openYoutubeInstall=openYoutubeInstall;
 function renderYoutubeInstall(state){
@@ -6527,7 +6774,7 @@ $('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
-function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):($('websiteUrl').value.trim()||'paste a webpage link');
+function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):mode==='import'?($('importFile').files[0]?$('importFile').files[0].name:'choose an EPUB/DOCX/text file'):($('websiteUrl').value.trim()||'paste a webpage link');
 const lang=($('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language);
 const scope=o.sample?(mode==='youtube'?`sample first ${o.youtube_sample_minutes} minutes`:'sample first'):(mode==='website'?'webpage paragraphs':mode==='youtube'?'full video/playlist':'pages '+(o.pages||'full book'));
 const yt=mode==='youtube'?` · transcription ${esc(o.youtube_transcription_model)}${o.youtube_use_captions?' · captions fast path':' · audio transcription'}`:'';
@@ -6540,14 +6787,15 @@ if(mode==='local'&&!$('pdfFile').files[0])return fail('Step 1: choose a PDF file
 if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / archive.org link, or choose Webpage for a normal webpage.');
 if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
 if(mode==='youtube'&&!$('youtubeUrl').value.trim())return fail('Step 1: paste the YouTube video or playlist link.');
-if(mode!=='youtube'&&mode!=='website'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
+if(mode==='import'&&!$('importFile').files[0])return fail('Step 1: choose an EPUB, DOCX, TXT, Markdown or HTML file.');
+if(mode!=='youtube'&&mode!=='website'&&mode!=='import'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
 if(!o.model)return fail('Step 3: no local model is installed/selected. Open Settings & Access → Setup status.');
 $('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
 if(mode==='url'||mode==='website'||mode==='youtube'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({...o,conversion_mode:'book',source_type:mode,url:mode==='website'?$('websiteUrl').value:mode==='youtube'?$('youtubeUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
 if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);toast('Book started — watch Progress');showView('log')}).catch(e=>alert(e.message)).finally(()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book'});return}
-const file=$('pdfFile').files[0];
-o.conversion_mode='book';const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
+const file=mode==='import'?$('importFile').files[0]:$('pdfFile').files[0];
+o.conversion_mode='book';const fd=new FormData();fd.append(mode==='import'?'import_file':'pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 `Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
@@ -6994,6 +7242,15 @@ function renderStudio(){const d=studioData;if(!d)return;$('studioStatus').textCo
   <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_regenerate')">Mark regenerate</button></div>`).join(''):'No images yet. Regenerate from Downloads.';
  $('studioIndex').innerHTML='<h3>Index</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.index,null,1).slice(0,4000))+'</pre><h3>Bibliography</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.bibliography,null,1).slice(0,2000))+'</pre><h3>Footnotes from notes</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.footnotes,null,1).slice(0,2000))+'</pre><h3>Multi-volume split</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.volumes,null,1).slice(0,2000))+'</pre>';
  $('printResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify({print:d.print,pdf_metadata:d.pdf_metadata,accessibility:d.accessibility},null,1).slice(0,4000))+'</pre>';
+ const ed=d.editorial||{},wf=ed.workflow||{};
+ $('editorialStatus').innerHTML='<b>Status:</b> '+esc(wf.status||'draft')+' · assignee '+esc(wf.assignee||'—')+' · open comments '+esc(((ed.summary||{}).comments||{}).open??0)+' · versions '+esc((ed.versions||[]).length);
+ $('versionSelect').innerHTML=(ed.versions||[]).map(v=>`<option value="${esc(v.id)}">${esc(v.label)} · ${esc(v.created_at||'')}</option>`).join('')||'<option value="">No versions yet</option>';
+ $('workflowComments').innerHTML=((wf.comments||[]).map(c=>`<div class="prod-result"><b>${esc(c.author||'')}</b> ${esc(c.target||'')} · ${esc(c.status)}<br>${esc(c.text)} ${c.status==='open'?`<button type="button" class="secondary" onclick="resolveComment('${esc(c.id)}')">Resolve</button>`:''}</div>`).join('')||'No comments.');
+ const fb=d.front_back||{},sec=fb.sections||{};
+ const secText=k=>{const v=sec[k];return typeof v==='string'?v:(v&&v.text)||''};
+ $('matterDedication').value=secText('dedication');$('matterAck').value=secText('acknowledgements');$('matterColophon').value=secText('colophon');
+ if(d.export_profile)$('exportProfile').value=d.export_profile;
+ $('imagePromptConsistency').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.image_prompt_consistency,null,1).slice(0,3000))+'</pre>';
  if(d.preferred_model)$('preferredModel').value=d.preferred_model;}
 window.studioImage=async(id,action)=>{try{const r=await studioAction(action,{image_id:id});toast(r.message||'Saved');loadStudio()}catch(e){alert(e.message)}};
 document.querySelectorAll('[data-studio-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-studio-tab]').forEach(x=>x.setAttribute('aria-selected',x===b));document.querySelectorAll('[data-studio-pane]').forEach(p=>p.hidden=p.dataset.studioPane!==b.dataset.studioTab)});
@@ -7019,6 +7276,27 @@ $('incPlan').onclick=async()=>{try{const r=await studioAction('incremental_plan'
 $('incReprocess').onclick=async()=>{if(!confirm('Reprocess only this verse range? Other checkpoints are reused.'))return;try{const r=await studioAction('reprocess_range',{chapter:+$('incChapter').value,start:+$('incStart').value,end:+$('incEnd').value});toast(r.message);showView('log')}catch(e){alert(e.message)}};
 $('printSave').onclick=async()=>{try{const m=+$('printMargin').value;const r=await studioAction('print_save',{print:{page_size:$('printSize').value,margins_mm:{top:m,bottom:m,left:m,right:m},bleed_mm:+$('printBleed').value,grayscale:$('printGray').checked}});
  $('printResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1))+'</pre>';toast('Print options saved — Resume/rebuild to apply')}catch(e){alert(e.message)}};
+
+window.resolveComment=async id=>{try{await studioAction('comment_resolve',{comment_id:id,actor:$('editorialActor').value});loadStudio()}catch(e){alert(e.message)}};
+const showEd=r=>{$('editorialResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,6000))+'</pre>'};
+$('versionSnapshot').onclick=async()=>{try{showEd(await studioAction('version_snapshot',{label:$('versionLabel').value,actor:$('editorialActor').value,mark_build:$('versionMarkBuild').checked}));loadStudio()}catch(e){alert(e.message)}};
+$('versionDiff').onclick=async()=>{try{showEd(await studioAction('version_diff',{version_id:$('versionSelect').value}))}catch(e){alert(e.message)}};
+$('versionRestore').onclick=async()=>{if(!confirm('Restore this version? Resume/rebuild afterwards.'))return;try{const r=await studioAction('version_restore',{version_id:$('versionSelect').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('workflowTransition').onclick=async()=>{try{showEd(await studioAction('workflow_transition',{status:$('workflowStatus').value,actor:$('editorialActor').value}));loadStudio()}catch(e){alert(e.message)}};
+$('workflowAssign').onclick=async()=>{try{await studioAction('workflow_assign',{assignee:$('workflowAssignee').value,actor:$('editorialActor').value});loadStudio()}catch(e){alert(e.message)}};
+$('commentAdd').onclick=async()=>{try{await studioAction('comment_add',{target:$('commentTarget').value,text:$('commentText').value,actor:$('editorialActor').value});loadStudio()}catch(e){alert(e.message)}};
+$('annotationsExport').onclick=async()=>{try{const r=await studioAction('annotations_export',{format:'json'});$('annotationsText').value=r.text||''}catch(e){alert(e.message)}};
+$('annotationsImport').onclick=async()=>{try{showEd(await studioAction('annotations_import',{text:$('annotationsText').value}));loadStudio()}catch(e){alert(e.message)}};
+$('changeListBtn').onclick=async()=>{try{showEd(await studioAction('change_list'))}catch(e){alert(e.message)}};
+const showAn=r=>{$('analysisResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,8000))+'</pre>'};
+$('proofreadBtn').onclick=async()=>{try{showAn(await studioAction('proofread'))}catch(e){alert(e.message)}};
+$('sanskritBtn').onclick=async()=>{try{showAn(await studioAction('sanskrit_analysis'))}catch(e){alert(e.message)}};
+$('parallelMd').onclick=async()=>{try{const r=await studioAction('parallel_export',{format:'markdown'});$('parallelText').value=r.text||''}catch(e){alert(e.message)}};
+$('parallelHtml').onclick=async()=>{try{const r=await studioAction('parallel_export',{format:'html'});$('parallelText').value=r.text||''}catch(e){alert(e.message)}};
+$('matterSave').onclick=async()=>{try{const r=await studioAction('front_back_save',{front_back:{dedication:$('matterDedication').value,acknowledgements:$('matterAck').value,colophon:$('matterColophon').value,copyright_holder:$('matterHolder').value,copyright_year:$('matterYear').value?+$('matterYear').value:null,publisher:$('matterPublisher').value,isbn:$('matterIsbn').value}});$('matterResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>';toast(r.message)}catch(e){alert(e.message)}};
+$('exportProfileApply').onclick=async()=>{try{const r=await studioAction('export_profile_apply',{profile:$('exportProfile').value});$('matterResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>';toast(r.message)}catch(e){alert(e.message)}};
+$('imagePromptSave').onclick=async()=>{try{const r=await studioAction('image_prompt_save',{image_id:$('imagePromptId').value,prompt:$('imagePromptText').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('imageReplaceBtn').onclick=async()=>{const f=$('imageReplaceFile').files[0];if(!f){alert('Choose an image file');return}try{const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));const r=await studioAction('image_replace_upload',{image_id:$('imagePromptId').value,data_base64:btoa(bin)});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
 
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();

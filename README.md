@@ -791,7 +791,7 @@ on-demand from the UI (no background daemon while the app is closed);
 quality re-run queues whole affected books (existing selective
 flagged-verse re-run), not individual verses.
 
-## Book Studio — creation & processing (build 2026-12-09.5-book-studio)
+## Book Studio — creation & processing (build 2026-12-09.6-book-studio-2)
 
 New sidebar **Book Studio** page for a processed book, tabs:
 
@@ -833,3 +833,25 @@ code; localhost is admin. Limitations: model A/B scoring is mechanical;
 accepted OCR edits are saved in Book Studio and do not silently rewrite
 checkpoints (use Review/Resume to rebuild); grayscale/bleed are saved
 print options, not a press-ready CMYK conversion.
+
+### Next creation/processing pack (build 2026-12-09.6-book-studio-2)
+
+- **New Book → EPUB / DOCX / text**: import EPUB, DOCX, TXT, Markdown or
+  HTML locally; headings become chapters, paragraphs become book units
+  (same processing/checkpoints as webpage books).
+- **Book Studio → Versions & editorial**: version snapshots of fields/
+  design/print/metadata/front-back matter, diff, restore (fields via
+  review overrides; Resume/rebuild to apply), draft/review/approved/
+  published workflow, assignments, comments with resolution, proof
+  annotations JSON/CSV import/export, change list since last build.
+- **Proof & Sanskrit**: Telugu proofreading report, sandhi split view
+  (pratipadartha-based or labelled heuristic), metre/akshara counts,
+  speaker/entity index, parallel/interlinear Markdown/HTML export.
+- **Matter & profiles**: dedication, acknowledgements, copyright/ISBN
+  metadata, colophon; Phone/Kindle/Print/A4/A5/large-print export
+  profiles saved to print/design settings (Phone/Kindle = reflowable
+  EPUB guidance; PDF base layout remains A4).
+- **Image prompts**: per-scene prompt editor, style-consistency check,
+  replace cover/scene with your own PNG/JPEG/WebP image.
+
+Viewer can read/proof/analyse/export; edits need editor code.
