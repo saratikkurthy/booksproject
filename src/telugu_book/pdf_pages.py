@@ -423,11 +423,20 @@ def parse_tsv_lines(tsv: str) -> list[dict]:
         line = by_key.get(key)
         if line is None:
             line = {"text": text, "x": left, "y": top,
-                    "w": width, "h": height}
+                    "w": width, "h": height, "confidence": conf,
+                    "words": [{"text": text, "x": left, "y": top,
+                               "w": width, "h": height,
+                               "confidence": conf}]}
             by_key[key] = line
             lines.append(line)
         else:
             line["text"] += " " + text
+            line.setdefault("words", []).append(
+                {"text": text, "x": left, "y": top, "w": width,
+                 "h": height, "confidence": conf})
+            words = line["words"]
+            line["confidence"] = round(
+                sum(w["confidence"] for w in words) / len(words), 1)
             right = max(line["x"] + line["w"], left + width)
             bottom = max(line["y"] + line["h"], top + height)
             line["x"] = min(line["x"], left)

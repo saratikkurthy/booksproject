@@ -26,6 +26,7 @@ DEFAULT_OCR_LANGS = {
 # Scanned PDF -> Text PDF page: OCR language choices (label -> the
 # Tesseract language pack string).  Telugu is the default.
 SCANNED_OCR_LANGUAGES = {
+    "auto": "tel+hin+eng",
     "telugu": "tel",
     "english": "eng",
     "hindi": "hin",
@@ -37,7 +38,8 @@ SCANNED_OCR_LANGUAGES = {
 # rest are opt-in.  Plain-text PDF is deliberately NOT a default: it
 # reflows the text and loses the original look.
 SCANNED_OUTPUTS = ("searchable", "txt", "docx", "epub", "plain_pdf",
-                   "page_images")
+                   "page_images", "markdown", "html", "audio",
+                   "chapters")
 DEFAULT_SCANNED_OUTPUTS = ("searchable", "txt")
 
 
@@ -174,6 +176,18 @@ class Config:
     # Outputs to generate for a scanned conversion; searchable is
     # always included (see normalize_scanned_outputs).
     scanned_outputs: tuple[str, ...] = DEFAULT_SCANNED_OUTPUTS
+    # Optional scanned-conversion enhancements (all off/default-safe;
+    # the simple searchable PDF + TXT flow is unchanged).
+    scanned_remove_blank: bool = False
+    scanned_remove_duplicates: bool = False
+    scanned_crop_margins: bool = False
+    scanned_deskew: bool = True
+    scanned_cleanup: str = "none"  # none | enhance | bw
+    scanned_remove_header_footer: bool = False
+    scanned_spellcheck: bool = False
+    scanned_preserve_tables: bool = False
+    scanned_rename_by_title: bool = False
+    scanned_bookmarks: bool = True
 
     ocr: bool = True
     # Ignore a digital text layer and OCR the rendered page instead.
@@ -362,6 +376,11 @@ class Config:
                 + ", ".join(SCANNED_OCR_LANGUAGES))
         self.scanned_outputs = normalize_scanned_outputs(
             self.scanned_outputs)
+        self.scanned_cleanup = (
+            self.scanned_cleanup or "none").strip().lower()
+        if self.scanned_cleanup not in {"none", "enhance", "bw"}:
+            raise ValueError(
+                "Scanned cleanup must be none, enhance or bw")
         if self.is_telugu_text:
             if self.is_website or self.is_youtube:
                 raise ValueError(

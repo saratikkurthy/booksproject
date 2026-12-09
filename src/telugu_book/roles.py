@@ -56,7 +56,7 @@ _VIEWER_ACTIONS = frozenset({
 })
 _EDITOR_ACTIONS = _VIEWER_ACTIONS | frozenset({
     "create", "upload", "start", "resume", "stop", "delete",
-    "regenerate", "edit", "settings", "queue", "notes-write",
+    "regenerate", "edit", "settings", "queue", "notes-write", "download-history",
 })
 _ADMIN_ACTIONS = _EDITOR_ACTIONS | frozenset({
     "manage-codes", "install-tools"})

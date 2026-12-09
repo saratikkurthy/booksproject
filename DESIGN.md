@@ -247,3 +247,6 @@ size cards, first-page preview and recent conversions.
 Missing/failed searchable PDF shows an error + Resume button.
 No translation,
 pratipadartha, introduction or images; unreadable pages marked.
+
+
+Scanned-book selection: the Scanned PDF page starts with an **Already scanned books** library — searchable/filterable/sortable cards with first-page thumbnails, date/pages/size/status, one-click Select/Open, Download searchable PDF, Resume and Edit text; the last selected scanned book is remembered.

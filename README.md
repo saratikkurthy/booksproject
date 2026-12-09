@@ -709,3 +709,9 @@ unreadable pages are marked honestly, never invented. Review/Search/
 Chat work over the extracted text; edit text in Review and Resume to
 rebuild. OCR quality depends on scan quality and the tel language
 data — verify against the source before publication.
+
+## Scanned PDF all-features (build 2026-12-09.1)
+Default remains **Scanned PDF → Text PDF**: searchable same-look smaller PDF + TXT. Optional: select multiple PDFs or **Choose folder of PDFs (batch)** (queued one at a time); OCR language **Auto-detect**; Advanced cleanup/detection (blank/duplicate removal, crop margins, deskew preview, header/footer/watermark repeated-line removal, enhance faded/B/W, spell-check report, tables/columns in Markdown, rename by title, bookmarks/PDF outline); outputs Markdown/HTML/audio ZIP/chapter ZIP; Vision-model OCR checkbox. Tabs below conversion: **Side-by-side editor** (confidence colours, click word to correct, then Resume selected job), **PDF tools** (compress/split/merge/extract pages/images), **Search & history** (search converted books; editor/admin download history). Family access remains private Tailscale + role codes; no public sharing links. Limitations: heuristics can misdetect headings/duplicates/tables; watermark removal is repeated-text based, not image inpainting; audio needs a local Telugu TTS voice; vision OCR has no word confidence and digital-text pages may bypass it unless Force OCR is used in book mode settings.
+
+
+Scanned-book selection: the Scanned PDF page starts with an **Already scanned books** library — searchable/filterable/sortable cards with first-page thumbnails, date/pages/size/status, one-click Select/Open, Download searchable PDF, Resume and Edit text; the last selected scanned book is remembered.

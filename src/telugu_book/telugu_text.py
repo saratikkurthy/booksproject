@@ -43,8 +43,12 @@ _SCRIPT_RES = {
 
 def script_letter_count(text: str, language: str = "telugu") -> int:
     """Letters in the OCR language's script (readability gate)."""
-    pattern = _SCRIPT_RES.get((language or "telugu").strip().lower(),
-                              _TELUGU_RE)
+    lang = (language or "telugu").strip().lower()
+    if lang == "auto":
+        return sum(len(p.findall(text or ""))
+                   for p in {_SCRIPT_RES[k] for k in
+                             ("telugu", "hindi", "english")})
+    pattern = _SCRIPT_RES.get(lang, _TELUGU_RE)
     return len(pattern.findall(text or ""))
 
 
@@ -300,7 +304,9 @@ def _is_near_grayscale(image) -> bool:
 def build_searchable_pdf(input_pdf: Path, pages: list[dict],
                          output_path: Path, quality: str = "balanced",
                          target_bytes: int | None = None,
-                         log=None) -> dict:
+                         log=None, cleanup: str = "none",
+                         crop_margins: bool = False,
+                         deskew: bool = True) -> dict:
     """Same-look searchable PDF: compressed page images + invisible
     line-positioned Telugu text.
 
@@ -348,6 +354,25 @@ def build_searchable_pdf(input_pdf: Path, pages: list[dict],
                         matrix=fitz.Matrix(zoom, zoom), alpha=False)
                     image = Image.frombytes(
                         "RGB", (pix.width, pix.height), pix.samples)
+                    # Optional cleanup changes the look only when the
+                    # user selected it; default preserves same look.
+                    try:
+                        from .scanned_features import cleanup_page_image
+                        if cleanup != "none" or crop_margins:
+                            image = cleanup_page_image(
+                                image, enhance=cleanup == "enhance",
+                                binarize=cleanup == "bw",
+                                crop=crop_margins, deskew=False)
+                            image = image.resize(
+                                (pix.width, pix.height))
+                    except Exception:
+                        if cleanup == "bw":
+                            image = image.convert("L").point(
+                                lambda v: 255 if v > 180 else 0).convert("RGB")
+                        elif cleanup == "enhance":
+                            from PIL import ImageEnhance, ImageOps
+                            image = ImageEnhance.Contrast(
+                                ImageOps.autocontrast(image)).enhance(1.25)
                     if _is_near_grayscale(image):
                         image = image.convert("L")
                         gray_pages += 1

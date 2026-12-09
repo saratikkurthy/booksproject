@@ -31,7 +31,7 @@ class UiTests(unittest.TestCase):
                       "Balanced (recommended)", "outSearchable",
                       "outTxt", "outDocx", "outEpub", "outPlainPdf",
                       "outPageImages", "scannedRecent",
-                      "Recent conversions"):
+                      "Already scanned books"):
             self.assertIn(text, page)
         # Searchable always on (disabled), TXT default on; the rest
         # opt-in unchecked -- plain-text PDF must not return as a

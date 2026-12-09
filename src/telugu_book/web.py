@@ -529,6 +529,16 @@ def _default_web_options() -> dict:
         "scanned_pdf_quality": cfg.scanned_pdf_quality,
         "scanned_ocr_language": cfg.scanned_ocr_language,
         "scanned_outputs": list(cfg.scanned_outputs),
+        "scanned_cleanup": cfg.scanned_cleanup,
+        "scanned_remove_blank": cfg.scanned_remove_blank,
+        "scanned_remove_duplicates": cfg.scanned_remove_duplicates,
+        "scanned_crop_margins": cfg.scanned_crop_margins,
+        "scanned_deskew": cfg.scanned_deskew,
+        "scanned_remove_header_footer": cfg.scanned_remove_header_footer,
+        "scanned_spellcheck": cfg.scanned_spellcheck,
+        "scanned_preserve_tables": cfg.scanned_preserve_tables,
+        "scanned_rename_by_title": cfg.scanned_rename_by_title,
+        "scanned_bookmarks": cfg.scanned_bookmarks,
         "model": None,  # filled from installed Ollama models
         "correction_model": None,
         "review_model": None,
@@ -677,6 +687,18 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             "Scanned OCR language", set(SCANNED_OCR_LANGUAGES)),
         "scanned_outputs": list(normalize_scanned_outputs(
             merged.get("scanned_outputs"))),
+        "scanned_cleanup": _choice_from(
+            merged.get("scanned_cleanup") or "none",
+            "Scanned cleanup", {"none", "enhance", "bw"}),
+        "scanned_remove_blank": _bool_from(merged.get("scanned_remove_blank", False), "scanned_remove_blank"),
+        "scanned_remove_duplicates": _bool_from(merged.get("scanned_remove_duplicates", False), "scanned_remove_duplicates"),
+        "scanned_crop_margins": _bool_from(merged.get("scanned_crop_margins", False), "scanned_crop_margins"),
+        "scanned_deskew": _bool_from(merged.get("scanned_deskew", False), "scanned_deskew"),
+        "scanned_remove_header_footer": _bool_from(merged.get("scanned_remove_header_footer", False), "scanned_remove_header_footer"),
+        "scanned_spellcheck": _bool_from(merged.get("scanned_spellcheck", False), "scanned_spellcheck"),
+        "scanned_preserve_tables": _bool_from(merged.get("scanned_preserve_tables", False), "scanned_preserve_tables"),
+        "scanned_rename_by_title": _bool_from(merged.get("scanned_rename_by_title", False), "scanned_rename_by_title"),
+        "scanned_bookmarks": _bool_from(merged.get("scanned_bookmarks", False), "scanned_bookmarks"),
         "model": _model_from(merged["model"], "Local model")
                  or default_model(),
         "correction_model": _model_from(
@@ -811,6 +833,16 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         scanned_pdf_quality=options["scanned_pdf_quality"],
         scanned_ocr_language=options["scanned_ocr_language"],
         scanned_outputs=tuple(options["scanned_outputs"]),
+        scanned_cleanup=options["scanned_cleanup"],
+        scanned_remove_blank=options["scanned_remove_blank"],
+        scanned_remove_duplicates=options["scanned_remove_duplicates"],
+        scanned_crop_margins=options["scanned_crop_margins"],
+        scanned_deskew=options["scanned_deskew"],
+        scanned_remove_header_footer=options["scanned_remove_header_footer"],
+        scanned_spellcheck=options["scanned_spellcheck"],
+        scanned_preserve_tables=options["scanned_preserve_tables"],
+        scanned_rename_by_title=options["scanned_rename_by_title"],
+        scanned_bookmarks=options["scanned_bookmarks"],
         ocr_langs=options["ocr_langs"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
@@ -880,6 +912,16 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         scanned_pdf_quality=options["scanned_pdf_quality"],
         scanned_ocr_language=options["scanned_ocr_language"],
         scanned_outputs=tuple(options["scanned_outputs"]),
+        scanned_cleanup=options["scanned_cleanup"],
+        scanned_remove_blank=options["scanned_remove_blank"],
+        scanned_remove_duplicates=options["scanned_remove_duplicates"],
+        scanned_crop_margins=options["scanned_crop_margins"],
+        scanned_deskew=options["scanned_deskew"],
+        scanned_remove_header_footer=options["scanned_remove_header_footer"],
+        scanned_spellcheck=options["scanned_spellcheck"],
+        scanned_preserve_tables=options["scanned_preserve_tables"],
+        scanned_rename_by_title=options["scanned_rename_by_title"],
+        scanned_bookmarks=options["scanned_bookmarks"],
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
@@ -1002,6 +1044,12 @@ class JobManager:
         out["chat_messages"] = len(job.get("chat", []))
         out["downloads"] = self._downloads(job)
         out["file_sizes"] = self._file_sizes(job)
+        out["scanned_thumbnail_url"] = (
+            f"/api/jobs/{job['id']}/scanned-thumbnail"
+            if (job.get("options") or {}).get("conversion_mode")
+            == "telugu-text"
+            and (self.job_dir(job["id"]) / "input.pdf").is_file()
+            else "")
         out["queue_position"] = self.job_queue.position(job["id"])
         out["queued"] = job["id"] in self.job_queue.queued_ids()
         return out
@@ -1152,7 +1200,22 @@ class JobManager:
                     "not same look)", f"{name}-plain-text.pdf", False),
                 "page_images": ("Page images (ZIP, optional)",
                                 f"{name}-page-images.zip", False),
+                "markdown": ("Markdown (optional)", f"{name}.md", False),
+                "html": ("HTML (optional)", f"{name}.html", False),
+                "audio": ("Audio narration (ZIP, optional)",
+                          f"{name}-audio.zip", False),
+                "chapters": ("Chapter-wise files (ZIP, optional)",
+                             f"{name}-chapters.zip", False),
             }
+            if (job.get("options") or {}).get(
+                    "scanned_rename_by_title") and output.is_dir():
+                renamed = sorted(
+                    output.glob("*-searchable-scan.pdf"),
+                    key=lambda x: x.stat().st_mtime, reverse=True)
+                if renamed:
+                    all_candidates["searchable"] = (
+                        all_candidates["searchable"][0],
+                        renamed[0].name, True)
             candidates = [all_candidates[key] for key in selected]
             if self._searchable_is_stale(job):
                 candidates = candidates[1:]
@@ -1362,6 +1425,136 @@ class JobManager:
                 pass
         return chapters, verses, (str(cover) if cover.exists() else ""), introduction
 
+    # -- scanned features: history/search/editor/tools --------------------
+    def record_download(self, job, name, role):
+        try:
+            path = self.data_dir / "download-history.jsonl"
+            entry = {"time": _now(), "role": role or "viewer",
+                     "job_id": job.get("id"), "title": job.get("title"),
+                     "file": name}
+            with self._lock:
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def download_history(self, limit=100):
+        path = self.data_dir / "download-history.jsonl"
+        if not path.exists():
+            return []
+        out = []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return list(reversed(out))
+
+    def scanned_search(self, query):
+        query = (query or "").strip()
+        if not query:
+            return []
+        results = []
+        for job in self.jobs.values():
+            if (job.get("options") or {}).get("conversion_mode") != "telugu-text":
+                continue
+            try:
+                chapters, verses, _c, _i = self.load_book(job)
+            except Exception:
+                continue
+            for verse in verses:
+                text = verse.translation or verse.source_text or ""
+                pos = text.lower().find(query.lower())
+                if pos >= 0:
+                    results.append({
+                        "job_id": job["id"], "title": job.get("title"),
+                        "page": verse.source_page,
+                        "snippet": text[max(0, pos-60):pos+120]})
+                    if len(results) >= 100:
+                        return results
+        return results
+
+    def scanned_thumbnail(self, job) -> bytes:
+        """Cached first-page JPEG thumbnail for scanned-book cards."""
+        job_dir = self.job_dir(job["id"])
+        source = job_dir / "input.pdf"
+        if not source.is_file():
+            raise ValueError("Scanned PDF is not available")
+        cache = job_dir / "scanned-thumbnail.jpg"
+        if cache.is_file() and cache.stat().st_mtime >= source.stat().st_mtime:
+            return cache.read_bytes()
+        import io
+        from .pdf_pages import render_page
+        image = render_page(source, 1, 72).convert("RGB")
+        image.thumbnail((240, 320))
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=72)
+        data = buf.getvalue()
+        try:
+            cache.write_bytes(data)
+        except OSError:
+            pass
+        return data
+
+    def scanned_page(self, job, page_no):
+        import base64, io
+        from .pdf_pages import render_page
+        job_dir = self.job_dir(job["id"])
+        checkpoint = self._checkpoint_dir(job)
+        lines = []
+        boxes = checkpoint / f"page-{page_no:04d}.boxes.json"
+        if boxes.exists():
+            try:
+                lines = json.loads(boxes.read_text(encoding="utf-8")).get("lines") or []
+            except Exception:
+                lines = []
+        text = ""
+        try:
+            _ch, verses, _c, _i = self.load_book(job)
+            text = "\n\n".join(v.translation or v.source_text for v in verses
+                               if v.source_page == page_no)
+        except Exception:
+            pass
+        if not lines and text:
+            lines = [{"text": line, "confidence": None,
+                      "words": [{"text": w, "confidence": None}
+                                for w in line.split()]}
+                     for line in text.splitlines() if line.strip()]
+        spell = []
+        try:
+            from .scanned_features import check_telugu_spelling
+            spell = check_telugu_spelling(text)
+        except Exception:
+            spell = []
+        image = render_page(job_dir / "input.pdf", page_no, 150).convert("RGB")
+        buf = io.BytesIO(); image.save(buf, format="JPEG", quality=80)
+        return {"page": page_no, "text": text, "lines": lines,
+                "spellcheck": spell,
+                "image": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}
+
+    def scanned_correct(self, job, page_no, old, new):
+        if not old or not new:
+            raise ValueError("Word correction needs old and new text")
+        _ch, verses, _c, _i = self.load_book(job)
+        changed = 0
+        for verse in verses:
+            if verse.source_page != page_no:
+                continue
+            text = verse.translation or verse.source_text or ""
+            if old in text:
+                edited = text.replace(old, new, 1)
+                overrides = load_review_overrides(self.job_dir(job["id"]))
+                prior = overrides.get(verse.id) or {}
+                save_review_override(self.job_dir(job["id"]), verse.id,
+                                     {**prior, "translation": edited,
+                                      "source_text": verse.source_text,
+                                      "reviewed": True})
+                changed += 1
+                break
+        if not changed:
+            raise ValueError("Word not found on that page")
+        return {"saved": True, "changed": changed}
+
     def search(self, job: dict, query: str) -> list[dict]:
         chapters, verses, _cover, _intro = self.load_book(job)
         notes = NotesStore(self.job_dir(job["id"])).list_notes()
@@ -1451,6 +1644,8 @@ class JobManager:
                         source_language=(job.get("options") or {}).get(
                             "source_language") or "sanskrit",
                         prose=(job.get("source_type") == "youtube"
+                               or (job.get("options") or {}).get(
+                                   "conversion_mode") == "telugu-text"
                                or (job.get("options") or {}).get(
                                    "source_language")
                                in {"hindi", "english"}))
@@ -2736,6 +2931,43 @@ class WebApp:
                         models = available_models(url)
                         self.send_json({"models": models,
                                         "default_model": default_model(models)})
+                    elif path == "/api/download-history":
+                        if not role_can(self.role or "", "download-history"):
+                            self.send_json({"error": "Editor/admin only"}, 403)
+                        else:
+                            self.send_json({"history": manager.download_history()})
+                    elif path == "/api/scanned-search":
+                        q = (urllib.parse.parse_qs(parsed.query).get("q") or [""])[0]
+                        self.send_json({"results": manager.scanned_search(q)})
+                    elif match := re.fullmatch(r"/api/tools/([a-f0-9]{12})/([^/]+)", path):
+                        tool_dir = (manager.data_dir / "tools" / match.group(1)).resolve()
+                        tool_path = (tool_dir / Path(urllib.parse.unquote(match.group(2))).name).resolve()
+                        if tool_dir not in tool_path.parents or not tool_path.is_file():
+                            self.send_json({"error": "File not available"}, 404)
+                        else:
+                            body = tool_path.read_bytes()
+                            self.send_response(200)
+                            self.send_header("Content-Type", mimetypes.guess_type(tool_path.name)[0] or "application/octet-stream")
+                            self.send_header("Content-Disposition", f'attachment; filename="{tool_path.name}"')
+                            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-thumbnail", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            try:
+                                body = manager.scanned_thumbnail(job)
+                            except Exception:
+                                self.send_json({"error": "Thumbnail not available"}, 404)
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "image/jpeg")
+                                self.send_header("Cache-Control", "private, max-age=86400")
+                                self.send_header("Content-Length", str(len(body)))
+                                self.end_headers(); self.wfile.write(body)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-page", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            page = int((urllib.parse.parse_qs(parsed.query).get("page") or ["1"])[0])
+                            self.send_json(manager.scanned_page(job, page))
                     elif path == "/api/jobs":
                         jobs = sorted(manager.jobs.values(),
                                       key=lambda j: j["created_at"], reverse=True)
@@ -2876,6 +3108,7 @@ class WebApp:
                 path = (job_dir / name if name in {"input.pdf", "source.html"}
                         else job_dir / "output" / name)
                 body = path.read_bytes()
+                manager.record_download(job, name, self.role)
                 self.send_response(200)
                 self.send_header(
                     "Content-Type",
@@ -3184,6 +3417,94 @@ class WebApp:
                                 self.send_json({"deleted": deleted})
                             else:
                                 raise ValueError("Unknown notes action")
+                    elif path in {"/api/scanned-tools", "/api/scanned-preview"}:
+                        if not self.require_role("create"):
+                            return
+                        content_type = self.headers.get("Content-Type", "")
+                        fields, files = parse_multipart(self.read_body(), content_type)
+                        pdf_files = [(k, files[k]) for k in sorted(files) if k == "pdf" or k.startswith("pdf_")]
+                        if not pdf_files:
+                            raise ValueError("Choose PDF file(s) first")
+                        for _k, (_fn, data) in pdf_files:
+                            if not data.startswith(b"%PDF-"):
+                                raise ValueError("Selected file is not a PDF")
+                        if path == "/api/scanned-preview":
+                            import base64 as _b64, io as _io, tempfile as _tf
+                            from .pdf_pages import render_page as _render
+                            with _tf.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                                tmp.write(pdf_files[0][1][1]); tmp_path = Path(tmp.name)
+                            try:
+                                image = _render(tmp_path, 1, 150).convert("RGB")
+                                angle, crop_box = 0, None
+                                try:
+                                    from .scanned_features import estimate_skew_angle
+                                    angle = estimate_skew_angle(image)
+                                except Exception:
+                                    pass
+                                buf = _io.BytesIO(); image.save(buf, format="JPEG", quality=80)
+                                self.send_json({"angle": angle, "crop_box": crop_box,
+                                                "image": "data:image/jpeg;base64," + _b64.b64encode(buf.getvalue()).decode()})
+                            finally:
+                                tmp_path.unlink(missing_ok=True)
+                        else:
+                            from . import scanned_tools as _tools
+                            tool_id = uuid.uuid4().hex[:12]
+                            tool_dir = manager.data_dir / "tools" / tool_id
+                            tool_dir.mkdir(parents=True, exist_ok=True)
+                            inputs = []
+                            for i, (_k, (filename, data)) in enumerate(pdf_files):
+                                dest = tool_dir / f"input-{i}-{_safe_filename(filename)}"
+                                dest.write_bytes(data); inputs.append(dest)
+                            action = fields.get("action") or "compress"
+                            out_dir = tool_dir / "output"
+                            out_dir.mkdir(parents=True, exist_ok=True)
+                            ranges = fields.get("ranges") or ""
+                            if action == "compress":
+                                outputs = []
+                                for inp in inputs:
+                                    dest = out_dir / f"{inp.stem}-compressed.pdf"
+                                    _tools.compress_pdf(
+                                        inp, dest, quality=fields.get(
+                                            "quality") or "balanced")
+                                    outputs.append(dest)
+                            elif action == "split":
+                                result = _tools.split_pdf(
+                                    inputs[0], out_dir,
+                                    ranges=ranges or None,
+                                    every_n=None if ranges else 10)
+                                outputs = [Path(x) for x in
+                                           result.get("outputs") or
+                                           sorted(out_dir.glob("*.pdf"))]
+                            elif action == "merge":
+                                dest = out_dir / "merged.pdf"
+                                _tools.merge_pdfs(inputs, dest,
+                                                  add_file_bookmarks=True)
+                                outputs = [dest]
+                            elif action == "extract_pages":
+                                dest = out_dir / "extracted-pages.pdf"
+                                _tools.extract_pages(
+                                    inputs[0], dest, ranges or "1")
+                                outputs = [dest]
+                            elif action == "extract_images":
+                                dest = out_dir / "extracted-images.zip"
+                                _tools.extract_images_zip(inputs[0], dest)
+                                outputs = [dest]
+                            else:
+                                raise ValueError("Unknown PDF tool action")
+                            self.send_json({"files": [
+                                {"name": Path(o).name, "size": Path(o).stat().st_size,
+                                 "url": f"/api/tools/{tool_id}/{urllib.parse.quote(Path(o).name)}"}
+                                for o in outputs]})
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-correct", path):
+                        if not self.require_role("edit"):
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            self.send_json(manager.scanned_correct(
+                                job, int(payload.get("page") or 1),
+                                str(payload.get("old") or ""),
+                                str(payload.get("new") or "")))
                     elif path == "/api/jobs":
                         if not self.require_role("create"):
                             return
@@ -3298,24 +3619,37 @@ class WebApp:
                 body = self.read_body()
                 if content_type.startswith("multipart/form-data"):
                     fields, files = parse_multipart(body, content_type)
-                    if "pdf" not in files:
+                    pdf_files = [files[k] for k in sorted(files)
+                                 if k == "pdf" or k.startswith("pdf_")]
+                    if not pdf_files:
                         raise ValueError("Choose a local PDF file first")
-                    filename, data = files["pdf"]
-                    if not data.startswith(b"%PDF-"):
-                        raise ValueError("Selected file is not a PDF")
+                    if len(pdf_files) > 50:
+                        raise ValueError("Batch limit is 50 PDFs")
+                    for filename, data in pdf_files:
+                        if not data.startswith(b"%PDF-"):
+                            raise ValueError(
+                                f"Selected file is not a PDF: {filename}")
                     options = _options_from(fields)
                     if options["source_language"] == "auto":
                         raise ValueError(
                             "Source language Auto is for Website/YouTube "
                             "URL sources; choose Sanskrit, Telugu, Hindi "
                             "or English for a PDF")
-                    job = manager.create_job(options, {
-                        "type": "upload", "name": _safe_filename(filename),
-                        "title": Path(filename).stem})
-                    manager.emit(job, "progress",
-                                 f"Uploaded {filename} ({len(data) / 1e6:.1f} MB)",
-                                 stage="download", progress=5)
-                    manager.start(job, uploaded_bytes=data)
+                    jobs = []
+                    for filename, data in pdf_files:
+                        job = manager.create_job(options, {
+                            "type": "upload",
+                            "name": _safe_filename(filename),
+                            "title": Path(filename).stem})
+                        manager.emit(
+                            job, "progress",
+                            f"Uploaded {filename} ({len(data) / 1e6:.1f} MB)"
+                            + (f" · batch {len(jobs)+1}/{len(pdf_files)}"
+                               if len(pdf_files) > 1 else ""),
+                            stage="download", progress=5)
+                        manager.start(job, uploaded_bytes=data)
+                        jobs.append(job)
+                    job = jobs[0]
                 else:
                     payload = json.loads(body or b"{}")
                     url = (payload.get("url") or "").strip()
@@ -3366,7 +3700,7 @@ class WebApp:
                         else f"URL received: {url}",
                         stage="download", progress=1)
                     manager.start(job)
-                self.send_json({"job": manager.public(job)}, 201)
+                self.send_json({"job": manager.public(job), "jobs": [manager.public(j) for j in locals().get("jobs", [job])]}, 201)
 
         return Handler
 
@@ -3791,6 +4125,25 @@ background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);fo
 .recent-scan{display:grid;gap:9px;margin-top:10px}
 .recent-scan .recent-row{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:13px;padding:10px 13px;background:#fff;flex-wrap:wrap}
 .recent-scan .recent-row b{color:var(--navy)}
+.scan-library{border:2px solid #d5deee;background:linear-gradient(180deg,#f8faff,#fff);border-radius:19px;padding:17px;margin:17px 0}
+.scan-library-head{display:flex;gap:12px;align-items:flex-start;justify-content:space-between}.scan-library-head h3{margin:0;color:var(--navy);font-size:20px}.scan-library-head p{margin:4px 0 0;color:var(--muted)}
+.scan-count{flex:0 0 auto;background:var(--navy);color:#fff;border-radius:99px;padding:5px 11px;font-weight:800;font-size:12.5px}
+.scan-library-tools{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.scan-library-tools input[type=search]{flex:1 1 240px;margin:0}.scan-sort{display:flex;align-items:center;gap:7px;font-weight:750;color:var(--navy)}.scan-sort select{margin:0;width:auto}
+.scan-filters{margin-top:11px}.scan-book-grid{grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));margin-top:13px}
+.scan-book-card{position:relative;display:grid;grid-template-columns:72px 1fr;gap:13px;border:2px solid var(--line);border-radius:17px;padding:13px;background:#fff;cursor:pointer;min-width:0;transition:border-color .15s,box-shadow .15s,transform .12s}
+.scan-book-card:hover{border-color:var(--gold);transform:translateY(-2px);box-shadow:var(--shadow)}
+.scan-book-card:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.scan-book-card.selected{border-color:var(--gold);background:linear-gradient(180deg,#fffdf4,#fdf6dd);box-shadow:0 0 0 2px rgba(201,162,39,.35),var(--shadow)}
+.scan-thumb{width:72px;height:96px;border-radius:8px;overflow:hidden;background:linear-gradient(150deg,#1b2f73,#3157d5 65%,#7a5c08);color:var(--gold2);display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:850;box-shadow:inset 4px 0 0 rgba(236,210,122,.75)}
+.scan-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.scan-book-main{min-width:0}.scan-book-title{color:var(--navy);font-weight:850;font-size:16px;line-height:1.3;overflow-wrap:anywhere}
+.scan-book-file{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.scan-book-meta{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}.scan-selected-badge{display:inline-block;background:var(--gold);color:var(--navy);border-radius:99px;padding:2px 9px;font-size:11.5px;font-weight:850;margin-bottom:6px}
+.scan-book-actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:7px}.scan-book-actions button,.scan-book-actions a.btn{min-height:40px;padding:8px 12px;border-radius:10px;font-weight:750;text-decoration:none;display:inline-flex;align-items:center}
+.scan-book-actions a.btn{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+.scan-empty{grid-column:1/-1;text-align:center;border:1.5px dashed var(--line2);border-radius:15px;padding:24px 16px;color:var(--muted);background:#fff}
+@media(max-width:560px){.scan-library{padding:13px}.scan-book-card{grid-template-columns:58px 1fr}.scan-thumb{width:58px;height:78px}.scan-library-tools{display:grid}.scan-sort select{flex:1}}
+.scan-editor{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:13px;margin-top:12px}.scan-editor img{width:100%;border:1px solid var(--line);border-radius:12px}.conf-low{background:#ffe1e0;border-radius:4px;padding:1px 3px;cursor:pointer}.conf-mid{background:#fff3c4;border-radius:4px;padding:1px 3px;cursor:pointer}.scan-word{cursor:pointer}
 .scanned-download{margin-top:12px}
 .scanned-download a.primary-download{display:flex;align-items:center;gap:12px;padding:18px;font-size:18px;font-weight:850;color:var(--navy);text-decoration:none;background:linear-gradient(145deg,#fff8e6,#fff);border:2px solid var(--gold);border-radius:15px}
 .scanned-download .dlsize{margin-left:auto;color:var(--muted);font-size:13px;font-weight:700;white-space:nowrap}
@@ -3996,10 +4349,25 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
    <div class="scan-badges"><span>Same look</span><span>Smaller file</span><span>Selectable text</span><span>Plain OCR only — no translation</span></div>
   </div>
   <div id="teluguOcrSetupHint" class="setupbanner" role="status">Checking Telugu OCR (tesseract tel)…</div>
+  <section class="scan-library" aria-labelledby="scanLibraryTitle">
+   <div class="scan-library-head"><div><h3 id="scanLibraryTitle">Already scanned books</h3><p>Tap a book to select it. Download, Resume or Edit in one click.</p></div><span class="scan-count" id="scannedCount" aria-live="polite"></span></div>
+   <div class="scan-library-tools">
+    <input id="scannedSearch" type="search" placeholder="Search title or file name…" aria-label="Search already scanned books">
+    <label class="scan-sort">Sort <select id="scannedSort" aria-label="Sort already scanned books"><option value="recent">Most recent</option><option value="name">Name A–Z</option><option value="size">Largest output</option></select></label>
+   </div>
+   <div class="filterchips scan-filters" role="group" aria-label="Filter scanned books by status">
+    <button type="button" class="filterchip active" data-scan-filter="all">All</button>
+    <button type="button" class="filterchip" data-scan-filter="ready">Ready</button>
+    <button type="button" class="filterchip" data-scan-filter="working">Working</button>
+    <button type="button" class="filterchip" data-scan-filter="resume">Needs resume</button>
+    <button type="button" class="filterchip" data-scan-filter="failed">Failed</button>
+   </div>
+   <div class="recent-scan scan-book-grid" id="scannedRecent" aria-live="polite"><span class="muted">No scanned conversions yet.</span></div>
+  </section>
   <div class="dropzone" id="scannedDropzone" role="button" tabindex="0" aria-label="Choose or drop a scanned PDF">
    <div class="dz-title">Drop your scanned PDF here</div>
-   <div class="dz-sub">or click to choose a file from this computer · large books are fine</div>
-   <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf" hidden>
+   <div class="dz-sub">or click to choose one/multiple PDFs · batch queue · large books are fine</div>
+   <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf" multiple hidden><input id="scannedFolder" type="file" accept="application/pdf,.pdf" webkitdirectory multiple hidden><button class="secondary" type="button" id="scannedFolderBtn">Choose folder of PDFs (batch)</button>
   </div>
   <div class="fileinfo" id="scannedFileInfo" role="status"></div>
   <label>Or PDF link</label>
@@ -4014,12 +4382,13 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
    <div class="scan-card"><h3>OCR language</h3>
     <label>Scanned text language</label>
     <select id="scannedOcrLanguage">
-     <option value="telugu" selected>Telugu (default)</option>
+     <option value="auto">Auto-detect language</option><option value="telugu" selected>Telugu (default)</option>
      <option value="telugu-english">Telugu + English</option>
      <option value="english">English</option>
      <option value="hindi">Hindi (Devanagari)</option>
      <option value="sanskrit">Sanskrit (Devanagari)</option>
     </select>
+    <label class="check"><input id="scannedVision" type="checkbox"> <b>Vision-model OCR</b> (optional, uses correction model below)</label>
     <label class="check"><input id="scannedCorrection" type="checkbox"> <b>Local-LLM OCR correction</b> (optional, slower)</label>
     <div id="scannedCorrectionModelWrap" hidden>
      <label>Correction model</label>
@@ -4043,15 +4412,38 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
     <label class="check"><input type="checkbox" id="outEpub"> EPUB (optional)</label>
     <label class="check"><input type="checkbox" id="outPlainPdf"> Plain-text PDF (optional — reflowed text, <b>not</b> same look)</label>
     <label class="check"><input type="checkbox" id="outPageImages"> Page images (ZIP, optional)</label>
+    <label class="check"><input type="checkbox" id="outMarkdown"> Markdown (optional)</label>
+    <label class="check"><input type="checkbox" id="outHtml"> HTML (optional)</label>
+    <label class="check"><input type="checkbox" id="outAudio"> Audio narration ZIP (optional, local TTS)</label>
+    <label class="check"><input type="checkbox" id="outChapters"> Chapter-wise files ZIP (optional)</label>
    </div>
+  </div>
+  <details class="scan-card" style="margin-top:13px"><summary><b>Advanced cleanup &amp; detection</b> (optional)</summary>
+   <div class="output-list">
+    <label class="check"><input type="checkbox" id="scanRemoveBlank"> Remove blank pages</label>
+    <label class="check"><input type="checkbox" id="scanRemoveDuplicates"> Remove duplicate pages</label>
+    <label class="check"><input type="checkbox" id="scanCrop"> Crop margins</label>
+    <label class="check"><input type="checkbox" id="scanDeskew" checked> Auto-rotate / deskew</label>
+    <label class="check"><input type="checkbox" id="scanHeaderFooter"> Remove repeated header/footer/watermark lines</label>
+    <label class="check"><input type="checkbox" id="scanSpellcheck"> Telugu dictionary spell-check report</label>
+    <label class="check"><input type="checkbox" id="scanTables"> Preserve tables / columns in text outputs</label>
+    <label class="check"><input type="checkbox" id="scanRename"> Rename download by detected title</label>
+    <label class="check"><input type="checkbox" id="scanBookmarks" checked> Add bookmarks / PDF outline from headings</label>
+    <label>Scan cleanup</label><select id="scanCleanup"><option value="none" selected>None (same look)</option><option value="enhance">Enhance faded scan</option><option value="bw">Black-and-white cleanup</option></select>
+    <button type="button" class="secondary" id="scanPreviewBtn">Preview deskew / crop (first page)</button><div id="scanPreview"></div>
+   </div></details>
+  <div class="scan-card" style="margin-top:13px"><h3>Editor · PDF tools · Search</h3>
+   <div class="tabs" role="tablist"><button type="button" data-scan-tab="editor">Side-by-side editor</button><button type="button" data-scan-tab="tools">PDF tools</button><button type="button" data-scan-tab="search">Search &amp; history</button></div>
+   <div id="scanTabEditor"><p class="helptext">Select a finished conversion, load a page, low-confidence words are highlighted. Click a word to correct it, then Resume to rebuild.</p><label>Page</label><input id="scanEditorPage" type="number" value="1" min="1"><button type="button" class="secondary" id="scanEditorLoad">Load page</button><div id="scanEditor" class="scan-editor"></div></div>
+   <div id="scanTabTools" hidden><label>Tool</label><select id="scanToolAction"><option value="compress">Compress only</option><option value="split">Split by ranges</option><option value="merge">Merge PDFs</option><option value="extract_pages">Extract pages</option><option value="extract_images">Extract images ZIP</option></select><label>PDF file(s)</label><input id="scanToolFiles" type="file" accept="application/pdf,.pdf" multiple><label>Ranges / pages</label><input id="scanToolRanges" placeholder="1-5,8 · split: 1-5;6-10"><button type="button" class="secondary" id="scanToolRun">Run PDF tool</button><div id="scanToolResult"></div></div>
+   <div id="scanTabSearch" hidden><label>Search all converted scanned books</label><input id="scanSearchQ" placeholder="Telugu word or phrase"><button type="button" class="secondary" id="scanSearchBtn">Search</button><div id="scanSearchResults"></div><h4>Family download history (private)</h4><div id="scanHistory"></div></div>
   </div>
   <div class="field-error" id="scannedError" role="alert"></div>
   <button id="startScanned" style="width:100%;margin-top:14px">▶ Start conversion</button>
   <div id="scannedUploadProgress" class="muted" style="margin-top:8px"></div>
   <div id="scannedStatus" class="summarybox" style="margin-top:14px">No conversion selected yet. Finished pages are checkpointed — you can stop and Resume from My Books.</div>
   <div class="row"><button type="button" class="secondary" onclick="showView('log')">View progress / log</button><button type="button" class="secondary" onclick="showView('downloads')">Downloads</button></div>
-  <h3 style="margin:20px 0 4px;color:var(--navy)">Recent conversions</h3>
-  <div class="recent-scan" id="scannedRecent"><span class="muted">No scanned conversions yet.</span></div>
+
  </div>
 </section>
 <section class="view" id="view-jobs" data-view="jobs" hidden>
@@ -4335,6 +4727,7 @@ $('dashActions').innerHTML=sel?(
 document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
+let scannedQuery='',scannedFilter='all',scannedSort='recent';
 let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=null;
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -4466,10 +4859,13 @@ $('jobs').innerHTML=list.length?list.map(j=>jobCard(j,false)).join(''):
 (jobs.length?'<div class="empty">No jobs match this search / filter.</div>':'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>')}
 document.querySelectorAll('[data-job-filter]').forEach(b=>b.onclick=()=>{jobFilter=b.dataset.jobFilter;renderJobs()});
 $('jobSearch').oninput=e=>{jobQuery=e.target.value.trim().toLowerCase();renderJobs()};
+$('scannedSearch').oninput=e=>{scannedQuery=e.target.value.trim().toLowerCase();renderScannedRecent()};
+$('scannedSort').onchange=e=>{scannedSort=e.target.value;renderScannedRecent()};
+document.querySelectorAll('[data-scan-filter]').forEach(b=>b.onclick=()=>{scannedFilter=b.dataset.scanFilter;renderScannedRecent()});
 async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
-populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();loadQueue();
-if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length)selectJob(jobs[0].id)}
-window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
+populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();renderScannedRecent();loadQueue();
+if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length){const remembered=localStorage.getItem('teluguBookLastScannedJob');selectJob(jobs.some(j=>j.id===remembered)?remembered:jobs[0].id)}}
+window.selectJob=async id=>{selected=id;const known=(jobs||[]).find(j=>j.id===id);if(known&&isScannedJob(known))localStorage.setItem('teluguBookLastScannedJob',id);const r=await fetch('/api/jobs/'+id);const d=await r.json();if(d.job&&isScannedJob(d.job))localStorage.setItem('teluguBookLastScannedJob',id);
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
 function isScannedJob(j){return !!j&&(j.options||{}).conversion_mode==='telugu-text'}
 function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;if(pct==null)return `Searchable PDF (same look) ${fmtSize(primary)} — sample/partial pages, so no % against the full scanned PDF`;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';const base=fs.is_partial&&fs.comparison_input_bytes?`Scanned share for ${fs.processed_pages}/${fs.total_pages} pages ~${fmtSize(fs.comparison_input_bytes)}`:`Scanned PDF ${fmtSize(fs.input_pdf_bytes)}`;return `${base} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
@@ -4484,8 +4880,27 @@ const pages=r.page_status||[];if(pages.length)html+=`<div class="pagechips">${pa
 if(fs.input_pdf_bytes&&fs.searchable_scan_pdf_bytes){const base=fs.comparison_input_bytes||fs.input_pdf_bytes;const w=Math.max(3,Math.min(100,Math.round(fs.searchable_scan_pdf_bytes/base*100)));html+=`<div class="sizecards"><div class="sizecard"><small>Scanned PDF${fs.is_partial?' (processed share)':''}</small><b>${fmtSize(base)}</b><div class="sizebar"><i style="width:100%"></i></div></div><div class="sizecard"><small>Searchable PDF (same look)</small><b>${fmtSize(fs.searchable_scan_pdf_bytes)}</b><div class="sizebar"><i style="width:${w}%"></i></div><small>${esc(sizeCompareText(j))}</small></div></div>`}
 if(r.preview_text)html+=`<div class="previewbox"><b>First page text preview</b>\n${esc(r.preview_text)}</div>`;
 return html+scannedDownloadHtml(j)}
-function renderScannedRecent(){const box=$('scannedRecent');if(!box)return;const list=(jobs||[]).filter(isScannedJob).slice(0,6);box.innerHTML=list.length?list.map(j=>{const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));return `<div class="recent-row"><span><b>${esc(j.title)}</b><br><small class="muted">${esc(j.status)} · ${Math.round(j.progress||0)}%${sizeCompareText(j)?' · '+esc(sizeCompareText(j)):''}</small></span><span style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">${primary?`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}">↓ Searchable PDF</a>`:''}<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('scanned')">Open</button></span></div>`}).join(''):'<span class="muted">No scanned conversions yet.</span>'}
-function renderSizeCompare(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned)st.innerHTML=scannedStatusHtml(j);renderScannedRecent()}
+function scannedStatusGroup(j){if(['queued','running','downloading'].includes(j.status))return'working';if(['failed','error'].includes(j.status))return'failed';if(j.status==='done'&&!(j.file_sizes||{}).searchable_stale&&(j.downloads||[]).some(d=>/-searchable-scan\.pdf$/i.test(d.name)))return'ready';return'resume'}
+function scannedDate(j){const d=new Date(j.created_at||j.updated_at||'');return isNaN(d)?'':d.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'})}
+window.selectScannedBook=async(id,action)=>{await selectJob(id);showView('scanned');if(action==='edit'){document.querySelector('[data-scan-tab="editor"]')?.click();$('scanEditorPage').value=1;$('scanEditorLoad').click()}else if(action==='open'){$('scannedStatus')?.scrollIntoView({behavior:'smooth',block:'center'})}};
+window.clearScannedSearch=()=>{scannedQuery='';scannedFilter='all';const q=$('scannedSearch');if(q)q.value='';renderScannedRecent()};
+function renderScannedRecent(){const box=$('scannedRecent');if(!box)return;const all=(jobs||[]).filter(isScannedJob);const count=$('scannedCount');if(count)count.textContent=all.length+(all.length===1?' book':' books');
+document.querySelectorAll('[data-scan-filter]').forEach(b=>b.classList.toggle('active',b.dataset.scanFilter===scannedFilter));
+let list=all.filter(j=>{if(scannedFilter!=='all'&&scannedStatusGroup(j)!==scannedFilter)return false;if(!scannedQuery)return true;const hay=[j.title,j.source_name,j.source_url,j.status,scannedDate(j)].join(' ').toLowerCase();return scannedQuery.split(/\s+/).every(w=>hay.includes(w))});
+list.sort((a,b)=>scannedSort==='name'?String(a.title||'').localeCompare(String(b.title||'')):scannedSort==='size'?(((b.file_sizes||{}).searchable_scan_pdf_bytes||(b.file_sizes||{}).input_pdf_bytes||0)-((a.file_sizes||{}).searchable_scan_pdf_bytes||(a.file_sizes||{}).input_pdf_bytes||0)):String(b.created_at||'').localeCompare(String(a.created_at||'')));
+if(!all.length){box.innerHTML='<div class="scan-empty"><b>No scanned books yet.</b><br>Drop a scanned PDF below to convert your first book.</div>';return}
+if(!list.length){box.innerHTML='<div class="scan-empty"><b>No books match.</b><br>Try another search or filter.<br><button type="button" class="secondary" onclick="clearScannedSearch()">Clear search &amp; filters</button></div>';return}
+box.innerHTML=list.map(j=>{const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const fs=j.file_sizes||{};const r=j.report||{};const pages=fs.total_pages||r.total_pages;const processed=fs.processed_pages||r.processed_page_count;const pageText=pages?(processed&&processed<pages?processed+' of '+pages+' pages':pages+' pages'):'';const sizeText=fs.input_pdf_bytes?(fmtSize(fs.input_pdf_bytes)+(fs.searchable_scan_pdf_bytes?' → '+fmtSize(fs.searchable_scan_pdf_bytes):'')):'';const initial=esc((j.title||'B').trim().charAt(0).toUpperCase()||'B');const isSel=j.id===selected;const group=scannedStatusGroup(j);
+const thumb=j.scanned_thumbnail_url?`<img src="${esc(j.scanned_thumbnail_url)}" alt="" loading="lazy" onerror="this.remove()">`:initial;
+const resumeBtn=group==='resume'||group==='failed'?`<button type="button" onclick="event.stopPropagation();resumeScannedJob('${j.id}')">Resume</button>`:'';
+return `<article class="scan-book-card ${isSel?'selected':''}" tabindex="0" role="button" aria-pressed="${isSel}" aria-label="Select ${esc(j.title)}" onclick="selectScannedBook('${j.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectScannedBook('${j.id}')}">
+<div class="scan-thumb" aria-hidden="true">${thumb}</div>
+<div class="scan-book-main">${isSel?'<span class="scan-selected-badge">✓ Selected</span>':''}<div class="scan-book-title">${esc(j.title)}</div>${j.source_name&&j.source_name!==j.title?`<div class="scan-book-file" title="${esc(j.source_name)}">${esc(j.source_name)}</div>`:''}
+<div class="scan-book-meta">${badge(j.status)}${scannedDate(j)?`<span class="chip">${esc(scannedDate(j))}</span>`:''}${pageText?`<span class="chip">${esc(pageText)}</span>`:''}${sizeText?`<span class="chip">${esc(sizeText)}</span>`:''}<span class="chip">${Math.round(j.progress||0)}%</span></div>
+${sizeCompareText(j)?`<div class="muted" style="font-size:12.5px;margin-top:6px">${esc(sizeCompareText(j))}</div>`:''}</div>
+<div class="scan-book-actions"><button type="button" class="${isSel?'':'secondary'}" onclick="event.stopPropagation();selectScannedBook('${j.id}','open')">${isSel?'✓ Selected':'Select / Open'}</button>${primary?`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}" onclick="event.stopPropagation()">↓ Searchable PDF</a>`:''}${resumeBtn}<button type="button" class="secondary" onclick="event.stopPropagation();selectScannedBook('${j.id}','edit')">Edit text</button></div></article>`}).join('')}
+function renderSizeCompare
+(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned)st.innerHTML=scannedStatusHtml(j);renderScannedRecent()}
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
@@ -4565,29 +4980,36 @@ await loadJobs(d.job.id);toast('Upload complete — book started');showView('log
 const scannedDz=$('scannedDropzone'),scannedFile=$('scannedPdfFile');
 async function scannedFileInfo(file){const box=$('scannedFileInfo');if(!file){box.className='fileinfo';box.innerHTML='';return}let pages='';try{const buf=await file.slice(0,Math.min(file.size,8000000)).arrayBuffer();const txt=new TextDecoder('latin1').decode(buf);const counts=[...txt.matchAll(/\/Count\s+(\d+)/g)].map(m=>+m[1]);if(counts.length)pages=' · ~'+Math.max(...counts)+' pages'}catch(e){}box.className='fileinfo show';box.innerHTML=`<b>${esc(file.name)}</b> · ${fmtSize(file.size)}${pages}`}
 scannedDz.onclick=()=>scannedFile.click();scannedDz.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();scannedFile.click()}};
-scannedFile.onchange=()=>scannedFileInfo(scannedFile.files[0]);
+scannedFile.onchange=()=>{const fs=[...scannedFile.files];scannedFileInfo(fs[0]);if(fs.length>1)$('scannedFileInfo').innerHTML+=` · <b>${fs.length} PDFs queued in batch</b>`};
 ['dragenter','dragover'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.add('dragover')}));
 ['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));
-scannedDz.addEventListener('drop',e=>{const file=e.dataTransfer.files&&e.dataTransfer.files[0];if(!file)return;if(!/\.pdf$/i.test(file.name)&&file.type!=='application/pdf'){alert('Please drop a PDF file.');return}try{const dt=new DataTransfer();dt.items.add(file);scannedFile.files=dt.files}catch(err){}scannedFileInfo(file)});
-$('scannedCorrection').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!$('scannedCorrection').checked};
-$('startScanned').onclick=()=>{const file=$('scannedPdfFile').files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
+scannedDz.addEventListener('drop',e=>{const files=[...e.dataTransfer.files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');if(!files.length){alert('Please drop PDF file(s).');return}try{const dt=new DataTransfer();files.forEach(f=>dt.items.add(f));scannedFile.files=dt.files}catch(err){}scannedFileInfo(files[0]);if(files.length>1)$('scannedFileInfo').innerHTML+=` · <b>${files.length} PDFs queued in batch</b>`});
+$('scannedCorrection').onchange=$('scannedVision').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!($('scannedCorrection').checked||$('scannedVision').checked)};
+$('startScanned').onclick=()=>{const files=[...$('scannedPdfFile').files];const file=files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
 const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
 if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
 if(!file&&!url)return fail('Choose a scanned PDF file, or paste a PDF link.');
 if(pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(pages))return fail('Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full PDF.');
 const correction=$('scannedCorrection').checked;const correctionModel=correction?$('scannedCorrectionModel').value:'';
-if(correction&&!correctionModel)return fail('Choose a correction model, or untick Local-LLM OCR correction.');
-const outputs=['searchable'];if($('outTxt').checked)outputs.push('txt');if($('outDocx').checked)outputs.push('docx');if($('outEpub').checked)outputs.push('epub');if($('outPlainPdf').checked)outputs.push('plain_pdf');if($('outPageImages').checked)outputs.push('page_images');
+const vision=$('scannedVision').checked;const visionModel=vision?$('scannedCorrectionModel').value:'';if((correction||vision)&&!$('scannedCorrectionModel').value)return fail('Choose a model, or untick correction/vision OCR.');
+const outputs=['searchable'];if($('outTxt').checked)outputs.push('txt');if($('outDocx').checked)outputs.push('docx');if($('outEpub').checked)outputs.push('epub');if($('outPlainPdf').checked)outputs.push('plain_pdf');if($('outPageImages').checked)outputs.push('page_images');if($('outMarkdown').checked)outputs.push('markdown');if($('outHtml').checked)outputs.push('html');if($('outAudio').checked)outputs.push('audio');if($('outChapters').checked)outputs.push('chapters');
 const quality=document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced';
-const options={conversion_mode:'telugu-text',scanned_pdf_quality:quality,scanned_ocr_language:$('scannedOcrLanguage').value,scanned_outputs:outputs,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:correction,images:false,include_glossary:false,model:correctionModel,quality_model:'',review_model:'',vision_model:'',correction_model:correctionModel};
+const options={conversion_mode:'telugu-text',scanned_pdf_quality:quality,scanned_ocr_language:$('scannedOcrLanguage').value,scanned_outputs:outputs,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:correction,images:false,include_glossary:false,model:correctionModel,quality_model:'',review_model:'',vision_model:visionModel,correction_model:correctionModel,scanned_cleanup:$('scanCleanup').value,scanned_remove_blank:$('scanRemoveBlank').checked,scanned_remove_duplicates:$('scanRemoveDuplicates').checked,scanned_crop_margins:$('scanCrop').checked,scanned_deskew:$('scanDeskew').checked,scanned_remove_header_footer:$('scanHeaderFooter').checked,scanned_spellcheck:$('scanSpellcheck').checked,scanned_preserve_tables:$('scanTables').checked,scanned_rename_by_title:$('scanRename').checked,scanned_bookmarks:$('scanBookmarks').checked};
 const btn=$('startScanned');btn.disabled=true;btn.textContent='Starting…';
 const done=async job=>{await loadJobs(job.id);toast('Conversion started — watch progress here');showView('scanned')};
 if(url){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,source_type:'url',url})}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error);await done(d.job)}).catch(e=>alert(e.message)).finally(()=>{btn.disabled=false;btn.textContent='▶ Start conversion'});return}
-const fd=new FormData();fd.append('pdf',file);Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':Array.isArray(v)?v.join(','):v));
+const fd=new FormData();files.forEach((f,i)=>fd.append(i?'pdf_'+i:'pdf',f));Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':Array.isArray(v)?v.join(','):v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('scannedUploadProgress').textContent=`Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
-xhr.onload=async()=>{btn.disabled=false;btn.textContent='▶ Start conversion';let d;try{d=JSON.parse(xhr.responseText)}catch(e){alert('Upload failed');return}if(xhr.status>=300){alert(d.error);return}$('scannedUploadProgress').textContent='Upload complete.';await done(d.job)};
+xhr.onload=async()=>{btn.disabled=false;btn.textContent='▶ Start conversion';let d;try{d=JSON.parse(xhr.responseText)}catch(e){alert('Upload failed');return}if(xhr.status>=300){alert(d.error);return}$('scannedUploadProgress').textContent='Upload complete.';await done(d.jobs?d.jobs[0]:d.job)};
 xhr.onerror=()=>{btn.disabled=false;btn.textContent='▶ Start conversion';alert('Upload failed')};xhr.send(fd)};
+
+document.querySelectorAll('[data-scan-tab]').forEach(b=>b.onclick=()=>{['editor','tools','search'].forEach(t=>$('scanTab'+t[0].toUpperCase()+t.slice(1)).hidden=t!==b.dataset.scanTab);if(b.dataset.scanTab==='search')loadScanHistory()});
+async function loadScanHistory(){try{const r=await fetch('/api/download-history');const d=await r.json();$('scanHistory').innerHTML=(d.history||[]).length?d.history.map(h=>`<div>${esc(h.time)} · ${esc(h.role)} · ${esc(h.title)} · ${esc(h.file)}</div>`).join(''):'<span class="muted">No downloads yet.</span>'}catch(e){}}
+$('scanSearchBtn').onclick=async()=>{const q=$('scanSearchQ').value.trim();if(!q)return;const r=await fetch('/api/scanned-search?q='+encodeURIComponent(q));const d=await r.json();$('scanSearchResults').innerHTML=(d.results||[]).length?d.results.map(x=>`<div><b>${esc(x.title)}</b> page ${x.page}: ${esc(x.snippet)}</div>`).join(''):'No matches.';loadScanHistory()};
+$('scanToolRun').onclick=async()=>{const files=[...$('scanToolFiles').files];if(!files.length)return alert('Choose PDF file(s)');const fd=new FormData();files.forEach((f,i)=>fd.append('pdf_'+i,f));fd.append('action',$('scanToolAction').value);fd.append('ranges',$('scanToolRanges').value);fd.append('quality',document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced');const r=await fetch('/api/scanned-tools',{method:'POST',body:fd});const d=await r.json();if(!r.ok)return alert(d.error);$('scanToolResult').innerHTML=(d.files||[]).map(f=>`<a href="${f.url}">↓ ${esc(f.name)} (${fmtSize(f.size)})</a>`).join('<br>')};
+$('scanPreviewBtn').onclick=async()=>{const f=$('scannedPdfFile').files[0];if(!f)return alert('Choose a PDF first');const fd=new FormData();fd.append('pdf',f);const r=await fetch('/api/scanned-preview',{method:'POST',body:fd});const d=await r.json();if(!r.ok)return alert(d.error);$('scanPreview').innerHTML=`<p>Rotation/deskew angle: ${esc(d.angle)}° · crop box: ${esc(JSON.stringify(d.crop_box))}</p><img style="max-width:100%" src="${d.image}">`};
+$('scanEditorLoad').onclick=async()=>{if(!selected)return alert('Select a finished scanned conversion first');const page=$('scanEditorPage').value;const r=await fetch(`/api/jobs/${selected}/scanned-page?page=${page}`);const d=await r.json();if(!r.ok)return alert(d.error);const words=(d.lines||[]).flatMap(l=>l.words&&l.words.length?l.words:[l]);$('scanEditor').innerHTML=`<div><img src="${d.image}"></div><div>${words.map(w=>`<span class="scan-word ${w.confidence<60?'conf-low':w.confidence<85?'conf-mid':''}" title="confidence ${esc(w.confidence)}" data-word="${esc(w.text)}">${esc(w.text)}</span>`).join(' ')}<p class="muted">Spell-check: ${esc((d.spellcheck||[]).map(x=>x.word+(x.suggestions&&x.suggestions.length?' → '+x.suggestions.map(y=>y.word||y).join('/'):'')).join(', ')||'no flags')}</p></div>`;document.querySelectorAll('.scan-word').forEach(el=>el.onclick=async()=>{const corrected=prompt('Correct word',el.dataset.word);if(!corrected||corrected===el.dataset.word)return;const rr=await fetch(`/api/jobs/${selected}/scanned-correct`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({page:+page,old:el.dataset.word,new:corrected})});const dd=await rr.json();if(!rr.ok)return alert(dd.error);el.textContent=corrected;toast('Correction saved — Resume to rebuild')})};
 function renderChat(list){if(!list||!list.length)return;$('chat').innerHTML=list.map(m=>
 `<div class="msg ${m.role}">${esc(m.content)}${m.sources?`<div class="sources">Sources: ${m.sources.map(s=>esc(s.label)).join(' · ')}</div>`:''}</div>`).join('');
 $('chat').scrollTop=$('chat').scrollHeight}
