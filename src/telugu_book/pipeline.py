@@ -32,7 +32,8 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from . import LEGACY_PROMPT_VERSION, PREPROCESS_VERSION, PROMPT_VERSION
+from . import (APP_BUILD, BUILD_LOG_LINE, LEGACY_PROMPT_VERSION,
+               PREPROCESS_VERSION, PROMPT_VERSION)
 from .checkpoint import CheckpointStore, fingerprint, sha256_file
 from .config import Config
 from .docx_book import LBL_INTRO, build_docx, chapter_label, convert_docx_to_pdf, pdf_outline_pages
@@ -54,24 +55,31 @@ from .pdf_pages import (
     devanagari_count,
     digital_text,
     ocr_image,
+    ocr_image_lines,
     parse_page_range,
     pdf_page_count,
     preprocess,
     render_page,
 )
-from .prose_text import is_tiny_noncontent
+from .prose_text import (
+    clean_telugu_transcript, garbled_transcript_issue,
+    has_repetition_loop, is_telugu_text,
+    is_tiny_noncontent, source_word_count, translation_length_issue)
 from .prompts import (
     book_introduction, cover_prompt, image_caption, image_prompt,
     translate_heading)
 from .quality import needs_rerun, quality_flags
 from .segmentation import segment_pages
+from .telugu_text import (UNREADABLE_PAGE, build_searchable_pdf,
+                          clean_ocr_text, plain_text, split_blocks,
+                          telugu_letter_count)
 from .transliteration import contains_telugu, devanagari_to_telugu, word_count
 from .website import (crawl_result_to_website_data, crawl_website_chapters,
                       detect_source_language, extract_readable, fetch_website,
                       segment_website)
 from .book_tools import build_glossary
-from .youtube import (YouTubeCancelled, load_youtube_book,
-                      segment_youtube)
+from .youtube import (YouTubeCancelled, clean_youtube_title,
+                      load_youtube_book, segment_youtube)
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -127,6 +135,9 @@ def _generation_fingerprint(config, verse, model, context: str,
             if config.is_youtube:
                 data["youtube_cleanup_transcript"] = bool(
                     config.youtube_cleanup_transcript)
+                # 2: constrained Telugu proofread + garbled repair;
+                # old passthrough checkpoints redo once on Resume.
+                data["youtube_transcript_cleanup_version"] = 2
         return fingerprint(data)
     data = {
         "verse": verse.devanagari, "model": model,
@@ -407,7 +418,8 @@ def _generate_image_atomic(generator, prompt: str, target: Path,
 
 
 def _run_image_stage(config, checkpoint, log, llm, image_generator,
-                     verses, introduction: str, unit: str) -> dict:
+                     verses, introduction: str, unit: str,
+                     reuse_existing_images: bool = False) -> dict:
     """Cover/scene images: cached, forced, or single-target.
 
     Failure-isolated and old-image-preserving: a failed new image never
@@ -599,8 +611,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
                 "model": config.image_model, "style": effective_style,
                 "quality": IMAGE_QUALITY_VERSION, "size": "832x1216"})
             meta = checkpoint.read_json("images", "cover.meta.json")
-            cached = bool(existing and meta
-                          and meta.get("fingerprint") == image_fp)
+            cached = bool(existing and (reuse_existing_images or (
+                meta and meta.get("fingerprint") == image_fp)))
         else:
             portrait = (verse.global_index
                         // max(1, config.image_every)) % 4 == 3
@@ -616,8 +628,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
                 "size": f"{width}x{height}", "style": effective_style,
                 "quality": IMAGE_QUALITY_VERSION})
             image_fp = fingerprint(fp_data)
-            cached = bool(existing
-                          and verse.image_fingerprint == image_fp)
+            cached = bool(existing and (reuse_existing_images
+                          or verse.image_fingerprint == image_fp))
         if cached and not force:
             if is_cover:
                 result["cover_image_path"] = existing
@@ -814,6 +826,11 @@ def _finish_book(config, checkpoint, log, chapters, verses,
     docx_path, pdf_path = _build_book(
         config, chapters, verses, introduction,
         image_result["cover_image_path"], log)
+    stale_epub = config.output_dir / f"{config.output_name}.epub"
+    if stale_epub.exists():
+        stale_epub.unlink()
+        log("Previous EPUB removed (book rebuilt); click Make EPUB "
+            "in Downloads for a fresh EPUB")
     violations = [] if config.is_prose else [
         v.id for v in verses
         if v.tatparyam and v.summary
@@ -942,6 +959,7 @@ def _run_images_only(config, checkpoint, log, llm, image_generator) -> dict:
         config, checkpoint, log, llm, image_generator, verses,
         introduction, unit)
     report_base = {
+        "build": APP_BUILD,
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": previous.get("pages_processed") or [],
@@ -1156,6 +1174,7 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
     (config.output_dir / "quality-flags.json").write_text(
         json.dumps(flagged, ensure_ascii=False, indent=2), encoding="utf-8")
     report_base = {
+        "build": APP_BUILD,
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": previous.get("pages_processed") or [],
@@ -1184,12 +1203,450 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
                         introduction, image_result, report_base, "verse")
 
 
+def _run_telugu_text(config, checkpoint, log, llm) -> dict:
+    """Plain scanned Telugu PDF -> one searchable PDF + TXT.
+
+    No translation/pratipadartha/introduction/images.  Per-page OCR
+    (Tesseract tel) and optional local-LLM correction are checkpointed
+    exactly like book mode, so Resume/Process-more-pages reuse pages.
+    Paragraph checkpoints + segmentation.json are written so Review,
+    Search and Chat work over the extracted text.
+    """
+    total_pages = pdf_page_count(config.input_pdf)
+    pages = parse_page_range(config.pages, total_pages)
+    log(f"Input: {config.input_pdf} ({total_pages} pages); processing "
+        f"pages {pages[0]}-{pages[-1]}" if len(pages) > 1 else
+        f"Input: {config.input_pdf}; processing page {pages[0]}")
+    log("Mode: Telugu scanned PDF -> Text PDF (plain OCR conversion; "
+        "no translation, pratipadartha or images)")
+    log(f"OCR languages: {config.ocr_langs}; local-LLM OCR correction: "
+        + ("on" if config.ocr_correction else
+           "off (raw OCR text is used; no model needed)"))
+    correction_model = config.correction_model or config.llm_model
+    if config.ocr_correction and llm is None:
+        llm = LocalLLM(config.llm_backend, correction_model,
+                       config.llm_url, timeout=config.llm_timeout,
+                       retries=config.llm_retries, think=False)
+        ok, detail = llm.health()
+        if not ok:
+            raise RuntimeError(
+                detail + "  (OCR correction is on; untick Local-LLM "
+                "OCR correction to convert with raw OCR only.)")
+        log(detail)
+    input_hash = sha256_file(config.input_pdf)
+    source_fp = fingerprint({
+        "input_sha256": input_hash, "pages": pages, "dpi": config.dpi,
+        "ocr": config.ocr, "force_ocr": config.force_ocr,
+        "vision_model": config.vision_model,
+        "ocr_langs": config.ocr_langs, "preprocess": config.preprocess,
+        "split": config.split_spreads,
+        "preprocess_version": PREPROCESS_VERSION,
+        "source_language": "telugu", "conversion_mode": "telugu-text",
+    })
+    # OCR line boxes (PDF points) for the searchable same-look PDF,
+    # checkpointed per page.  Jobs from before boxes existed re-OCR
+    # pages for boxes only on Resume; text checkpoints are reused.
+    boxes_fp = fingerprint({"source_fp": source_fp, "boxes": "tsv-v1"})
+    boxes_by_page: dict[int, list[dict]] = {}
+
+    def load_boxes(page_no):
+        data = checkpoint.read_json(f"page-{page_no:04d}.boxes.json")
+        if data and data.get("fp") == boxes_fp:
+            return data.get("lines") or []
+        return None
+
+    def compute_boxes(page_no, text):
+        lines: list[dict] = []
+        if (config.ocr and not config.vision_model
+                and text.strip() != UNREADABLE
+                and telugu_letter_count(text) >= 3):
+            try:
+                image = render_page(config.input_pdf, page_no, config.dpi)
+                scale = 72.0 / config.dpi
+                raw_lines = ocr_image_lines(image, config.ocr_langs)
+                lines = [{"text": clean_ocr_text(line["text"]),
+                          "x": line["x"] * scale, "y": line["y"] * scale,
+                          "w": line["w"] * scale, "h": line["h"] * scale}
+                         for line in raw_lines
+                         if clean_ocr_text(line["text"])]
+                box_letters = telugu_letter_count(
+                    " ".join(line["text"] for line in lines))
+                if box_letters < 0.6 * telugu_letter_count(text):
+                    log(f"  page {page_no}: OCR line boxes cover only "
+                        f"{box_letters} Telugu letters; searchable PDF "
+                        "will use estimated line positions")
+                    lines = []
+                else:
+                    log(f"  page {page_no}: {len(lines)} OCR line "
+                        "box(es) for searchable PDF")
+            except Exception as exc:
+                log(f"  page {page_no}: OCR line boxes failed ({exc}); "
+                    "searchable PDF will use estimated line positions")
+                lines = []
+        checkpoint.write_json({"fp": boxes_fp, "lines": lines},
+                              f"page-{page_no:04d}.boxes.json")
+        return lines
+
+    raw_pages: list[tuple[int, str]] = []
+    for i, page_no in enumerate(pages, 1):
+        _check_cancelled(config)
+        name = f"page-{page_no:04d}.raw"
+        cached = checkpoint.read_guarded_text(name, source_fp) \
+            if config.resume else None
+        if cached is not None and not (
+                config.retry_failed and checkpoint.is_failed(name)):
+            log(f"page {i}/{len(pages)} (PDF page {page_no}): "
+                "OCR checkpoint reused")
+            lines = load_boxes(page_no)
+            if lines is None:
+                log(f"  page {page_no}: no OCR line boxes checkpoint; "
+                    "re-OCR for boxes only (text checkpoint reused)")
+                lines = compute_boxes(page_no, cached)
+            boxes_by_page[page_no] = lines
+            raw_pages.append((page_no, cached))
+            continue
+        log(f"page {i}/{len(pages)} (PDF page {page_no}): rendering/OCR")
+        try:
+            text = "" if config.force_ocr else _digital_text(config, page_no)
+            if text and telugu_letter_count(text) >= 200:
+                log(f"  digital Telugu text layer found "
+                    f"({len(text)} chars); OCR skipped for this page")
+            elif not config.ocr:
+                text = UNREADABLE
+            else:
+                image = render_page(config.input_pdf, page_no, config.dpi)
+                parts = preprocess(image, config.split_spreads,
+                                   config.preprocess)
+                if len(parts) > 1:
+                    log("  two-page spread split into 2 pages")
+                if config.vision_model:
+                    import base64 as _b64
+                    import io as _io
+                    vision_llm = LocalLLM(
+                        config.llm_backend, config.vision_model,
+                        config.llm_url, timeout=config.llm_timeout,
+                        retries=config.llm_retries, think=False)
+                    texts = []
+                    for part in parts:
+                        img = part.convert("RGB")
+                        if img.width > 1600:
+                            img = img.resize(
+                                (1600, int(img.height * 1600 / img.width)))
+                        buf = _io.BytesIO()
+                        img.save(buf, format="JPEG", quality=90)
+                        texts.append(vision_llm.generate(
+                            "You transcribe printed Telugu pages exactly.",
+                            "Transcribe every line of this page exactly "
+                            "as printed, in Telugu, preserving line "
+                            "breaks, headings, numbers and punctuation. "
+                            "Do not translate, summarise, correct or "
+                            "add anything. Output only the transcription.",
+                            temperature=0.0, max_tokens=2500,
+                            images=[_b64.b64encode(
+                                buf.getvalue()).decode()]))
+                    text = "\n\n".join(texts)
+                    log(f"  vision OCR ({config.vision_model}): "
+                        f"{len(text)} chars")
+                else:
+                    text = "\n\n".join(
+                        ocr_image(part, config.ocr_langs)
+                        for part in parts)
+                    if telugu_letter_count(text) < 300:
+                        log(f"  OCR yielded only "
+                            f"{telugu_letter_count(text)} Telugu "
+                            "letters; trying OCR fallback variants")
+                        variants = [
+                            ("preprocessed, psm 4", parts, 4),
+                            ("raw, psm 6",
+                             preprocess(image, config.split_spreads,
+                                        False), 6),
+                            ("raw, psm 4",
+                             preprocess(image, config.split_spreads,
+                                        False), 4),
+                            ("whole page, psm 4",
+                             preprocess(image, "never", False), 4),
+                        ]
+                        for label, variant_parts, psm in variants:
+                            try:
+                                candidate = "\n\n".join(
+                                    ocr_image(part, config.ocr_langs,
+                                              psm=psm)
+                                    for part in variant_parts)
+                            except Exception as exc:
+                                log(f"    {label}: failed ({exc})")
+                                continue
+                            log(f"    {label}: "
+                                f"{telugu_letter_count(candidate)} "
+                                "Telugu letters")
+                            if (telugu_letter_count(candidate)
+                                    > telugu_letter_count(text)):
+                                text = candidate
+            text = clean_ocr_text(text)
+            if telugu_letter_count(text) < 3:
+                text = UNREADABLE
+                log(f"  page {page_no}: no readable Telugu text; "
+                    "marked unreadable, continuing")
+            else:
+                log(f"  raw OCR page {page_no}: {len(text)} chars, "
+                    f"{telugu_letter_count(text)} Telugu letters")
+            checkpoint.write_guarded_text(
+                name, text, source_fp, {"page": page_no})
+            checkpoint.clear_failed(name)
+        except PipelineCancelled:
+            raise
+        except Exception as exc:
+            # Missing tel pack etc. must stop with the setup guidance,
+            # not silently mark every page unreadable.
+            if "language pack" in str(exc) or "tesseract not found" \
+                    in str(exc):
+                raise
+            log(f"  FAILED page {page_no}: {exc} "
+                "(marked unreadable, continuing)")
+            checkpoint.mark_failed(name, "ocr", str(exc))
+            text = UNREADABLE
+        boxes_by_page[page_no] = compute_boxes(page_no, text)
+        raw_pages.append((page_no, text))
+
+    (config.output_dir / f"{config.output_name}.raw-ocr.txt").write_text(
+        "\n\n".join(f"--- page {n} ---\n{t}" for n, t in raw_pages),
+        encoding="utf-8")
+    if config.ocr_only:
+        log("OCR-only mode: raw OCR saved.")
+        return {"ocr_only": True, "pages": len(pages),
+                "conversion_mode": "telugu-text",
+                "raw_ocr": str(config.output_dir
+                               / f"{config.output_name}.raw-ocr.txt")}
+
+    # Optional local-LLM correction, checkpoint per page.
+    corrected_pages: list[tuple[int, str]] = []
+    for i, (page_no, raw) in enumerate(raw_pages, 1):
+        _check_cancelled(config)
+        name = f"page-{page_no:04d}.corrected"
+        correction_on = bool(config.ocr_correction
+                             and raw.strip() != UNREADABLE)
+        fp = fingerprint({
+            "raw_sha256": fingerprint(raw),
+            "correction": correction_on,
+            "model": correction_model if correction_on else None,
+            "prompt_version": PROMPT_VERSION,
+            "source_language": "telugu-text",
+            "conversion_mode": "telugu-text",
+        })
+        cached = checkpoint.read_guarded_text(name, fp) \
+            if config.resume else None
+        if cached is not None:
+            log(f"page {i}/{len(raw_pages)}: correction checkpoint reused")
+            corrected_pages.append((page_no, cached))
+            continue
+        if not correction_on:
+            corrected = raw
+        else:
+            log(f"page {i}/{len(raw_pages)}: OCR correction")
+            try:
+                corrected = clean_ocr_text(correct_ocr_page(
+                    llm, raw, log=log, source_language="telugu-text"))
+                if telugu_letter_count(corrected) < 3:
+                    corrected = raw
+            except LLMUnavailableError:
+                raise
+            except Exception as exc:
+                log(f"  correction failed for page {page_no}: {exc}; "
+                    "keeping raw OCR text")
+                corrected = raw
+        checkpoint.write_guarded_text(
+            name, corrected, fp, {"page": page_no})
+        log(f"page {i}/{len(raw_pages)}: correction complete")
+        corrected_pages.append((page_no, corrected))
+    (config.output_dir / f"{config.output_name}.corrected.txt").write_text(
+        "\n\n".join(f"--- page {n} ---\n{t}"
+                     for n, t in corrected_pages),
+        encoding="utf-8")
+
+    # Paragraph checkpoints (one chapter per source page) so Review /
+    # Search / Chat / notes work over the extracted text.  Human-review
+    # edits (translation field) are applied on Resume rebuild.
+    chapters: list[Chapter] = []
+    verses: list[Verse] = []
+    index = 0
+    for page_no, text in corrected_pages:
+        chapter = Chapter(
+            index=len(chapters) + 1,
+            title_devanagari=f"పేజీ {page_no}",
+            title_telugu=f"పేజీ {page_no}",
+            title_source=f"పేజీ {page_no}",
+            title_translation=f"పేజీ {page_no}",
+            source_page=page_no)
+        chapters.append(chapter)
+        for block in split_blocks(text):
+            index += 1
+            unreadable = block["kind"] == "unreadable"
+            verses.append(Verse(
+                id=f"v{index:06d}", global_index=index,
+                chapter_index=chapter.index, number=str(index),
+                devanagari=UNREADABLE if unreadable else block["text"],
+                telugu=UNREADABLE if unreadable else block["text"],
+                source_text=UNREADABLE if unreadable else block["text"],
+                translation="" if unreadable else block["text"],
+                source_language="telugu-text",
+                kind="unreadable" if unreadable else "paragraph",
+                status="unreadable" if unreadable else "done",
+                source_page=page_no))
+    _apply_review_overrides(config, verses, log)
+    # Rebuild page texts from (possibly review-edited) paragraphs,
+    # preserving page order/breaks and heading separation.
+    edited_pages: list[tuple[int, str]] = []
+    for chapter, (page_no, _text) in zip(chapters, corrected_pages):
+        own = [v for v in verses if v.chapter_index == chapter.index]
+        if own and all(v.is_unreadable for v in own):
+            edited_pages.append((page_no, UNREADABLE))
+            continue
+        edited_pages.append((page_no, "\n\n".join(
+            (v.translation or v.source_text) for v in own
+            if not v.is_unreadable)))
+    checkpoint.write_json(
+        {"chapters": [c.to_dict() for c in chapters],
+         "verses": [v.to_dict() for v in verses]},
+        "segmentation.json")
+    for verse in verses:
+        checkpoint.write_json(verse.to_dict(), "verses",
+                              f"{verse.id}.json")
+    log(f"Segmentation: {len(chapters)} page(s), {len(verses)} "
+        "paragraph(s)/heading(s)")
+
+    # Output: ONE searchable PDF (same look as original scan,
+    # compressed smaller, line-positioned invisible Telugu text) plus
+    # a small plain TXT.  No secondary plain-text PDF and no Word file:
+    # Sarat found the secondary PDF useless/confusing, so stale copies
+    # from older builds are removed on Resume as well.
+    txt_path = config.output_dir / f"{config.output_name}.txt"
+    for stale in (config.output_dir / f"{config.output_name}.pdf",
+                  config.output_dir / f"{config.output_name}.docx"):
+        if stale.exists():
+            stale.unlink()
+    txt_path.write_text(plain_text(edited_pages), encoding="utf-8")
+    log(f"Plain text written: {txt_path}")
+    overlay_path = (config.output_dir
+                    / f"{config.output_name}-searchable-scan.pdf")
+    overlay_note = ""
+    searchable_stats = {}
+    input_size = (config.input_pdf.stat().st_size
+                  if config.input_pdf and config.input_pdf.is_file()
+                  else None)
+    # Aim smaller than the processed share of the source (the whole
+    # source for a full conversion).
+    target_bytes = (int(input_size * len(pages) / total_pages)
+                    if input_size and total_pages else None)
+    try:
+        searchable_stats = build_searchable_pdf(
+            config.input_pdf,
+            [{"page_no": n, "text": t,
+              "lines": boxes_by_page.get(n) or []}
+             for n, t in edited_pages],
+            overlay_path, quality=config.scanned_pdf_quality,
+            target_bytes=target_bytes, log=log)
+        log(f"Searchable PDF written: {overlay_path} (same look as "
+            "original scan, compressed; Telugu text selectable/copyable "
+            "in reading order)")
+    except Exception as exc:
+        overlay_path = None
+        overlay_note = (
+            f"Searchable PDF could not be built ({exc}). "
+            "Resume this job to regenerate the searchable PDF; "
+            "finished OCR checkpoints are reused.")
+        log(f"ERROR: {overlay_note}")
+    stale_epub = config.output_dir / f"{config.output_name}.epub"
+    if stale_epub.exists():
+        stale_epub.unlink()
+    unreadable_pages = sum(
+        1 for _n, t in edited_pages if t.strip() == UNREADABLE)
+    def _bytes(path):
+        return path.stat().st_size if path and Path(path).is_file() else None
+    input_bytes = _bytes(config.input_pdf)
+    searchable_bytes = _bytes(overlay_path)
+    saved_bytes = (input_bytes - searchable_bytes
+                   if input_bytes is not None
+                   and searchable_bytes is not None else None)
+    reduction = (round(saved_bytes / input_bytes * 100, 1)
+                 if saved_bytes is not None and input_bytes else None)
+    def _fmt_size(n):
+        return (f"{n / 1e6:.1f} MB" if n and n >= 1_000_000
+                else f"{round((n or 0) / 1024)} KB")
+    if input_bytes is not None and searchable_bytes is not None:
+        change = (f"{reduction}% smaller" if reduction and reduction > 0
+                  else f"{abs(reduction)}% larger"
+                  if reduction and reduction < 0 else "same size")
+        partial = (f" for {len(pages)}/{total_pages} pages"
+                   if len(pages) < total_pages else "")
+        log(f"File size: scanned PDF {_fmt_size(input_bytes)} -> "
+            f"searchable PDF (same look) {_fmt_size(searchable_bytes)} "
+            f"({change}{partial}); Telugu text is selectable/copyable "
+            "in reading order")
+    report = {
+        "build": APP_BUILD,
+        "title": config.book_title,
+        "source_language": "telugu",
+        "conversion_mode": "telugu-text",
+        "source_type": "pdf",
+        "pages_processed": pages,
+        "chapters": len(chapters),
+        "verses_found": len(verses),
+        "paragraphs_found": len(verses),
+        "segments_found": len(verses),
+        "unreadable_verses": sum(1 for v in verses if v.is_unreadable),
+        "unreadable_pages": unreadable_pages,
+        "failed_verses": 0,
+        "quality_flagged_verses": 0,
+        "images_generated_or_reused": 0,
+        "images_regenerated": 0,
+        "images_skipped": 0,
+        "ocr_langs": config.ocr_langs,
+        "ocr_correction": bool(config.ocr_correction),
+        "docx": "", "pdf": str(overlay_path) if overlay_path else "",
+        "txt": str(txt_path),
+        "searchable_scan_pdf": str(overlay_path) if overlay_path else "",
+        "input_pdf_bytes": input_bytes,
+        "text_pdf_bytes": None,
+        "docx_bytes": None,
+        "txt_bytes": _bytes(txt_path),
+        "searchable_scan_pdf_bytes": searchable_bytes,
+        "searchable_pdf_bytes": searchable_bytes,
+        "searchable_size_reduction_percent": reduction,
+        "searchable_error": overlay_note,
+        "scanned_pdf_quality": config.scanned_pdf_quality,
+        "searchable_build": searchable_stats,
+        "saved_bytes": saved_bytes,
+        "size_reduction_percent": reduction,
+        "checkpoint": str(checkpoint.root),
+        "failures": checkpoint.failures(),
+        "note": ("Plain Telugu OCR conversion (draft): OCR errors "
+                 "depend on scan quality; verify against the source "
+                 "before publication. No translation was generated."
+                 + (" " + overlay_note if overlay_note else "")),
+    }
+    checkpoint.write_json(report, "run_report.json")
+    (config.output_dir / f"{config.output_name}.report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    log(f"Done: {len(verses)} paragraphs, "
+        f"{report['unreadable_verses']} unreadable, 0 failed, "
+        "0 images. Sample-first gate: approve this sample before a "
+        "full-book run.")
+    return report
+
+
+
 def run_pipeline(config: Config, llm=None, image_generator=None,
                  progress_callback=None) -> dict:
     config.validate()
+    if config.is_telugu_text and (config.bhavam_only
+                                  or config.images_only):
+        raise ValueError(
+            "Telugu scanned PDF -> Text PDF has no bhavam/images to "
+            "regenerate; Resume the job to rebuild the text PDF.")
     if config.bhavam_only:
         config.output_dir.mkdir(parents=True, exist_ok=True)
         log = RunLog(config.output_dir / "run.log", progress_callback)
+        log(BUILD_LOG_LINE)
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
@@ -1205,6 +1662,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         # checkpoints are always resumed (never archived).
         config.output_dir.mkdir(parents=True, exist_ok=True)
         log = RunLog(config.output_dir / "run.log", progress_callback)
+        log(BUILD_LOG_LINE)
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
@@ -1228,12 +1686,15 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         raise FileNotFoundError(f"Input PDF not found: {config.input_pdf}")
     config.output_dir.mkdir(parents=True, exist_ok=True)
     log = RunLog(config.output_dir / "run.log", progress_callback)
+    log(BUILD_LOG_LINE)
     checkpoint = CheckpointStore(
         config.output_dir / f".checkpoint-{config.output_name}",
         resume=config.resume,
         log=log,
     )
     try:
+        if config.is_telugu_text:
+            return _run_telugu_text(config, checkpoint, log, llm)
         return _run(config, checkpoint, log, llm, image_generator)
     except (PipelineCancelled, YouTubeCancelled) as exc:
         log(str(exc))
@@ -1362,18 +1823,44 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     if youtube is not None:
         total_pages = 1
         pages = [1]
-        if not config.title and youtube.get("title"):
-            config.title = youtube["title"]
+        youtube_title = clean_youtube_title(youtube.get("title") or "")
+        if not config.title or "skip navigation" in \
+                config.title.lower() or "avatar image" in \
+                config.title.lower():
+            if config.title and youtube_title:
+                log(f"YouTube title cleaned: {config.title!r} -> "
+                    f"{youtube_title!r} (metadata title)")
+            config.title = youtube_title or config.title
+        else:
+            config.title = clean_youtube_title(
+                config.title, youtube_title)
         note = youtube.get("source_note") or ""
         if note and note not in (config.source_note or ""):
             config.source_note = (
                 f"{config.source_note} " if config.source_note else ""
             ) + note
         if config.source_language == "auto":
-            config.source_language = youtube.get(
-                "detected_language") or "english"
+            detected = str(youtube.get("detected_language")
+                           or "english").strip().lower()
+            # Never let a stored Whisper code (ta) become the book's
+            # source language: normalise codes to names, and let an
+            # explicit title/metadata hint override it on every Resume.
+            code_names = {"te": "telugu", "ta": "tamil", "hi": "hindi",
+                          "en": "english", "sa": "sanskrit",
+                          "kn": "kannada", "ml": "malayalam"}
+            detected = code_names.get(detected, detected)
+            hint = str(youtube.get("language_hint") or "").strip().lower()
+            if hint:
+                if detected != hint:
+                    log(f"YouTube language re-evaluated: stored/detected "
+                        f"{detected} overridden by title/metadata hint "
+                        f"{hint} (transcript script: "
+                        f"{youtube.get('transcript_script') or 'unknown'})")
+                detected = hint
+            config.source_language = detected
             log(f"Source language auto-detected: {config.source_language} "
-                "(from the local transcript)")
+                "(re-evaluated from title/metadata hint + transcript "
+                "script on every Resume)")
         log(f"Input: YouTube {config.youtube_url} "
             f"({youtube.get('title')!r}); chapters = YouTube chapters/"
             "time sections, paragraphs = transcript paragraphs"
@@ -1998,6 +2485,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     content_checkpoints[source_text] = saved
 
     generation_cache: dict[str, tuple] = {}
+    prose_repair_count = 0
     pending_generation: dict[str, list[Verse]] = {}
     generation_resolved = 0
     for verse in verses:
@@ -2078,6 +2566,48 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         elif saved:
             log(f"{unit} {verse.global_index}: checkpoint ignored "
                 "(source text/model/settings changed); regenerating")
+        if config.is_prose and saved and (
+                matched_by_content or (
+                    saved.get("generation_fingerprint") in candidate_gen_fps
+                    and saved.get("devanagari") == verse.devanagari)):
+            source_text = verse.source_text or verse.devanagari
+            telugu_source = is_telugu_text(
+                source_text, config.source_language)
+            repair_reason = ""
+            if verse.status == "failed" or checkpoint.is_failed(verse.id):
+                repair_reason = "previously failed"
+            elif verse.translation and translation_length_issue(
+                    source_text, verse.translation):
+                repair_reason = translation_length_issue(
+                    source_text, verse.translation)
+            elif verse.translation and has_repetition_loop(
+                    verse.translation):
+                repair_reason = "translation repetition loop"
+            elif verse.translation and garbled_transcript_issue(
+                    verse.translation, "telugu"):
+                repair_reason = ("garbled transcript: "
+                                 + garbled_transcript_issue(
+                                     verse.translation, "telugu"))
+            elif telugu_source and verse.translation and not (
+                    config.is_youtube
+                    and config.youtube_cleanup_transcript) and \
+                    verse.translation != clean_telugu_transcript(source_text):
+                # With constrained cleanup on, a proofread paragraph
+                # legitimately differs from the raw transcript; only
+                # a rewrite with cleanup off is repaired here.
+                repair_reason = "Telugu source was LLM-rewritten"
+            if repair_reason:
+                prose_repair_count += 1
+                log(f"{unit} {verse.global_index}: prose repair "
+                    f"({repair_reason}); redoing only this paragraph, "
+                    "audio/transcript/images/introduction checkpoints "
+                    "are reused")
+                verse.translation = ""
+                verse.telugu = ""
+                verse.status = "pending"
+                verse.error = ""
+                verse.quality_flags = []
+                checkpoint.clear_failed(verse.id)
         save_verse(verse)  # transliteration checkpointed immediately
 
         complete = bool(verse.translation) if config.is_prose else bool(
@@ -2216,7 +2746,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 if config.is_prose:
                     log(f"{unit} {verse.global_index} done "
                         f"({resolved}/{len(verses)} generation complete; "
-                        f"translation {word_count(verse.translation)} words)")
+                        f"translation {source_word_count(verse.source_text)}"
+                        f" -> {word_count(verse.translation)} words)")
                 else:
                     log(f"verse {verse.global_index} done "
                         f"({resolved}/{len(verses)} generation complete; "
@@ -2549,13 +3080,29 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             intro_data["sample_mode"] = bool(config.sample_mode)
         intro_fp = fingerprint(intro_data)
         saved_intro = checkpoint.read_json("introduction.json") if config.resume else None
-        if saved_intro and (saved_intro.get("fingerprint") == intro_fp
-                            or (tiny_repair and saved_intro.get("text"))):
+        saved_intro_text = str((saved_intro or {}).get("text") or "")
+        intro_garbage = bool(saved_intro_text) and (
+            "skip navigation" in saved_intro_text.lower()
+            or "avatar image" in saved_intro_text.lower()
+            or (config.source_language == "telugu"
+                and ("తమిళ" in saved_intro_text
+                     or "tamil" in saved_intro_text.lower())))
+        if intro_garbage:
+            log("Book introduction regenerated (saved introduction "
+                "mentions garbage title / wrong language)")
+        reuse_intro = bool(saved_intro and saved_intro.get("text")
+                           and not intro_garbage and (
+            saved_intro.get("fingerprint") == intro_fp
+            or ((tiny_repair or (prose_repair_count and youtube is None))
+                and saved_intro.get("fingerprint") != intro_fp)))
+        if reuse_intro:
             introduction = saved_intro.get("text", "")
             log("Book introduction checkpoint reused"
-                + (" (tiny-paragraph repair; not regenerated)"
-                   if tiny_repair
-                   and saved_intro.get("fingerprint") != intro_fp else ""))
+                + (" (prose repair; not regenerated)"
+                   if saved_intro.get("fingerprint") != intro_fp else ""))
+        elif prose_repair_count and youtube is not None and saved_intro:
+            log("Book introduction regenerated (YouTube title/language/"
+                "paragraph repair)")
         else:
             try:
                 system, prompt = book_introduction(
@@ -2580,10 +3127,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # ---- Stage 9: local images, cached, failure-isolated -----------------
     image_result = _run_image_stage(
         config, checkpoint, log, llm, image_generator, verses,
-        introduction, unit)
+        introduction, unit,
+        reuse_existing_images=bool(prose_repair_count))
 
     # ---- Stage 10: DOCX first, LibreOffice PDF, TOC page-number pass -----
     report_base = {
+        "build": APP_BUILD,
         "title": config.book_title,
         "source_language": config.source_language,
         "pages_processed": [] if youtube is not None else pages,

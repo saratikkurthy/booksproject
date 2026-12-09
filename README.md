@@ -581,8 +581,30 @@ else openai-whisper), transcript segments keep timestamps and merge
 into paragraphs, chapters come from YouTube chapters when present
 otherwise time sections (default every 10 minutes), and paragraphs are
 translated into Telugu with the chosen local model. English/Hindi/
-Sanskrit speech is translated; Telugu speech stays Telugu with cleanup;
-Auto detects the spoken language. Title/channel/date/duration/source
+Sanskrit speech is translated; Telugu speech (selected, dominant
+Telugu script, or a Telugu title/metadata hint) stays Telugu with
+deterministic punctuation/spacing cleanup only — it is never sent to
+the LLM for rewriting. Other languages are translated in
+sentence-boundary chunks with a length-ratio check, so absurdly
+short/long or repetition-loop output is retried, chunk-split, or
+accepted only as flagged best-effort. Whisper runs with
+anti-hallucination settings (no previous-text conditioning,
+no-speech/logprob/compression thresholds where supported) and
+repetition-loop segments are trimmed/dropped. Page-chrome titles
+(e.g. 'Skip navigation … Avatar image …') are cleaned to the
+metadata title. Language is re-evaluated on every Resume from the
+title/metadata hint plus transcript script: an explicit title mention
+('In Telugu …') beats a stored metadata/detected code such as `ta`,
+and Tamil-script transcript chunks for a Telugu-hinted video are
+re-transcribed with the Telugu hint instead of being translated as
+Tamil gibberish. The app build is shown in **Settings & Access** and
+the page footer, and printed first in Live Log at every job start
+(`Telugu Book build: …`); if that line is missing or older, the new
+zip is not installed or the old server is still running. Resume repairs failed/implausible/Telugu-rewritten
+paragraphs and re-transcribes only repetition/language-bad chunks,
+reusing audio, good transcript chunks, images and (for non-YouTube
+prose) the introduction; the introduction is regenerated when a
+YouTube title/language/paragraph repair changes it. Title/channel/date/duration/source
 URL go into the source note and report; downloads include the
 timestamped transcript and YouTube metadata JSON. PDF, Word, EPUB,
 cover/scene images, chat, search, notes, queue, pre-check and family
@@ -591,17 +613,38 @@ is normally empty for YouTube prose.
 
 Exact Web UI steps:
 
-1. **Settings & Access → Setup status**: confirm *YouTube fetch
-   (yt-dlp)*, *YouTube audio decode (ffmpeg)* and *YouTube
-   transcription (local Whisper)*. If missing, that is a one-time
-   setup (`requirements-youtube.txt` into the Telugu Book `.venv`,
-   plus ffmpeg on the Mac — ask Muse to do it); normal use after
-   setup needs no command prompt.
+1. **Settings & Access → Setup status → Install YouTube tools**
+   (on the Mac/localhost only; family editor/viewer access cannot
+   install tools). One click installs `requirements-youtube.txt`
+   (yt-dlp + local Whisper) into the running app's `.venv` and
+   ffmpeg through Homebrew when available, with progress and a live
+   install log in the page. First install downloads packages and can
+   take several minutes; keep the Mac awake and do not start/resume
+   a book until it finishes. If a YouTube job already failed because
+   yt-dlp was missing, do not recreate it — after setup succeeds, go
+   to **My Books**, select that job, and click **Resume**. If
+   Homebrew itself is missing, the page says so; install Homebrew
+   once from https://brew.sh (macOS may ask for your password),
+   relaunch **Start Telugu Book.command**, and click the button
+   again. No command-prompt setup is needed.
 2. **New Book → YouTube URL**: paste the link. Choose the
-   **Transcription model** (sizes shown; default Large v3 Turbo
-   ~1.6 GB first download; Tiny ~75 MB, Base ~145 MB, Small ~465 MB,
-   Medium ~1.5 GB, Large v3 ~3.1 GB). First use downloads it once,
-   then transcription is local/offline.
+   **Transcription model** (sizes shown; default **Large v3**
+   ~3.1 GB first download — recommended for Telugu/Indic speech,
+   singing and music; Large v3 Turbo ~1.6 GB is faster for clear
+   speech; Tiny ~75 MB, Base ~145 MB, Small ~465 MB, Medium
+   ~1.5 GB). First use downloads it once, then transcription is
+   local/offline. When the title or Source language names a
+   language (e.g. "In Telugu"), Whisper is forced to that language
+   with a title/channel initial prompt and temperature 0 / beam
+   search instead of auto-detect. On Resume, a transcript chunk
+   that looks garbled (replacement characters, Cyrillic/mixed
+   scripts, repetition, invalid Telugu words) is re-transcribed
+   reusing the downloaded audio; paragraphs and the introduction
+   are then redone, images are reused. Telugu transcripts get a
+   constrained spelling/punctuation proofread (Advanced → YouTube
+   → Clean up transcript, on by default; same length/meaning or
+   the original is kept). Singing/music transcription remains
+   imperfect — check the sample.
 3. **Source language**: Auto (recommended) or English/Hindi/Sanskrit/
    Telugu. Tick **Sample first** for the first minutes (Advanced →
    YouTube → Sample minutes, default 10), check quality, then Resume
@@ -622,3 +665,41 @@ names/words (especially Sanskrit, overlapping speech, music/noise);
 the book is a draft. Private, members-only, age-restricted,
 copyright/region-blocked or still-live videos may fail with a plain
 message. Only use videos you have the right to use.
+
+## Telugu scanned PDF → Text PDF (plain OCR, Web UI only)
+
+For scanned image PDFs that are already in Telugu and only need to
+become text (no translation/pratipadartha/images):
+
+1. Open the separate **Scanned PDF → Text PDF** menu (not New Book).
+2. Choose the scanned PDF file or paste a PDF link, and the output
+   quality/size: **Balanced** (recommended; same look, aims smaller
+   than the source), **Smaller file**, or **Best quality**. Plain
+   Telugu OCR only, no translation/model/images/correction.
+3. Sample first (Pages 1-5), then **Start conversion**. Progress,
+   log and downloads are shown; Stop/Resume reuse finished page
+   checkpoints. Source → searchable-PDF file sizes are shown in the log,
+   on the conversion page and in Downloads.
+4. If Setup status says the Telugu (**tel**) OCR pack is missing:
+   **Settings & Access → Setup status → Install Telugu OCR** on the
+   Mac (one click, Homebrew `tesseract` + `tesseract-lang`), then
+   Resume the same job.
+
+Downloads show ONE primary button: **Download searchable PDF
+(same look, smaller)**, with source → output sizes — page images
+re-encoded compressed (grayscale when the scan is near-grayscale;
+Balanced steps compression down automatically until smaller than
+the source share, unless the source is already highly compressed)
+with an invisible Telugu text layer on the printed lines (Tesseract
+TSV line boxes), so text selects/copies in reading order. A small
+TXT is the only secondary download; there is no secondary plain
+PDF and no Word file. If the searchable PDF is missing/failed, the
+page shows an error with a Resume button to regenerate it (finished
+OCR checkpoints are reused) instead of offering a plain PDF.
+Resume of an older job reuses OCR text checkpoints and re-OCRs pages
+only for line boxes if they are missing. Page order
+and page breaks are preserved; headings/paragraphs are heuristic;
+unreadable pages are marked honestly, never invented. Review/Search/
+Chat work over the extracted text; edit text in Review and Resume to
+rebuild. OCR quality depends on scan quality and the tel language
+data — verify against the source before publication.

@@ -20,9 +20,9 @@ if not any(importlib.util.find_spec(m) for m in
     missing.append("local Whisper (mlx-whisper/faster-whisper)")
 if missing:
     print("YouTube books: one-time setup missing: " + ", ".join(missing))
-    print("PDF/webpage books work normally. For YouTube, ask Muse to "
-          "install requirements-youtube.txt + ffmpeg once; after that "
-          "YouTube is Web-UI-only. See Settings & Access -> Setup status.")
+    print("PDF/webpage books work normally. For YouTube, open "
+          "Settings & Access -> Setup status -> Install YouTube tools "
+          "in the Web UI (this Mac only).")
 else:
     print("YouTube books: yt-dlp + ffmpeg + local Whisper ready.")
 ' 2>/dev/null || true

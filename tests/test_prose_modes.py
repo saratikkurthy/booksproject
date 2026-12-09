@@ -32,8 +32,8 @@ class ProseFakeLLM:
             # Review pass returns the draft unchanged (extract after label).
             return prompt.split("Draft Telugu translation:")[-1].strip()
         if "river" in prompt or "नदी" in prompt:
-            return "ఆ నది గ్రామం గుండా ప్రవహించింది."
-        return "ఇది తెలుగు అనువాదం."
+            return "ఆ నది గ్రామం గుండా " + " ".join(f"పదం{i}" for i in range(18)) + "."
+        return " ".join(f"పదం{i}" for i in range(24)) + "."
 
 
 def run_prose(tmp, source_language, text):

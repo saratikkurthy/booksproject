@@ -48,6 +48,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hindi", dest="source_language",
                    action="store_const", const="hindi",
                    help="Alias for --source-language hindi")
+    p.add_argument("--telugu-text", dest="conversion_mode",
+                   action="store_const", const="telugu-text",
+                   default="book",
+                   help="Plain conversion: scanned Telugu PDF -> "
+                        "searchable same-look PDF + TXT (tel OCR only; "
+                        "no translation/pratipadartha/images). "
+                        "Distinct from --source-language telugu verse "
+                        "mode. The Web UI option is primary.")
     p.add_argument("--ocr-only", action="store_true",
                    help="OCR + save raw text only, no LLM calls (judge OCR quality first)")
     p.add_argument("--sample", action="store_true",
@@ -157,6 +165,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         pages=pages,
         dpi=args.dpi,
         source_language=args.source_language,
+        conversion_mode=args.conversion_mode,
         ocr=args.ocr,
         force_ocr=args.force_ocr,
         ocr_langs=args.ocr_langs,

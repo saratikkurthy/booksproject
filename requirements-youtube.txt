@@ -1,6 +1,8 @@
 # YouTube video -> Telugu book (optional, one-time setup).
-# Install into the Telugu Book .venv once, plus ffmpeg on the Mac
-# (brew install ffmpeg). Normal YouTube use after setup is Web-UI-only.
+# Installed from the Web UI: Settings & Access -> Setup status ->
+# Install YouTube tools (localhost only). That runs pip with this fixed
+# file into the running app's environment and installs ffmpeg through
+# Homebrew when available. No command prompt is needed.
 #
 # yt-dlp fetches ONLY the YouTube URL the user pasted (metadata/audio/
 # captions). Transcription is fully local (Whisper on this machine);

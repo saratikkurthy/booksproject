@@ -192,7 +192,9 @@ class SetupAndCaptionTests(unittest.TestCase):
             which=lambda name: None, find_spec=lambda name: None,
             system="Darwin", machine="arm64")
         self.assertFalse(missing["audio_ready"])
-        self.assertIn("requirements-youtube.txt", missing["setup_hint"])
+        self.assertIn("Install YouTube tools", missing["setup_hint"])
+        self.assertIn("Resume the same YouTube job",
+                      missing["setup_hint"])
 
     def test_caption_choice_and_parse(self):
         meta = {"subtitle_languages": ["hi", "en"],
@@ -339,7 +341,7 @@ class FakeLLM:
             return "అధ్యాయం"
         if "strict" in prompt and "editor" in prompt:
             return prompt.split("Draft Telugu translation:")[-1].strip()
-        return "ఇది తెలుగు అనువాదం, నది బోధన గురించి."
+        return " ".join(f"పదం{i}" for i in range(24)) + "."
 
 
 def run_pipeline_youtube(tmp, llm, sample=False):

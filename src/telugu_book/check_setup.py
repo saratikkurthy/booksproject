@@ -12,6 +12,7 @@ from .config import Config
 from .docx_book import find_libreoffice
 from .images import image_backend_available
 from .llm import LocalLLM, estimate_model_memory_gb, system_memory_gb
+from .pdf_pages import telugu_ocr_status
 from .youtube import youtube_setup_status
 
 
@@ -80,6 +81,18 @@ def run_checks(config: Config) -> list[Check]:
             else f"missing {missing}: brew install tesseract-lang",
         ))
 
+    tel_ocr = telugu_ocr_status()
+    tel_needed = (config.is_telugu_text
+                  or config.source_language == "telugu"
+                  or "tel" in config.ocr_langs.split("+"))
+    checks.append(Check(
+        "Telugu OCR (tesseract tel pack)",
+        bool(tel_ocr["tesseract"] and tel_ocr["tel"]),
+        "installed (tel)" if tel_ocr["tel"] else
+        "missing: Settings & Access -> Setup status -> Install "
+        "Telugu OCR (one click, Homebrew tesseract-lang)",
+        required=tel_needed))
+
     soffice = find_libreoffice()
     checks.append(Check("LibreOffice (DOCX->PDF)", bool(soffice),
                         soffice or "brew install --cask libreoffice"))
@@ -94,7 +107,10 @@ def run_checks(config: Config) -> list[Check]:
 
     llm = LocalLLM(config.llm_backend, config.llm_model, config.llm_url, timeout=15, retries=1)
     ok, detail = llm.health()
-    checks.append(Check(f"Local LLM ({config.llm_model})", ok, detail))
+    checks.append(Check(
+        f"Local LLM ({config.llm_model})", ok, detail,
+        required=not (config.is_telugu_text
+                      and not config.ocr_correction)))
 
     needed = estimate_model_memory_gb(config.llm_model)
     total = system_memory_gb()
@@ -115,19 +131,20 @@ def run_checks(config: Config) -> list[Check]:
     checks.append(Check(
         "YouTube fetch (yt-dlp)", yt["yt_dlp"],
         yt["yt_dlp_detail"] if yt["yt_dlp"] else
-        "optional, YouTube books only: install requirements-youtube.txt "
-        "into .venv once", required=False))
+        "optional, YouTube books only: Settings & Access -> Setup "
+        "status -> Install YouTube tools (on the Mac)", required=False))
     checks.append(Check(
         "YouTube audio decode (ffmpeg)", yt["ffmpeg"],
         yt["ffmpeg_detail"] if yt["ffmpeg"] else
-        "optional, YouTube books only: brew install ffmpeg",
+        "optional, YouTube books only: Settings & Access -> Setup "
+        "status -> Install YouTube tools (Homebrew ffmpeg)",
         required=False))
     checks.append(Check(
         "YouTube transcription (local Whisper)", bool(yt["engine"]),
         f"{yt['engine']} ready; model downloads once on first use"
         if yt["engine"] else
-        "optional, YouTube books only: install requirements-youtube.txt "
-        "(mlx-whisper on Apple Silicon, else faster-whisper)",
+        "optional, YouTube books only: Settings & Access -> Setup "
+        "status -> Install YouTube tools (local Whisper)",
         required=False))
 
     try:

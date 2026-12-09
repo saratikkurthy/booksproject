@@ -101,7 +101,7 @@ class Config:
     youtube_url: str | None = None
     youtube_use_captions: bool = False
     youtube_transcription_engine: str = "auto"  # auto|mlx-whisper|faster-whisper|openai-whisper
-    youtube_transcription_model: str = "large-v3-turbo"
+    youtube_transcription_model: str = "large-v3"
     youtube_show_timestamps: bool = False
     youtube_cleanup_transcript: bool = True
     youtube_max_videos: int = 20
@@ -121,6 +121,14 @@ class Config:
     # telugu = Telugu-script Sanskrit verse mode with the same fields;
     # hindi/english = prose paragraph translation to Telugu.
     source_language: str = "sanskrit"
+    # book = the modes above. telugu-text = plain conversion of a
+    # scanned Telugu PDF to one searchable same-look PDF + TXT (tel OCR
+    # only; no translation, pratipadartha, introduction or images).
+    # Distinct from source_language="telugu" verse mode.
+    conversion_mode: str = "book"  # book | telugu-text
+    # Searchable (same-look) PDF image quality for telugu-text mode:
+    # balanced (default, aims smaller than source) | smaller | best.
+    scanned_pdf_quality: str = "balanced"
 
     ocr: bool = True
     # Ignore a digital text layer and OCR the rendered page instead.
@@ -217,6 +225,12 @@ class Config:
     cancel_event: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.conversion_mode = (self.conversion_mode or "book").strip().lower()
+        if self.conversion_mode == "telugu-text":
+            # Plain Telugu OCR conversion: never verse/translation mode.
+            self.source_language = "telugu"
+            self.images = False
+            self.include_glossary = False
         self.generation_mode = (self.generation_mode or "single").strip().lower()
         self.review_mode = (self.review_mode or "flagged").strip().lower()
         if not self.quality_review:
@@ -243,12 +257,21 @@ class Config:
         every spoken language (including Sanskrit and Telugu), never
         pratipadartha verse mode.
         """
-        return self.is_youtube or self.source_language in {"hindi", "english"}
+        return (self.is_youtube or self.is_telugu_text
+                or self.source_language in {"hindi", "english"})
+
+    @property
+    def is_telugu_text(self) -> bool:
+        """Plain scanned-Telugu-PDF -> text-PDF conversion mode."""
+        return (getattr(self, "conversion_mode", "book") or "book") \
+            .strip().lower() == "telugu-text"
 
     @property
     def is_telugu(self) -> bool:
-        """Telugu-script Sanskrit verse mode (not Telugu YouTube prose)."""
-        return self.source_language == "telugu" and not self.is_youtube
+        """Telugu-script Sanskrit verse mode (not Telugu YouTube prose,
+        and not plain Telugu scanned-text conversion)."""
+        return (self.source_language == "telugu" and not self.is_youtube
+                and not self.is_telugu_text)
 
     @property
     def effective_image_style(self) -> str:
@@ -267,6 +290,23 @@ class Config:
         return self.image_style
 
     def validate(self) -> None:
+        self.conversion_mode = (self.conversion_mode or "book").strip().lower()
+        if self.conversion_mode not in {"book", "telugu-text"}:
+            raise ValueError(
+                "Conversion mode must be book or telugu-text")
+        self.scanned_pdf_quality = (
+            self.scanned_pdf_quality or "balanced").strip().lower()
+        if self.scanned_pdf_quality not in {"balanced", "smaller", "best"}:
+            raise ValueError(
+                "Scanned PDF quality must be balanced, smaller or best")
+        if self.is_telugu_text:
+            if self.is_website or self.is_youtube:
+                raise ValueError(
+                    "Telugu scanned PDF -> Text PDF needs a PDF file "
+                    "or PDF link, not a webpage/YouTube source")
+            self.source_language = "telugu"
+            self.images = False
+            self.include_glossary = False
         # Re-normalize in case a caller mutated the field after creation.
         self.generation_mode = (self.generation_mode or "single").strip().lower()
         self.review_mode = (self.review_mode or "flagged").strip().lower()
@@ -285,7 +325,7 @@ class Config:
         self.youtube_transcription_engine = (
             self.youtube_transcription_engine or "auto").strip().lower()
         self.youtube_transcription_model = (
-            self.youtube_transcription_model or "large-v3-turbo").strip().lower()
+            self.youtube_transcription_model or "large-v3").strip().lower()
         if self.youtube_transcription_engine not in {
                 "auto", "mlx-whisper", "faster-whisper", "openai-whisper"}:
             raise ValueError(

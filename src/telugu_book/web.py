@@ -45,6 +45,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import APP_BUILD
 from .config import (
     DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE, Config,
     normalize_source_language)
@@ -65,6 +66,9 @@ from .website import (assert_public_url, crawl_result_to_website_data,
 from .youtube import (TRANSCRIPTION_MODELS, YouTubeCancelled,
                       fetch_youtube_metadata, parse_youtube_url,
                       youtube_setup_status)
+from .youtube_setup import YouTubeToolsInstaller
+from .ocr_setup import TeluguOcrInstaller
+from .pdf_pages import telugu_ocr_status
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -344,7 +348,8 @@ def load_processed_chunks(job_dir: Path,
                         else f"Paragraph {v.get('global_index') or v.get('number')} "
                         f"(PDF page {v.get('source_page')})"
                         if v.get('kind') == 'paragraph'
-                        or v.get('source_language') in {'hindi', 'english'}
+                        or v.get('source_language') in {
+                            'hindi', 'english', 'telugu-text'}
                         else f"Verse {v.get('number') or v.get('global_index')} "
                         f"(PDF page {v.get('source_page')})"),
                     "timestamp_label": v.get("timestamp_label", ""),
@@ -503,7 +508,8 @@ _BOOL_FALSE = {"0", "false", "off", "no", ""}
 # Options that identify a job's checkpoints/output files. They are chosen
 # at creation and shown read-only afterwards; changing them mid-job would
 # orphan checkpoints, chat sources and downloads.
-IMMUTABLE_JOB_OPTIONS = ("source_language", "output_name")
+IMMUTABLE_JOB_OPTIONS = ("source_language", "output_name",
+                         "conversion_mode")
 
 
 def _default_web_options() -> dict:
@@ -518,6 +524,8 @@ def _default_web_options() -> dict:
         "max_verses": None,
         "output_name": cfg.output_name,
         "source_language": cfg.source_language,
+        "conversion_mode": cfg.conversion_mode,
+        "scanned_pdf_quality": cfg.scanned_pdf_quality,
         "model": None,  # filled from installed Ollama models
         "correction_model": None,
         "review_model": None,
@@ -655,6 +663,12 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             merged["output_name"], "Output file name", 80) or "telugu-book",
         "source_language": normalize_source_language(
             merged["source_language"]),
+        "conversion_mode": _choice_from(
+            merged.get("conversion_mode") or "book", "Conversion mode",
+            {"book", "telugu-text"}),
+        "scanned_pdf_quality": _choice_from(
+            merged.get("scanned_pdf_quality") or "balanced",
+            "Scanned PDF quality", {"balanced", "smaller", "best"}),
         "model": _model_from(merged["model"], "Local model")
                  or default_model(),
         "correction_model": _model_from(
@@ -728,7 +742,7 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             "YouTube transcription engine",
             {"auto", "mlx-whisper", "faster-whisper", "openai-whisper"}),
         "youtube_transcription_model": _choice_from(
-            merged.get("youtube_transcription_model") or "large-v3-turbo",
+            merged.get("youtube_transcription_model") or "large-v3",
             "YouTube transcription model", set(TRANSCRIPTION_MODELS)),
         "youtube_show_timestamps": _bool_from(
             merged.get("youtube_show_timestamps", False),
@@ -746,6 +760,13 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             merged.get("youtube_sample_minutes", 10),
             "YouTube sample minutes", 1, 180),
     }
+    if options["conversion_mode"] == "telugu-text":
+        # Plain Telugu OCR conversion, distinct from Telugu verse mode.
+        options["source_language"] = "telugu"
+        options["images"] = False
+        options["include_glossary"] = False
+        options["quality_model"] = None
+        options["review_model"] = None
     # Legacy jobs stored only quality_review: False meant no review.
     # New UI sends review_mode; keep the bool in sync either way.
     if "review_mode" not in fields and not options["quality_review"]:
@@ -776,6 +797,8 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         # Auto resolves after website extraction; validate as Sanskrit.
         source_language=("sanskrit" if options["source_language"] == "auto"
                          else options["source_language"]),
+        conversion_mode=options["conversion_mode"],
+        scanned_pdf_quality=options["scanned_pdf_quality"],
         ocr_langs=options["ocr_langs"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
@@ -841,6 +864,8 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         pages=None if is_youtube else options["pages"],
         dpi=options["dpi"],
         source_language=options["source_language"],
+        conversion_mode=options["conversion_mode"],
+        scanned_pdf_quality=options["scanned_pdf_quality"],
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
@@ -962,33 +987,87 @@ class JobManager:
             out["options"] = job.get("options") or {}
         out["chat_messages"] = len(job.get("chat", []))
         out["downloads"] = self._downloads(job)
+        out["file_sizes"] = self._file_sizes(job)
         out["queue_position"] = self.job_queue.position(job["id"])
         out["queued"] = job["id"] in self.job_queue.queued_ids()
         return out
 
+    def _file_sizes(self, job: dict) -> dict:
+        """Input vs searchable-PDF sizes for scanned jobs.
+
+        The comparison refers to the searchable same-look PDF only.
+        There is no secondary plain-text PDF for scanned jobs, so a
+        stale plain PDF from an older build is never used here.
+        """
+        job_dir = self.job_dir(job["id"])
+        name = (job.get("options") or {}).get("output_name") or "telugu-book"
+        telugu_text = (job.get("options") or {}).get(
+            "conversion_mode") == "telugu-text"
+        paths = {
+            "input_pdf_bytes": job_dir / "input.pdf",
+            "txt_bytes": job_dir / "output" / f"{name}.txt",
+            "searchable_scan_pdf_bytes": (
+                job_dir / "output" / f"{name}-searchable-scan.pdf"),
+        }
+        if not telugu_text:
+            paths["text_pdf_bytes"] = job_dir / "output" / f"{name}.pdf"
+            paths["docx_bytes"] = job_dir / "output" / f"{name}.docx"
+        sizes = {key: (path.stat().st_size if path.is_file() else None)
+                 for key, path in paths.items()}
+        if telugu_text:
+            sizes["text_pdf_bytes"] = None
+            sizes["docx_bytes"] = None
+        source = sizes["input_pdf_bytes"]
+        searchable = sizes["searchable_scan_pdf_bytes"]
+        reduction = (
+            round((source - searchable) / source * 100, 1)
+            if source and searchable is not None else None)
+        sizes["searchable_size_reduction_percent"] = reduction
+        sizes["saved_bytes"] = (
+            source - searchable
+            if source is not None and searchable is not None else None)
+        sizes["size_reduction_percent"] = reduction
+        return sizes
+
     def _downloads(self, job: dict) -> list[dict]:
         output = self.job_dir(job["id"]) / "output"
         name = (job.get("options") or {}).get("output_name") or "telugu-book"
-        candidates = [
-            ("Telugu book (PDF)", f"{name}.pdf"),
-            ("Telugu book (Word)", f"{name}.docx"),
-            ("Telugu book (EPUB)", f"{name}.epub"),
-            ("Run report", f"{name}.report.json"),
-            ("Quality flags", "quality-flags.json"),
-            ("Corrected text", f"{name}.corrected.txt"),
-            ("Raw OCR text", f"{name}.raw-ocr.txt"),
-            ("Extracted website text", f"{name}.extracted.txt"),
-            ("YouTube transcript (timestamped)", "youtube-transcript.txt"),
-            ("YouTube metadata", "youtube-metadata.json"),
-            ("Source PDF", "../input.pdf"),
-            ("Source website (HTML)", "../source.html"),
-        ]
+        telugu_text = (job.get("options") or {}).get(
+            "conversion_mode") == "telugu-text"
+        if telugu_text:
+            # ONE primary download only, plus a small TXT.  No plain
+            # text PDF (removed entirely), no Word, no duplicate
+            # searchable-scan label, no report/source clutter.
+            candidates = [
+                ("Download searchable PDF (same look, smaller)",
+                 f"{name}-searchable-scan.pdf", True),
+                ("Telugu plain text (TXT)", f"{name}.txt", False),
+            ]
+        else:
+            candidates = [
+                ("Telugu book (PDF)", f"{name}.pdf", True),
+                ("Telugu book (Word)", f"{name}.docx", False),
+                ("Telugu plain text (TXT)", f"{name}.txt", False),
+                ("Telugu book (EPUB)", f"{name}.epub", False),
+                ("Run report", f"{name}.report.json", False),
+                ("Quality flags", "quality-flags.json", False),
+                ("Corrected text", f"{name}.corrected.txt", False),
+                ("Raw OCR text", f"{name}.raw-ocr.txt", False),
+                ("Extracted website text", f"{name}.extracted.txt", False),
+                ("YouTube transcript (timestamped)",
+                 "youtube-transcript.txt", False),
+                ("YouTube metadata", "youtube-metadata.json", False),
+                ("Source PDF", "../input.pdf", False),
+                ("Source website (HTML)", "../source.html", False),
+            ]
         downloads = []
-        for label, name in candidates:
-            path = (output / name).resolve()
+        for label, filename, primary in candidates:
+            path = (output / filename).resolve()
             if path.is_file():
-                downloads.append({"label": label, "name": Path(name).name,
-                                  "size": path.stat().st_size})
+                downloads.append({"label": label,
+                                  "name": Path(filename).name,
+                                  "size": path.stat().st_size,
+                                  "primary": primary})
         return downloads
 
     # -- events ------------------------------------------------------------
@@ -1101,6 +1180,23 @@ class JobManager:
         return {"queued": self.job_queue.queued_ids(),
                 "running": self.job_queue.running_id(),
                 "order": self.job_queue.order()}
+
+    def active_work(self) -> list[str]:
+        """Titles of queued/running jobs or audio generation.
+
+        Used to stop a tools install from changing Python packages /
+        ffmpeg underneath work that is already in progress.
+        """
+        active = [
+            str(job.get("title") or job.get("id") or "book")
+            for job in self.jobs.values()
+            if job.get("status") in {"queued", "running", "downloading"}]
+        for job_id in list(self._audio_stop):
+            job = self.jobs.get(job_id) or {}
+            title = str(job.get("title") or job_id)
+            if title not in active:
+                active.append(title + " (audio)")
+        return active
 
     def queue_move(self, job_id: str, direction: int) -> dict:
         self.job_queue.move(job_id, direction)
@@ -2128,8 +2224,16 @@ Do not share this code publicly.</p>
 
 
 class WebApp:
-    def __init__(self, data_dir: Path = Path("web-data"), **manager_kwargs):
+    def __init__(self, data_dir: Path = Path("web-data"),
+                 youtube_installer=None, telugu_ocr_installer=None,
+                 **manager_kwargs):
         self.manager = JobManager(Path(data_dir), **manager_kwargs)
+        # One-click YouTube tools setup; exposed only to localhost.
+        self.youtube_installer = youtube_installer or \
+            YouTubeToolsInstaller()
+        # One-click Telugu OCR (tesseract + tel) setup; localhost only.
+        self.telugu_ocr_installer = telugu_ocr_installer or \
+            TeluguOcrInstaller()
         self.port = 8765
         self._client_ip_override: str | None = None  # tests simulate LAN
         self._code_lock = threading.Lock()
@@ -2359,6 +2463,42 @@ class WebApp:
                               "& Access)"}, 403)
                 return False
 
+            def require_local_admin(self) -> bool:
+                """Tools installation is localhost/admin only.
+
+                A remote editor/viewer code must never be able to make
+                the Mac download/install packages, even though editors
+                can run books.
+                """
+                if self.is_local and self.role == "admin" and \
+                        role_can(self.role, "install-tools"):
+                    return True
+                self.send_json(
+                    {"error": "Tool installation can only be "
+                              "started on this Mac (localhost). "
+                              "Family/editor/viewer access cannot "
+                              "install tools."}, 403)
+                return False
+
+            def block_if_installing(self) -> bool:
+                """True when a heavy action may proceed."""
+                if app.youtube_installer.running:
+                    self.send_json(
+                        {"error": "YouTube tools are installing. Wait "
+                                  "for setup to finish, then "
+                                  "start/resume the book.",
+                         "install": app.youtube_installer.state()}, 409)
+                    return False
+                if app.telugu_ocr_installer.running:
+                    self.send_json(
+                        {"error": "Telugu OCR is installing. Wait for "
+                                  "setup to finish, then start/resume "
+                                  "the book.",
+                         "install": app.telugu_ocr_installer.state()},
+                        409)
+                    return False
+                return True
+
             def send_login(self, status=200, error="", retry_after=None):
                 body = LOGIN_HTML.replace(
                     "__ERROR__",
@@ -2437,7 +2577,7 @@ class WebApp:
                         self.wfile.write(body)
                     elif path == "/api/health":
                         query = urllib.parse.parse_qs(parsed.query)
-                        self.send_json(health(
+                        payload = health(
                             backend=(query.get("llm_backend") or ["ollama"])[0],
                             llm_url=(query.get("llm_url") or
                                      ["http://127.0.0.1:11434"])[0],
@@ -2446,7 +2586,36 @@ class WebApp:
                                              or ["sanskrit"])[0],
                             ocr_langs=(query.get("ocr_langs") or [""])[0],
                             image_model=(query.get("image_model")
-                                         or [""])[0]))
+                                         or [""])[0],
+                            conversion_mode=(
+                                query.get("conversion_mode")
+                                or ["book"])[0])
+                        payload["can_install_youtube_tools"] = bool(
+                            self.is_local and self.role == "admin")
+                        payload["can_install_telugu_ocr"] = bool(
+                            self.is_local and self.role == "admin")
+                        # Install log/state is shown only on the Mac.
+                        if self.is_local:
+                            payload["youtube_install"] = \
+                                app.youtube_installer.state()
+                            payload["telugu_ocr_install"] = \
+                                app.telugu_ocr_installer.state()
+                        self.send_json(payload)
+                    elif path == "/api/setup/youtube":
+                        if not self.require_local_admin():
+                            return
+                        self.send_json({
+                            "install": app.youtube_installer.state(),
+                            "youtube": youtube_setup_status(),
+                            "can_install": True})
+                    elif path == "/api/setup/telugu-ocr":
+                        if not self.require_local_admin():
+                            return
+                        self.send_json({
+                            "install":
+                                app.telugu_ocr_installer.state(),
+                            "telugu_ocr": telugu_ocr_status(),
+                            "can_install": True})
                     elif path == "/api/models":
                         query = urllib.parse.parse_qs(parsed.query)
                         url = (query.get("llm_url") or
@@ -2660,6 +2829,59 @@ class WebApp:
                         role = str(payload.get("role") or "editor")
                         self.send_json({"code": app.regenerate_code(role),
                                         "role": role})
+                    elif path == "/api/setup/youtube/install":
+                        # Browser payload is ignored completely: the
+                        # installer uses fixed argv/requirements only.
+                        self.read_body()
+                        if not self.require_local_admin():
+                            return
+                        active = manager.active_work()
+                        if active:
+                            self.send_json(
+                                {"error": "A book is queued/running "
+                                          f"({active[0]}). Wait for it "
+                                          "to finish or stop it before "
+                                          "installing YouTube tools, so "
+                                          "packages do not change "
+                                          "underneath running work.",
+                                 "install":
+                                     app.youtube_installer.state()},
+                                409)
+                            return
+                        started, state = app.youtube_installer.start()
+                        if not started:
+                            self.send_json(
+                                {"error": "YouTube tools are already "
+                                          "installing. Watch the "
+                                          "install log below.",
+                                 "install": state}, 409)
+                            return
+                        self.send_json({"install": state}, 202)
+                    elif path == "/api/setup/telugu-ocr/install":
+                        self.read_body()  # payload ignored; fixed argv
+                        if not self.require_local_admin():
+                            return
+                        active = manager.active_work()
+                        if active:
+                            self.send_json(
+                                {"error": "A book is queued/running "
+                                          f"({active[0]}). Wait for it "
+                                          "to finish or stop it before "
+                                          "installing Telugu OCR.",
+                                 "install":
+                                     app.telugu_ocr_installer.state()},
+                                409)
+                            return
+                        started, state = \
+                            app.telugu_ocr_installer.start()
+                        if not started:
+                            self.send_json(
+                                {"error": "Telugu OCR is already "
+                                          "installing. Watch the "
+                                          "install log below.",
+                                 "install": state}, 409)
+                            return
+                        self.send_json({"install": state}, 202)
                     elif path == "/api/precheck/youtube":
                         if not self.require_role("create"):
                             return
@@ -2749,9 +2971,29 @@ class WebApp:
                         finally:
                             tmp_path.unlink(missing_ok=True)
                         units = analysis.get("estimated_units") or 0
-                        analysis["time_estimate"] = estimate_time(
-                            units, model=fields.get("model"),
-                            workers=_workers_from(fields.get("workers", 4)))
+                        if fields.get("conversion_mode") == "telugu-text":
+                            # Plain OCR: no per-verse LLM generation.
+                            _sel = analysis.get("selected_pages") or []
+                            selected = (len(_sel) if isinstance(_sel, list)
+                                        else _sel) or analysis.get(
+                                            "page_count") or 0
+                            analysis["conversion_mode"] = "telugu-text"
+                            analysis.setdefault("warnings", []).append(
+                                "Telugu scanned PDF -> Text PDF: plain "
+                                "tel OCR only (no translation/images); "
+                                "check Setup status for the tel pack.")
+                            analysis["time_estimate"] = {
+                                "minutes_low": max(1, round(selected * 0.2)),
+                                "minutes_high": max(2, round(selected * 1.5)),
+                                "assumptions": "OCR only, roughly "
+                                               "0.2-1.5 min/page; "
+                                               "optional LLM correction "
+                                               "adds time."}
+                        else:
+                            analysis["time_estimate"] = estimate_time(
+                                units, model=fields.get("model"),
+                                workers=_workers_from(
+                                    fields.get("workers", 4)))
                         self.send_json({"precheck": analysis})
                     elif match := re.fullmatch(
                             r"/api/queue/([a-f0-9]{12})/(move|cancel)", path):
@@ -2775,6 +3017,8 @@ class WebApp:
                     elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/audio/generate", path):
                         if not self.require_role("regenerate"):
+                            return
+                        if not self.block_if_installing():
                             return
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -2830,6 +3074,8 @@ class WebApp:
                     elif path == "/api/jobs":
                         if not self.require_role("create"):
                             return
+                        if not self.block_if_installing():
+                            return
                         self.create_job()
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/chat", path):
                         job = self.job_or_404(match.group(1))
@@ -2852,6 +3098,8 @@ class WebApp:
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/add-pages", path):
                         if not self.require_role("start"):
                             return
+                        if not self.block_if_installing():
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2863,6 +3111,8 @@ class WebApp:
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/resume", path):
                         if not self.require_role("resume"):
+                            return
+                        if not self.block_if_installing():
                             return
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -2878,6 +3128,8 @@ class WebApp:
                             path):
                         if not self.require_role("regenerate"):
                             return
+                        if not self.block_if_installing():
+                            return
                         job = self.job_or_404(match.group(1))
                         if job:
                             payload = json.loads(self.read_body() or b"{}")
@@ -2890,6 +3142,8 @@ class WebApp:
                             r"/api/jobs/([a-f0-9]{12})/regenerate-bhavam",
                             path):
                         if not self.require_role("regenerate"):
+                            return
+                        if not self.block_if_installing():
                             return
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -2969,6 +3223,12 @@ class WebApp:
                     else:
                         assert_public_url(url)
                     options = _options_from(payload)
+                    if (options["conversion_mode"] == "telugu-text"
+                            and source_type != "url"):
+                        raise ValueError(
+                            "Telugu scanned PDF -> Text PDF needs a "
+                            "PDF file or PDF link, not a "
+                            "webpage/YouTube source")
                     if source_type == "website":
                         # Pages do not apply; sample = first paragraphs.
                         options["pages"] = None
@@ -3031,9 +3291,11 @@ class WebApp:
 def health(backend: str = "ollama",
            llm_url: str = "http://127.0.0.1:11434",
            model: str = "", source_language: str = "sanskrit",
-           ocr_langs: str = "", image_model: str = "") -> dict:
+           ocr_langs: str = "", image_model: str = "",
+           conversion_mode: str = "book") -> dict:
     """Setup status for the Web UI (the in-browser equivalent of --check)."""
-    checks = []
+    checks = [{"label": "Telugu Book build", "ok": True,
+               "detail": APP_BUILD}]
     for label, command in [("Tesseract", "tesseract"),
                            ("LibreOffice", "soffice")]:
         found = shutil.which(command) or (
@@ -3046,7 +3308,8 @@ def health(backend: str = "ollama",
     # OCR language packs needed for the selected source language.
     try:
         wanted = ocr_langs or Config(
-            source_language=source_language).ocr_langs
+            source_language=source_language,
+            conversion_mode=conversion_mode).ocr_langs
     except Exception:
         wanted = ocr_langs or "san+hin"
     tesseract = shutil.which("tesseract")
@@ -3065,6 +3328,17 @@ def health(backend: str = "ollama",
         except Exception as exc:
             checks.append({"label": f"OCR languages ({wanted})",
                            "ok": False, "detail": str(exc)})
+    tel_ocr = telugu_ocr_status()
+    tel_needed = (conversion_mode == "telugu-text"
+                  or source_language == "telugu"
+                  or "tel" in wanted.split("+"))
+    checks.append({
+        "label": "Telugu OCR (tesseract tel pack)",
+        "ok": bool(tel_ocr["tesseract"] and tel_ocr["tel"]),
+        "optional": not tel_needed,
+        "detail": ("installed (tel)" if tel_ocr["tel"] else
+                   "Telugu (tel) pack missing — needed for Telugu "
+                   "scanned PDF -> Text PDF. " + tel_ocr["setup_hint"])})
     backend = backend if backend in {"ollama", "llamacpp"} else "ollama"
     label = "Ollama" if backend == "ollama" else "llama.cpp"
     try:
@@ -3103,7 +3377,8 @@ def health(backend: str = "ollama",
                    "no mlx-whisper/faster-whisper/openai-whisper "
                    "installed — needed only for YouTube books. "
                    + yt["setup_hint"])})
-    return {"checks": checks, "youtube": yt}
+    return {"checks": checks, "youtube": yt,
+            "telugu_ocr": tel_ocr, "build": APP_BUILD}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3304,6 +3579,13 @@ height:calc(100vh - 300px);min-height:340px}
 .loghead{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
 .loghead .big{font-size:19px;font-weight:800;color:var(--navy)}
 .logline-error{color:#ffb4ab;font-weight:700}.logline-ok{color:#9fe8bb}
+.setupbanner{border:1.5px solid #ecd27a;background:#fdf6dd;color:#5c4a08;border-radius:14px;padding:13px 15px;margin-top:12px;line-height:1.6}
+.setupbanner.ready{border-color:#bfe3cf;background:#f0faf4;color:#14532d}
+.setupbanner button{margin-top:9px}
+.installbox{border:1px solid var(--line);border-radius:15px;background:#f7f9ff;padding:15px;margin-top:14px}
+.installbox h3{margin:0 0 6px}
+.installprogress{display:flex;align-items:center;gap:12px;margin:12px 0}
+#youtubeInstallLog{overflow:auto;max-height:280px;background:#0d1c33;color:#dbe7fa;border:1px solid #1d3357;border-radius:12px;padding:13px 15px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;margin:12px 0 0}
 /* ---------- book cards ---------- */
 .jobgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));gap:15px}
 .jobgrid .empty{grid-column:1/-1}
@@ -3361,6 +3643,15 @@ padding:15px 16px;text-decoration:none;color:var(--navy);box-shadow:var(--shadow
 .dlicon{width:38px;height:38px;flex:0 0 auto;border-radius:11px;display:flex;align-items:center;justify-content:center;
 background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);font-weight:850}
 #downloads .dlsize{margin-left:auto;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap}
+#downloads a.primary-download{grid-column:1/-1;padding:22px 20px;font-size:19px;font-weight:850;border:2px solid var(--gold);background:linear-gradient(145deg,#fff8e6,#fff)}
+#downloads a.primary-download .dlicon{width:48px;height:48px;font-size:22px}
+#downloads a.small-download{padding:9px 13px;font-size:13px;box-shadow:none}
+.scanned-download{margin-top:12px}
+.scanned-download a.primary-download{display:flex;align-items:center;gap:12px;padding:18px;font-size:18px;font-weight:850;color:var(--navy);text-decoration:none;background:linear-gradient(145deg,#fff8e6,#fff);border:2px solid var(--gold);border-radius:15px}
+.scanned-download .dlsize{margin-left:auto;color:var(--muted);font-size:13px;font-weight:700;white-space:nowrap}
+.scanned-download .small-download{display:inline-block;margin-top:9px;font-size:13px}
+.download-error{margin-top:12px;padding:15px 17px;border:1.5px solid #e5a3a3;background:#fdf0f0;border-radius:15px;color:#7a1f1f}
+.download-error button{margin-top:10px}
 details.review-card{border:1px solid var(--line);border-radius:15px;padding:13px 17px;margin:11px 0;background:#fff;
 transition:border-color .15s,box-shadow .15s}
 details.review-card:hover{border-color:var(--gold);box-shadow:var(--shadow)}
@@ -3412,6 +3703,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <nav class="menu" aria-label="Main menu">
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
+  <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Scanned PDF → Text PDF</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
   <button type="button" class="navitem" data-nav="log"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span class="navlabel">Progress</span></button>
   <button type="button" class="navitem" data-nav="review"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></span><span class="navlabel">Review</span></button>
@@ -3469,9 +3761,9 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
    <input id="youtubeUrl" placeholder="https://www.youtube.com/watch?v=… or https://youtu.be/…">
    <p class="muted">The video <b>audio</b> is fetched with yt-dlp and transcribed <b>locally</b> on this Mac (Whisper), then translated paragraph-wise into Telugu. Chapters come from YouTube chapters when present, otherwise time sections. A playlist becomes one chapter per video (cap in the Advanced section). Private/age-restricted videos cannot be fetched. Only the link you paste is fetched; transcription/translation stay local.</p>
    <label>Transcription model (local Whisper)</label>
-   <select id="youtubeTranscriptionModel" data-scope="new" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo" selected>Large v3 Turbo — recommended quality/speed · ~1.6 GB first download</option><option value="large-v3">Large v3 — slowest, best accuracy · ~3.1 GB first download</option></select>
-   <p class="helptext">First use downloads the selected transcription model once (size in the label), then it runs locally/offline. Keep the Mac awake. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
-   <div id="youtubeSetupHint" class="muted">Checking YouTube setup (yt-dlp, ffmpeg, local Whisper)…</div></div>
+   <select id="youtubeTranscriptionModel" data-scope="new" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo">Large v3 Turbo — faster, good for clear speech · ~1.6 GB first download</option><option value="large-v3" selected>Large v3 — recommended for Telugu/Indic, singing &amp; music (slower, best accuracy) · ~3.1 GB first download</option></select>
+   <p class="helptext">Large v3 is recommended for Telugu/Indic speech, singing and music; Turbo is faster for clear speech. First use downloads the selected model once (size in the label), then it runs locally/offline. Keep the Mac awake. When the title or Source language names a language (e.g. Telugu), transcription is forced to that language with a title-based prompt instead of auto-detect. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
+   <div id="youtubeSetupHint" class="setupbanner" role="status">Checking YouTube setup (yt-dlp, ffmpeg, local Whisper)…</div></div>
 <div class="stephead"><span class="step">2</span>Language &amp; pages / minutes</div>
 <label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
    <option value="sanskrit" selected>Sanskrit — Devanagari verses, pratipadartha, tatparyam, vivaranam</option>
@@ -3505,7 +3797,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <label class="check"><input id="YoutubeUseCaptions" data-scope="new" data-option="youtube_use_captions" type="checkbox"> <b>Use YouTube captions if available (fast path)</b> — instead of transcribing the audio; falls back to audio transcription if no suitable captions exist</label>
   <label>Transcription engine (local)</label><select id="YoutubeTranscriptionEngine" data-scope="new" data-option="youtube_transcription_engine"><option value="auto" selected>Auto — mlx-whisper on Apple Silicon if installed, else faster-whisper, else openai-whisper</option><option value="mlx-whisper">mlx-whisper (Apple Silicon)</option><option value="faster-whisper">faster-whisper</option><option value="openai-whisper">openai-whisper</option></select>
   
-  <label class="check"><input id="YoutubeCleanupTranscript" data-scope="new" data-option="youtube_cleanup_transcript" type="checkbox" checked> Clean up transcript while translating (punctuation, fillers, obvious hearing errors)</label>
+  <label class="check"><input id="YoutubeCleanupTranscript" data-scope="new" data-option="youtube_cleanup_transcript" type="checkbox" checked> Clean up transcript (Telugu: spelling/punctuation proofread only, same length; other languages: while translating)</label>
   <label class="check"><input id="YoutubeShowTimestamps" data-scope="new" data-option="youtube_show_timestamps" type="checkbox"> Show timestamps [MM:SS] before paragraphs in PDF/Word/EPUB</label>
   <label>Maximum playlist videos</label><input id="YoutubeMaxVideos" data-scope="new" data-option="youtube_max_videos" type="number" value="20" min="1" max="100">
   <label>Time-section length (minutes, when the video has no chapters)</label><input id="YoutubeSectionMinutes" data-scope="new" data-option="youtube_section_minutes" type="number" value="10" min="1" max="120">
@@ -3551,6 +3843,27 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <div id="uploadProgress" class="muted" style="margin-top:8px"></div></div>
  </div>
 </section>
+<section class="view narrow" id="view-scanned" data-view="scanned" hidden>
+ <div class="card">
+  <h2>Scanned PDF → Text PDF</h2>
+  <p class="muted">Convert a scanned Telugu PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with Telugu text you can select and copy in reading order. Plain OCR only — no translation, no model, no images, nothing else.</p>
+  <div id="teluguOcrSetupHint" class="setupbanner" role="status">Checking Telugu OCR (tesseract tel)…</div>
+  <label>Scanned PDF from this computer</label>
+  <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf">
+  <label>Or PDF link</label>
+  <input id="scannedPdfUrl" placeholder="Direct PDF link or archive.org book link">
+  <p class="helptext">Choose a file <b>or</b> paste a link — not both.</p>
+  <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, or leave blank for the full PDF.</p><input id="scannedPages" placeholder="1-5 sample · blank = full PDF"></div></div>
+  <label class="check"><input id="scannedSample" type="checkbox"> <b>Sample first</b> — convert pages 1–5 and check the text before the full PDF.</label>
+  <label>Output quality / size</label>
+  <select id="scannedQuality"><option value="balanced" selected>Balanced (recommended) — same look, aims smaller than source</option><option value="smaller">Smaller file — stronger compression, slightly softer pages</option><option value="best">Best quality — sharpest pages, may not be smaller</option></select>
+  <div class="field-error" id="scannedError" role="alert"></div>
+  <button id="startScanned" style="width:100%">▶ Start conversion</button>
+  <div id="scannedUploadProgress" class="muted" style="margin-top:8px"></div>
+  <div id="scannedStatus" class="summarybox" style="margin-top:14px">No conversion selected yet. Finished pages are checkpointed — you can stop and Resume from My Books.</div>
+  <div class="row"><button type="button" class="secondary" onclick="showView('log')">View progress / log</button><button type="button" class="secondary" onclick="showView('downloads')">Downloads</button></div>
+ </div>
+</section>
 <section class="view" id="view-jobs" data-view="jobs" hidden>
  <div class="card"><div class="jobtools"><input id="jobSearch" type="search" placeholder="Search books / jobs…" aria-label="Search jobs">
   <div class="filterchips" role="group" aria-label="Filter by status">
@@ -3589,6 +3902,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <label>Subtitle</label><input id="moreSubtitle" data-scope="more" data-option="subtitle" type="text" value="" placeholder="" >
   <label>Source note</label><input id="moreSourceNote" data-scope="more" data-option="source_note" type="text" value="" placeholder="" >
   <label>Source language (set at job creation)</label><input id="moreSourceLanguage" disabled>
+  <label>Conversion mode (set at job creation)</label><input id="moreConversionMode" disabled>
   <label>Output file name (set at job creation)</label><input id="moreOutputName" disabled>
   <label>Pages in this job (Resume only; use Process more pages to add)</label><input id="moreJobPages" data-scope="more" data-option="pages" type="text" value="" placeholder="blank = full book" >
   <label class="check"><input id="moreSample" data-scope="more" data-option="sample" type="checkbox"> Sample mode (PDF pages 1–5; YouTube first minutes — untick and Resume for the full video)</label>
@@ -3598,8 +3912,8 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <p class="muted">Default: the video <b>audio</b> is fetched and transcribed locally. Captions are only a fast-path option below.</p>
   <label class="check"><input id="moreYoutubeUseCaptions" data-scope="more" data-option="youtube_use_captions" type="checkbox"> <b>Use YouTube captions if available (fast path)</b> — instead of transcribing the audio; falls back to audio transcription if no suitable captions exist</label>
   <label>Transcription engine (local)</label><select id="moreYoutubeTranscriptionEngine" data-scope="more" data-option="youtube_transcription_engine"><option value="auto" selected>Auto — mlx-whisper on Apple Silicon if installed, else faster-whisper, else openai-whisper</option><option value="mlx-whisper">mlx-whisper (Apple Silicon)</option><option value="faster-whisper">faster-whisper</option><option value="openai-whisper">openai-whisper</option></select>
-  <label>Transcription model (local Whisper)</label><select id="moreYoutubeTranscriptionModel" data-scope="more" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo" selected>Large v3 Turbo — recommended quality/speed · ~1.6 GB first download</option><option value="large-v3">Large v3 — slowest, best accuracy · ~3.1 GB first download</option></select>
-  <label class="check"><input id="moreYoutubeCleanupTranscript" data-scope="more" data-option="youtube_cleanup_transcript" type="checkbox" checked> Clean up transcript while translating (punctuation, fillers, obvious hearing errors)</label>
+  <label>Transcription model (local Whisper)</label><select id="moreYoutubeTranscriptionModel" data-scope="more" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo">Large v3 Turbo — faster, good for clear speech · ~1.6 GB first download</option><option value="large-v3" selected>Large v3 — recommended for Telugu/Indic, singing &amp; music (slower, best accuracy) · ~3.1 GB first download</option></select>
+  <label class="check"><input id="moreYoutubeCleanupTranscript" data-scope="more" data-option="youtube_cleanup_transcript" type="checkbox" checked> Clean up transcript (Telugu: spelling/punctuation proofread only, same length; other languages: while translating)</label>
   <label class="check"><input id="moreYoutubeShowTimestamps" data-scope="more" data-option="youtube_show_timestamps" type="checkbox"> Show timestamps [MM:SS] before paragraphs in PDF/Word/EPUB</label>
   <label>Maximum playlist videos</label><input id="moreYoutubeMaxVideos" data-scope="more" data-option="youtube_max_videos" type="number" value="20" min="1" max="100">
   <label>Time-section length (minutes, when the video has no chapters)</label><input id="moreYoutubeSectionMinutes" data-scope="more" data-option="youtube_section_minutes" type="number" value="10" min="1" max="120">
@@ -3671,19 +3985,20 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </div></div>
 </section>
 <section class="view" id="view-downloads" data-view="downloads" hidden>
- <div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted" style="margin-top:6px">Telugu PDF, Word document, report and source files appear here when available.</p>
+ <div class="card"><div class="muted selectedJobLabel">No job selected</div><p class="muted" id="downloadsIntro" style="margin-top:6px">Downloads for the selected job appear here when available.</p>
+ <div id="sizeCompare" class="summarybox" hidden></div>
  <div id="downloads" style="margin:12px 0"><span class="muted">No downloads yet — select or process a job.</span></div></div>
- <div class="card"><h2>EPUB &amp; audio narration</h2>
+ <div class="card" id="epubAudioCard"><h2>EPUB &amp; audio narration</h2>
  <p class="muted">EPUB for phone/e-reader (cover, TOC, chapters, images, glossary). Audio is chapter-wise Telugu narration generated <b>locally only</b> (macOS Telugu voice or Piper if installed — never cloud).</p>
  <div class="row"><button type="button" id="makeEpub">Make EPUB</button><button type="button" class="secondary" id="genAudio">Generate audio</button><button type="button" class="secondary" id="stopAudio">Stop audio</button></div>
  <div id="audioList" class="muted" style="margin-top:10px">Select a processed book.</div></div>
- <div class="card"><h2>Regenerate bhavam for this processed book</h2>
+ <div class="card" id="regenBhavamCard"><h2>Regenerate bhavam for this processed book</h2>
  <p class="muted">Bhavam is now the <b>detailed description</b> (aim 80–150 words, at least as long as vivaranam), not a short essence. Existing completed verses keep their old bhavam on ordinary Resume until you click here. Regenerating reuses OCR, correction, segmentation, pratipadartha, tatparyam, vivaranam and image checkpoints — <b>only bhavam is regenerated</b> — and Word/PDF are rebuilt. Previous bhavam/book are kept if generation fails. Watch progress in <b>Live Log</b>; Stop keeps completed verses and clicking Regenerate bhavam again resumes the remaining verses. Longer bhavam means more output tokens, so this takes longer per verse than the old short bhavam.</p>
  <label>Model for bhavam regeneration</label><select id="regenBhavamModel" data-model-role="model"></select>
  <label>Parallel workers</label><select id="regenBhavamWorkers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option></select>
  <div class="row" style="margin-top:12px"><button id="regenAllBhavam" disabled>Regenerate all bhavam</button>
  <button class="secondary" id="stopBhavam" disabled>Stop bhavam regeneration</button></div></div>
- <div class="card"><h2>Regenerate images for this processed book</h2>
+ <div class="card" id="regenImagesCard"><h2>Regenerate images for this processed book</h2>
  <p class="muted">Choose an image preset/model, style, frequency and size, then regenerate the cover + scene images. OCR, correction, segmentation and verse/paragraph text checkpoints are reused — <b>no text is regenerated</b> — and Word/PDF are rebuilt. New scene prompts use the Hindu-authenticity instructions for Sanskrit/Telugu scripture. If a new image fails, the previous image and book are kept. Watch progress in <b>Live Log</b>; Stop keeps completed images and clicking Regenerate images again resumes the remaining images.</p>
  <label>Image model preset</label><select id="regenImageModel" data-image-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select>
  <label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="regen" type="text" value="" placeholder="owner/model-name">
@@ -3698,10 +4013,28 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <h3>Existing images</h3><div id="imageList" class="muted">Select a processed job to list its cover/scene images.</div></div>
 </section>
 <section class="view" id="view-settings" data-view="settings" hidden>
+ <div class="card"><h2>Telugu Book build</h2>
+  <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
  <div class="card"><h2>Defaults for new books</h2>
   <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main · Image model High quality Z-Image-Turbo for new books (existing jobs keep their stored image model until changed). Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
  <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
- <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button></details>
+ <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button>
+ <div class="installbox" id="youtubeInstallBox">
+  <h3>YouTube tools</h3>
+  <p class="muted" style="margin:0">One click installs <b>yt-dlp</b> and <b>local Whisper</b> into this app’s environment and <b>ffmpeg</b> through Homebrew when available. First install downloads packages and can take several minutes; keep the Mac awake. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same failed YouTube job.</p>
+  <div class="installprogress"><div class="bar"><i id="youtubeInstallProgress" style="width:0%"></i></div><span id="youtubeInstallPercent">0%</span></div>
+  <div id="youtubeInstallStatus" class="muted" role="status">Checking YouTube tools…</div>
+  <button id="installYoutubeTools" style="margin-top:12px" disabled>Install YouTube tools</button>
+  <pre id="youtubeInstallLog" aria-label="YouTube tools install log" hidden></pre>
+ </div>
+ <div class="installbox" id="teluguOcrInstallBox">
+  <h3>Telugu OCR</h3>
+  <p class="muted" style="margin:0">For the <b>Scanned PDF → Text PDF</b> menu: one click installs <b>Tesseract</b> and the <b>Telugu (tel)</b> language pack (<b>tesseract-lang</b>) through Homebrew. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same job.</p>
+  <div class="installprogress"><div class="bar"><i id="teluguOcrInstallProgress" style="width:0%"></i></div><span id="teluguOcrInstallPercent">0%</span></div>
+  <div id="teluguOcrInstallStatus" class="muted" role="status">Checking Telugu OCR…</div>
+  <button id="installTeluguOcr" style="margin-top:12px" disabled>Install Telugu OCR</button>
+  <pre id="teluguOcrInstallLog" aria-label="Telugu OCR install log" hidden></pre>
+ </div></details>
  <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
  <div id="accessInfo" class="muted">Checking…</div>
  <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate editor code (full control)</button>
@@ -3713,9 +4046,10 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
+  <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. Downloads give one primary <b>Download searchable PDF (same look, smaller)</b> (with source → output sizes), plus a small TXT. There is no secondary plain PDF or Word file. If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
-  <li>YouTube setup: <b>Settings &amp; Access → Setup status</b> shows yt-dlp, ffmpeg and the local Whisper engine. If missing, that one-time setup must be done once (ask Muse); after that YouTube books are Web-UI-only. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
+  <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
   <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
@@ -3727,10 +4061,12 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <div class="card"><h2>Good to know</h2><p class="muted">Processing is fully local; meanings are machine drafts. Already-processed pages/verses are reused from checkpoints on Resume. Sample a few pages and approve quality before a full book.</p></div>
 </section>
 </main>
+<footer class="muted" style="padding:12px 20px;font-size:12px">Telugu Book build __APP_BUILD__ · fully local processing</footer>
 </div>
 <nav class="bottomnav" aria-label="Quick menu">
 <button type="button" data-go="dashboard"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Home</button>
 <button type="button" data-go="new"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>New</button>
+<button type="button" data-go="scanned"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8"/></svg></span>Scanned</button>
 <button type="button" data-go="jobs"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>Books</button>
 <button type="button" data-go="log"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span>Progress</button>
 <button type="button" data-go="chat"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span>Chat</button>
@@ -3739,9 +4075,9 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','new','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','new','scanned','jobs','log','review','chat','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
@@ -3756,13 +4092,13 @@ $('scrim').onclick=()=>document.body.classList.remove('nav-open');
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),3400)}
 function plainStatus(j){if(!j)return'No book selected';const p=Math.round(j.progress||0);
 if(['running','queued','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage||'processing'}`;
-if(j.status==='done')return 'Finished ✓ — your Telugu book is ready';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?'Finished ✓ — searchable PDF is ready below':'Finished ✓ — your Telugu book is ready';
 if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`;
 if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
 return `${j.status} · ${p}%`}
 function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
 if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
-if(j.status==='done')return'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?'<b>What next:</b> download the searchable PDF (same look, smaller).':'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
 if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
 if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
 return'<b>What next:</b> open My Books and tap Resume.'}
@@ -3770,9 +4106,11 @@ function badge(st){const k=['queued','running','downloading','done','failed','er
 function jobCard(j,go){const p=Math.round(j.progress||0);const o=j.options||{};const model=o.model||'';
 const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span class="chip ${cls||''}"${title?` title="${esc(title)}"`:''}>${esc(t)}</span>`:'';
 const r=j.report||{};const counts=r.verses_found?chip(`${r.verses_found} verses/paragraphs`)+chip(r.failed_verses?`${r.failed_verses} failed`:'0 failed')+chip(r.quality_flagged_verses?`${r.quality_flagged_verses} flagged`:''):'';
-const pdf=(j.downloads||[]).find(d=>/\.pdf$/i.test(d.name));
+const scanned=(j.options||{}).conversion_mode==='telugu-text';
+const pdf=scanned?(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name)):(j.downloads||[]).find(d=>/\.pdf$/i.test(d.name));
 let primary='';
-if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">↓ Download PDF</a>`;
+if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">↓ ${scanned?'Download searchable PDF (same look, smaller)':'Download PDF'}</a>`;
+else if(scanned&&j.status==='done')primary=`<button type="button" onclick="event.stopPropagation();resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>`;
 else if(['running','queued','downloading'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('log')">View progress</button>`;
 else if(['interrupted','failed','error'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Resume…</button>`;
 else primary=`<button type="button" class="secondary" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Open</button>`;
@@ -3807,9 +4145,11 @@ $('dashActions').innerHTML=sel?(
 document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
+let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=null;
+let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3-turbo',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -3828,10 +4168,87 @@ $('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url'
 function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';
 $('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');
 if((m==='website'||m==='youtube')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
-async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model});const r=await fetch('/api/health?'+q);const d=await r.json();
-$('healthDetails').open=d.checks.some(c=>!c.ok&&!c.optional);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label)}</b>${c.optional?' (optional, YouTube only)':''} · ${esc(c.detail)}${c.ok||c.optional?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
+function openYoutubeInstall(){showView('settings');$('healthDetails').open=true;setTimeout(()=>{const b=$('installYoutubeTools');if(b){b.scrollIntoView({behavior:'smooth',block:'center'});if(!b.disabled)b.focus()}},80)}
+window.openYoutubeInstall=openYoutubeInstall;
+function renderYoutubeInstall(state){
+ const btn=$('installYoutubeTools'),status=$('youtubeInstallStatus'),log=$('youtubeInstallLog');
+ if(!btn||!status)return;
+ const s=state||{status:'idle',progress:youtubeToolsReady?100:0,message:youtubeToolsReady?'YouTube tools are installed and ready.':'YouTube tools are not installed yet.',log:[]};
+ const p=Math.max(0,Math.min(100,Math.round(s.progress||0)));
+ $('youtubeInstallProgress').style.width=p+'%';$('youtubeInstallPercent').textContent=p+'%';
+ const next=s.next_step?`<br><b>Next:</b> ${esc(s.next_step)}`:'';
+ status.innerHTML=`<span class="${s.status==='succeeded'?'ok':s.status==='failed'?'bad':''}">${esc(s.message||'')}</span>${next}`;
+ const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;
+ btn.disabled=!canInstallYoutubeTools||!!s.running;
+ btn.textContent=s.running?'Installing YouTube tools…':'Install YouTube tools';
+ btn.title=canInstallYoutubeTools?'Install yt-dlp, local Whisper and ffmpeg on this Mac':'Install YouTube tools can only be started on this Mac (localhost)';
+ if(s.running&&!youtubeInstallTimer)youtubeInstallTimer=setInterval(pollYoutubeInstall,1500);
+ if(!s.running&&youtubeInstallTimer){clearInterval(youtubeInstallTimer);youtubeInstallTimer=null}
+}
+async function pollYoutubeInstall(){
+ try{const r=await fetch('/api/setup/youtube');const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'Could not check install status');
+  renderYoutubeInstall(d.install);
+  if(d.install&&!d.install.running){await health();toast(d.install.status==='succeeded'?'YouTube tools installed — Resume the same YouTube job in My Books':'YouTube tools setup needs attention — see install log')}
+ }catch(e){if(youtubeInstallTimer){clearInterval(youtubeInstallTimer);youtubeInstallTimer=null}$('youtubeInstallStatus').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
+}
+async function installYoutubeTools(){
+ if(!canInstallYoutubeTools){alert('Install YouTube tools can only be started on this Mac (localhost).');return}
+ if(!confirm('Install YouTube tools on this Mac?\n\nThis downloads yt-dlp/local Whisper packages and installs ffmpeg through Homebrew when available. It can take several minutes; keep the Mac awake and do not start a book until it finishes.'))return;
+ const btn=$('installYoutubeTools');btn.disabled=true;btn.textContent='Installing YouTube tools…';
+ try{const r=await fetch('/api/setup/youtube/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
+  if(d.install)renderYoutubeInstall(d.install);
+  if(!r.ok)throw new Error(d.error||'Could not start YouTube tools setup');
+  toast('Installing YouTube tools — watch the install log');
+  if(!youtubeInstallTimer)youtubeInstallTimer=setInterval(pollYoutubeInstall,1500);
+ }catch(e){alert(e.message);await health()}
+}
+$('installYoutubeTools').onclick=installYoutubeTools;
+function openTeluguOcrInstall(){showView('settings');$('healthDetails').open=true;setTimeout(()=>{const b=$('installTeluguOcr');if(b){b.scrollIntoView({behavior:'smooth',block:'center'});if(!b.disabled)b.focus()}},80)}
+window.openTeluguOcrInstall=openTeluguOcrInstall;
+function renderTeluguOcrInstall(state){
+ const btn=$('installTeluguOcr'),status=$('teluguOcrInstallStatus'),log=$('teluguOcrInstallLog');
+ if(!btn||!status)return;
+ const s=state||{status:'idle',progress:teluguOcrReady?100:0,message:teluguOcrReady?'Telugu OCR is installed and ready (tesseract tel).':'Telugu OCR (tesseract tel) is not installed yet.',log:[]};
+ const p=Math.max(0,Math.min(100,Math.round(s.progress||0)));
+ $('teluguOcrInstallProgress').style.width=p+'%';$('teluguOcrInstallPercent').textContent=p+'%';
+ const next=s.next_step?`<br><b>Next:</b> ${esc(s.next_step)}`:'';
+ status.innerHTML=`<span class="${s.status==='succeeded'?'ok':s.status==='failed'?'bad':''}">${esc(s.message||'')}</span>${next}`;
+ const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;
+ btn.disabled=!canInstallTeluguOcr||!!s.running;
+ btn.textContent=s.running?'Installing Telugu OCR…':'Install Telugu OCR';
+ btn.title=canInstallTeluguOcr?'Install Tesseract + Telugu (tel) pack on this Mac':'Install Telugu OCR can only be started on this Mac (localhost)';
+ if(s.running&&!teluguOcrInstallTimer)teluguOcrInstallTimer=setInterval(pollTeluguOcrInstall,1500);
+ if(!s.running&&teluguOcrInstallTimer){clearInterval(teluguOcrInstallTimer);teluguOcrInstallTimer=null}
+}
+async function pollTeluguOcrInstall(){
+ try{const r=await fetch('/api/setup/telugu-ocr');const d=await r.json();
+  if(!r.ok)throw new Error(d.error||'Could not check install status');
+  renderTeluguOcrInstall(d.install);
+  if(d.install&&!d.install.running){await health();toast(d.install.status==='succeeded'?'Telugu OCR installed — Resume the same job in My Books':'Telugu OCR setup needs attention — see install log')}
+ }catch(e){if(teluguOcrInstallTimer){clearInterval(teluguOcrInstallTimer);teluguOcrInstallTimer=null}$('teluguOcrInstallStatus').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
+}
+async function installTeluguOcr(){
+ if(!canInstallTeluguOcr){alert('Install Telugu OCR can only be started on this Mac (localhost).');return}
+ if(!confirm('Install Telugu OCR on this Mac?\n\nThis installs Tesseract and the Telugu (tel) language pack (tesseract-lang) through Homebrew. It can take several minutes; keep the Mac awake and do not start a book until it finishes.'))return;
+ const btn=$('installTeluguOcr');btn.disabled=true;btn.textContent='Installing Telugu OCR…';
+ try{const r=await fetch('/api/setup/telugu-ocr/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
+  if(d.install)renderTeluguOcrInstall(d.install);
+  if(!r.ok)throw new Error(d.error||'Could not start Telugu OCR setup');
+  toast('Installing Telugu OCR — watch the install log');
+  if(!teluguOcrInstallTimer)teluguOcrInstallTimer=setInterval(pollTeluguOcrInstall,1500);
+ }catch(e){alert(e.message);await health()}
+}
+$('installTeluguOcr').onclick=installTeluguOcr;
+async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model,conversion_mode:'book'});const r=await fetch('/api/health?'+q);const d=await r.json();
+$('healthDetails').open=d.checks.some(c=>!c.ok&&!c.optional);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label)}</b>${c.optional?' (optional)':''} · ${esc(c.detail)}${c.ok||c.optional?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
 const bad=d.checks.filter(c=>!c.ok&&!c.optional);
-const yt=d.youtube||{};const yh=$('youtubeSetupHint');if(yh)yh.innerHTML=yt.audio_ready?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ YouTube setup incomplete: yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}. ${esc(yt.setup_hint||'See Settings & Access → Setup status.')}`;
+const yt=d.youtube||{};canInstallYoutubeTools=!!d.can_install_youtube_tools;youtubeToolsReady=!!yt.audio_ready;
+const yh=$('youtubeSetupHint');if(yh){yh.classList.toggle('ready',youtubeToolsReady);yh.innerHTML=youtubeToolsReady?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ <b>YouTube tools are not installed yet:</b> yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}.<br>${canInstallYoutubeTools?'Install them in one click, then Resume the same YouTube job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install YouTube tools. Family/editor/viewer access cannot install tools.'}${canInstallYoutubeTools?'<br><button type="button" onclick="openYoutubeInstall()">Open Settings to install YouTube tools</button>':''}`}
+renderYoutubeInstall(d.youtube_install);
+const to=d.telugu_ocr||{};canInstallTeluguOcr=!!d.can_install_telugu_ocr;teluguOcrReady=!!(to.tesseract&&to.tel);
+const th=$('teluguOcrSetupHint');if(th){th.hidden=false;th.classList.toggle('ready',teluguOcrReady);th.innerHTML=teluguOcrReady?'✓ Telugu OCR ready: tesseract + Telugu (tel) pack.':`⚠ <b>Telugu OCR is not installed yet:</b> tesseract ${to.tesseract?'✓':'✗'} · Telugu (tel) ${to.tel?'✓':'✗'}.<br>${canInstallTeluguOcr?'Install it in one click, then start/Resume the same job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install Telugu OCR. Family/editor/viewer access cannot install tools.'}${canInstallTeluguOcr?'<br><button type="button" onclick="openTeluguOcrInstall()">Open Settings to install Telugu OCR</button>':''}`}
+renderTeluguOcrInstall(d.telugu_ocr_install);
 const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
 const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
@@ -3864,6 +4281,14 @@ populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();load
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length)selectJob(jobs[0].id)}
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
+function isScannedJob(j){return !!j&&(j.options||{}).conversion_mode==='telugu-text'}
+function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';return `Scanned PDF ${fmtSize(fs.input_pdf_bytes)} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
+window.resumeScannedJob=async id=>{selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating the searchable PDF; finished OCR is reused');await selectJob(id);showView('scanned')};
+function scannedDownloadHtml(j){const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const txt=(j.downloads||[]).find(d=>/\.txt$/i.test(d.name));const txtHtml=txt?`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(txt.name)}">↓ Telugu plain text (TXT) (${fmtSize(txt.size)})</a>`:'';
+if(primary){const text=sizeCompareText(j);return `<div class="scanned-download"><a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download searchable PDF (same look, smaller)${text?`<br><small>${esc(text)} — text is selectable/copyable</small>`:''}</span><span class="dlsize">${fmtSize(primary.size)}</span></a>${txtHtml}</div>`}
+if(['running','queued','downloading'].includes(j.status))return `<div class="scanned-download"><span class="muted">Converting… the searchable PDF will appear here when ready.</span>${txtHtml?'<br>'+txtHtml:''}</div>`;
+return `<div class="download-error" role="alert"><b>Searchable PDF is missing.</b> It could not be built or has not been generated yet — there is no secondary plain PDF. Resume this job to regenerate the searchable PDF; finished OCR checkpoints are reused.<br><button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>${txtHtml?'<br>'+txtHtml:''}</div>`}
+function renderSizeCompare(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned){st.innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.status)} · ${Math.round(j.progress||0)}%<br>${esc(j.detail||'')}${scannedDownloadHtml(j)}`}}
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
@@ -3873,7 +4298,9 @@ $('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span
 const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?(r.source_type==='youtube'?`YouTube ${(r.youtube&&r.youtube.videos||[]).length} video(s) · transcript: ${esc(r.youtube?r.youtube.transcript_source||'audio':'audio')} · language ${esc(r.source_language||'')} · `:`Pages ${esc((r.pages_processed||[]).join(', '))} ·`)+` Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
-$('downloads').innerHTML=(j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>';
+renderSizeCompare(j);
+const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'One download: the searchable PDF that looks like the original scan, compressed smaller, with selectable Telugu text.':'Telugu PDF, Word document, report and source files appear here when available.';
+$('downloads').innerHTML=scannedJob?scannedDownloadHtml(j):((j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>');
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages||['website','youtube'].includes(j.source_type);
@@ -3888,7 +4315,7 @@ document.querySelectorAll('[data-image-option],[data-custom-image-model="regen"]
 if(imagePanelJob!==j.id){imagePanelJob=j.id;setImagePanel(j)}renderImages();
 // Populate this job's stored options once per selected job, without
 // resetting settings the user then changes before Resume/Process-more.
-if(moreModelJob!==j.id){moreModelJob=j.id;setOptions('more',j.options);$('moreSourceLanguage').value=j.options.source_language||'sanskrit';$('moreOutputName').value=j.options.output_name||'telugu-book'}
+if(moreModelJob!==j.id){moreModelJob=j.id;setOptions('more',j.options);$('moreSourceLanguage').value=j.options.source_language||'sanskrit';$('moreConversionMode').value=j.options.conversion_mode==='telugu-text'?'Telugu scanned PDF → Text PDF':'Telugu book';$('moreOutputName').value=j.options.output_name||'telugu-book'}
 $('resume').title=$('resume').disabled?'Already running':'Continue from checkpoints';
 $('delete').title=$('delete').disabled?'Stop the job before deleting':'Delete this job and its outputs';
 $('ask').title=$('ask').disabled?'Chat unlocks when processing completes':'Ask about this processed book';
@@ -3907,12 +4334,12 @@ async function loadVerses(){if(!selected)return;const r=await fetch(`/api/jobs/$
 verses=(await r.json()).verses||[];renderVerses()}
 function renderVerses(){const q=$('verseSearch').value.toLowerCase();
 const list=verses.filter(v=>!q||(v.label+' '+v.text+' '+(v.quality_flags||[]).join(' ')).toLowerCase().includes(q));
-$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=f.kind==='paragraph'||!!f.timestamp_label;const teluguSource=!prose&&f.source_language==='telugu';const proseFields=prose||f.translation||f.source_language==='hindi'||f.source_language==='english';const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:proseFields?`${ta('source_text','Original paragraph')}${ta('translation','Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> <button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>${proseFields?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span><div class="row" style="margin-top:8px"><input id="note-${esc(v.id)}" placeholder="Add a note / comment…"><button class="secondary" onclick="addNote('${esc(v.id)}')">Add note</button><button class="secondary" onclick="toggleBookmark('${esc(v.id)}')">Bookmark</button></div></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
+$('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,label)=>`<label>${label}</label><textarea data-v="${esc(v.id)}" data-k="${k}" rows="3" style="width:100%">${esc(f[k]||'')}</textarea>`;const prose=f.kind==='paragraph'||!!f.timestamp_label;const teluguSource=!prose&&f.source_language==='telugu';const proseFields=prose||f.translation||f.source_language==='hindi'||f.source_language==='english';const teluguText=f.source_language==='telugu-text';const fields=teluguSource?`${ta('source_text','Original Telugu verse')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`:proseFields?`${ta('source_text','Original paragraph')}${ta('translation',teluguText?'Telugu text (edit here, then Resume)':'Telugu translation')}${ta('note','Note')}`:`${ta('devanagari','Devanagari')}${ta('telugu','Telugu lipi')}${ta('pratipadartha','Pratipadartha (word = meaning; …)')}${ta('tatparyam','Tatparyam')}${ta('summary','Vivaranam')}${ta('bhavam','Bhavam')}${ta('note','Note')}`;return `<details class="review-card"><summary>${esc(v.label)}${v.reviewed?' ✓ reviewed':''}${(v.quality_flags||[]).length?' ⚠ '+esc(v.quality_flags.join(', ')):''}</summary>${fields}<label class="check"><input type="checkbox" data-v="${esc(v.id)}" data-k="reviewed" ${v.reviewed?'checked':''}> Reviewed</label><button class="secondary" onclick="saveReview('${esc(v.id)}')">Save review</button> ${teluguText?'':`<button class="secondary" onclick="regenerateImages('${esc(v.id)}')">Regenerate this image</button>`}${proseFields?'':` <button class="secondary" onclick="regenerateBhavam('${esc(v.id)}')">Regenerate this bhavam</button>`} <span class="muted" id="saved-${esc(v.id)}"></span><div class="row" style="margin-top:8px"><input id="note-${esc(v.id)}" placeholder="Add a note / comment…"><button class="secondary" onclick="addNote('${esc(v.id)}')">Add note</button><button class="secondary" onclick="toggleBookmark('${esc(v.id)}')">Bookmark</button></div></details>`}).join(''):'<div class="empty">No processed verses/paragraphs yet.</div>'}
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
 function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):($('websiteUrl').value.trim()||'paste a webpage link');
-const lang=$('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language;
+const lang=($('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language);
 const scope=o.sample?(mode==='youtube'?`sample first ${o.youtube_sample_minutes} minutes`:'sample first'):(mode==='website'?'webpage paragraphs':mode==='youtube'?'full video/playlist':'pages '+(o.pages||'full book'));
 const yt=mode==='youtube'?` · transcription ${esc(o.youtube_transcription_model)}${o.youtube_use_captions?' · captions fast path':' · audio transcription'}`:'';
 $('startSummary').innerHTML=`<b>Ready to start:</b> ${esc(src)} · ${esc(lang)} · ${scope} · model ${esc(o.model||'none installed')} · workers ${esc(o.workers)} · images ${o.images?'on':'off'}${o.force_ocr&&mode!=='youtube'?' · Force OCR on':''}${yt}.<br><span class="muted">Finished work is checkpointed; you can stop and Resume.</span>`}
@@ -3925,19 +4352,33 @@ if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / ar
 if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
 if(mode==='youtube'&&!$('youtubeUrl').value.trim())return fail('Step 1: paste the YouTube video or playlist link.');
 if(mode!=='youtube'&&mode!=='website'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
-if(!o.model)return fail('Step 3: no translation model is installed/selected. Open Settings & Access → Setup status.');
+if(!o.model)return fail('Step 3: no local model is installed/selected. Open Settings & Access → Setup status.');
 $('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
 if(mode==='url'||mode==='website'||mode==='youtube'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({...o,source_type:mode,url:mode==='website'?$('websiteUrl').value:mode==='youtube'?$('youtubeUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
+body:JSON.stringify({...o,conversion_mode:'book',source_type:mode,url:mode==='website'?$('websiteUrl').value:mode==='youtube'?$('youtubeUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
 if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);toast('Book started — watch Progress');showView('log')}).catch(e=>alert(e.message)).finally(()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book'});return}
 const file=$('pdfFile').files[0];
-const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
+o.conversion_mode='book';const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 `Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
 xhr.onload=async()=>{const d=JSON.parse(xhr.responseText);$('process').disabled=false;
 if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Upload complete.';
 await loadJobs(d.job.id);toast('Upload complete — book started');showView('log')};xhr.onerror=()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book';alert('Upload failed')};xhr.send(fd)};
+$('startScanned').onclick=()=>{const file=$('scannedPdfFile').files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
+const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
+if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
+if(!file&&!url)return fail('Choose a scanned PDF file, or paste a PDF link.');
+if(pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(pages))return fail('Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full PDF.');
+const options={conversion_mode:'telugu-text',scanned_pdf_quality:$('scannedQuality').value,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:false,images:false,include_glossary:false,model:'',quality_model:'',review_model:'',vision_model:'',correction_model:''};
+const btn=$('startScanned');btn.disabled=true;btn.textContent='Starting…';
+const done=async job=>{await loadJobs(job.id);toast('Conversion started — watch progress here');showView('scanned')};
+if(url){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,source_type:'url',url})}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error);await done(d.job)}).catch(e=>alert(e.message)).finally(()=>{btn.disabled=false;btn.textContent='▶ Start conversion'});return}
+const fd=new FormData();fd.append('pdf',file);Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
+const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
+xhr.upload.onprogress=e=>{if(e.lengthComputable)$('scannedUploadProgress').textContent=`Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
+xhr.onload=async()=>{btn.disabled=false;btn.textContent='▶ Start conversion';let d;try{d=JSON.parse(xhr.responseText)}catch(e){alert('Upload failed');return}if(xhr.status>=300){alert(d.error);return}$('scannedUploadProgress').textContent='Upload complete.';await done(d.job)};
+xhr.onerror=()=>{btn.disabled=false;btn.textContent='▶ Start conversion';alert('Upload failed')};xhr.send(fd)};
 function renderChat(list){if(!list||!list.length)return;$('chat').innerHTML=list.map(m=>
 `<div class="msg ${m.role}">${esc(m.content)}${m.sources?`<div class="sources">Sources: ${m.sources.map(s=>esc(s.label)).join(' · ')}</div>`:''}</div>`).join('');
 $('chat').scrollTop=$('chat').scrollHeight}
@@ -3982,7 +4423,7 @@ window.queueCancel=async id=>{const r=await fetch(`/api/queue/${id}/cancel`,{met
 $('precheckBtn').onclick=async()=>{const o=options();const out=$('precheckResult');out.textContent='Pre-checking (no generation)…';
 try{let d;if(mode==='youtube'){if(!$('youtubeUrl').value.trim()){out.textContent='Paste a YouTube URL first.';return}const r=await fetch('/api/precheck/youtube',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...o,url:$('youtubeUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('websiteUrl').value.trim(),website_crawl:o.website_crawl,website_max_chapters:o.website_max_chapters,model:o.model,workers:o.workers})});d=await r.json();if(!r.ok)throw Error(d.error)}
-else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
+else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);fd.append('conversion_mode','book');const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
 else{out.textContent='Pre-check works for a PDF file, Webpage or YouTube source.';return}
 const p=d.precheck||{};const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
 const ytInfo=p.kind==='youtube'||p.video_count?`${esc(p.title||'')} · ${esc(p.video_count)} video(s) · duration ${esc(p.duration_label||'?')} · captions: ${esc((p.caption_languages||[]).join(', ')||'none listed')} · transcription ${esc(p.transcription?p.transcription.model+' ('+p.transcription.engine+')':'')} · `:'';
@@ -4009,6 +4450,7 @@ showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();
 </script></body></html>
 """
+INDEX_HTML = INDEX_HTML.replace("__APP_BUILD__", APP_BUILD)
 
 
 if __name__ == "__main__":
