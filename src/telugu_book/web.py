@@ -2531,6 +2531,95 @@ Do not share this code publicly.</p>
 </div></body></html>"""
 
 
+# -- Overall enhancements (Library/analytics/storage/backup/presets/...) --
+# Backend lives in telugu_book.app_enhancements (separate module). Imported
+# lazily so the Web UI still loads if that module is absent/older; the
+# endpoints then answer 503 instead of breaking every other view.
+def _app_enhancements():
+    try:
+        import importlib
+        return importlib.import_module("telugu_book.app_enhancements")
+    except Exception:
+        return None
+
+
+def _enh_call(name, *args, **kwargs):
+    """Call app_enhancements.<name>, dropping kwargs it does not accept."""
+    import inspect
+    module = _app_enhancements()
+    fn = getattr(module, name, None) if module is not None else None
+    if fn is None:
+        raise RuntimeError(
+            "Overall-enhancements backend (app_enhancements) is not "
+            "available in this install; reinstall the full zip "
+            "(including src) preserving .venv and web-data.")
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if params and not any(
+            q.kind == inspect.Parameter.VAR_KEYWORD
+            for q in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **kwargs)
+
+
+def _enh_payload(result, list_key="items"):
+    """Normalise backend returns (list/dict/other) to a JSON dict."""
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, (list, tuple)):
+        return {list_key: list(result)}
+    if result is None:
+        return {}
+    return {"result": result}
+
+
+def _zip_bytes(result) -> bytes:
+    """Accept bytes / path / {'bytes'|'path'|'file'} from the backend."""
+    if isinstance(result, (bytes, bytearray)):
+        return bytes(result)
+    if isinstance(result, dict):
+        for key in ("bytes", "data", "content"):
+            if isinstance(result.get(key), (bytes, bytearray)):
+                return bytes(result[key])
+        for key in ("path", "file", "filename", "zip_path"):
+            if result.get(key):
+                return Path(str(result[key])).read_bytes()
+    if isinstance(result, (str, Path)):
+        return Path(result).read_bytes()
+    raise ValueError("Backend did not return a ZIP file")
+
+
+def _ollama_models_detailed(
+        base_url: str = "http://127.0.0.1:11434") -> list[dict]:
+    """Installed Ollama models with sizes (localhost only, like
+    available_models); [] when Ollama is not reachable."""
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+                "localhost", "127.0.0.1", "::1"}:
+            return []
+        with urllib.request.urlopen(
+                base_url.rstrip("/") + "/api/tags", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return []
+    out = []
+    for item in payload.get("models", []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if name:
+            out.append({"name": name, "model": name,
+                        "size": item.get("size"),
+                        "size_bytes": item.get("size"),
+                        "modified_at": item.get("modified_at"),
+                        "details": item.get("details") or {}})
+    return out
+
+
+
 class WebApp:
     def __init__(self, data_dir: Path = Path("web-data"),
                  youtube_installer=None, telugu_ocr_installer=None,
@@ -2771,6 +2860,28 @@ class WebApp:
                               "& Access)"}, 403)
                 return False
 
+            def require_editor(self, action="edit") -> bool:
+                """Editor/admin only (viewer is read-only). Localhost is
+                admin. Used for backup/restore/cleanup/bulk-delete/
+                preset-save/model-test/library edits."""
+                return self.require_role(action)
+
+            def send_bytes(self, body, filename, content_type):
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def enh_jobs(self):
+                jobs = sorted(manager.jobs.values(),
+                              key=lambda j: j.get("created_at") or 0,
+                              reverse=True)
+                return [manager.public(j) for j in jobs]
+
             def require_local_admin(self) -> bool:
                 """Tools installation is localhost/admin only.
 
@@ -2968,6 +3079,113 @@ class WebApp:
                         if job:
                             page = int((urllib.parse.parse_qs(parsed.query).get("page") or ["1"])[0])
                             self.send_json(manager.scanned_page(job, page))
+                    elif path == "/api/library":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        def q1(*names):
+                            for n in names:
+                                if query.get(n):
+                                    return query[n][0]
+                            return ""
+                        fav = q1("favorite", "favourite")
+                        payload = _enh_payload(_enh_call(
+                            "library_view", self.enh_jobs(),
+                            manager.data_dir,
+                            query=q1("q", "query", "search"),
+                            source_type=q1("source_type", "type", "kind"),
+                            status=q1("status"), tag=q1("tag"),
+                            favorite=(True if fav in {"1", "true", "yes"}
+                                      else False if fav in
+                                      {"0", "false", "no"} else None),
+                            collection=q1("collection")), "items")
+                        if "items" not in payload:
+                            for key in ("books", "jobs", "entries",
+                                        "library", "results"):
+                                if isinstance(payload.get(key), list):
+                                    payload["items"] = payload[key]
+                                    break
+                        payload.setdefault("items", [])
+                        if "duplicate_groups" not in payload:
+                            try:
+                                payload["duplicate_groups"] = _enh_call(
+                                    "duplicate_groups", self.enh_jobs())
+                            except Exception:
+                                payload["duplicate_groups"] = []
+                        if "meta" not in payload:
+                            try:
+                                payload["meta"] = _enh_call(
+                                    "load_library_meta", manager.data_dir)
+                            except Exception:
+                                payload["meta"] = {}
+                        payload["role"] = self.role
+                        self.send_json(payload)
+                    elif path == "/api/analytics":
+                        payload = _enh_payload(_enh_call(
+                            "analytics", self.enh_jobs(),
+                            manager.data_dir), "analytics")
+                        payload.setdefault("build", APP_BUILD)
+                        self.send_json(payload)
+                    elif path == "/api/storage":
+                        self.send_json(_enh_payload(_enh_call(
+                            "storage_report", manager.data_dir,
+                            self.enh_jobs()), "storage"))
+                    elif path == "/api/cleanup":
+                        if not self.require_editor("settings"):
+                            return
+                        self.send_json(_enh_payload(_enh_call(
+                            "cleanup_candidates", manager.data_dir),
+                            "candidates"))
+                    elif path == "/api/backup":
+                        # Backup download is editor/admin only: it
+                        # contains every book/checkpoint on the Mac.
+                        if not self.require_editor("settings"):
+                            return
+                        body = _zip_bytes(_enh_call(
+                            "create_backup_zip", manager.data_dir))
+                        self.send_bytes(
+                            body, "telugu-book-backup.zip",
+                            "application/zip")
+                    elif path == "/api/diagnostics":
+                        models = _ollama_models_detailed()
+                        payload = _enh_payload(_enh_call(
+                            "diagnostics", manager.data_dir,
+                            models=models,
+                            setup={"build": APP_BUILD}), "checks")
+                        payload.setdefault("build", APP_BUILD)
+                        self.send_json(payload)
+                    elif path == "/api/presets":
+                        payload = _enh_payload(_enh_call(
+                            "list_presets", manager.data_dir), "presets")
+                        if "presets" not in payload:
+                            for key in ("items", "templates"):
+                                if isinstance(payload.get(key), list):
+                                    payload["presets"] = payload[key]
+                                    break
+                        payload.setdefault("presets", [])
+                        payload["role"] = self.role
+                        self.send_json(payload)
+                    elif path == "/api/models/manager":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        url = (query.get("llm_url") or
+                               ["http://127.0.0.1:11434"])[0]
+                        detailed = _ollama_models_detailed(url)
+                        try:
+                            result = _enh_call("model_manager", detailed)
+                        except TypeError:
+                            result = _enh_call(
+                                "model_manager",
+                                [m["name"] for m in detailed])
+                        payload = _enh_payload(result, "models")
+                        if "models" not in payload:
+                            for key in ("items", "installed"):
+                                if isinstance(payload.get(key), list):
+                                    payload["models"] = payload[key]
+                                    break
+                        payload.setdefault("models", detailed)
+                        payload.setdefault(
+                            "default_model",
+                            default_model([m["name"] for m in detailed]))
+                        payload["role"] = self.role
+                        self.send_json(payload)
                     elif path == "/api/jobs":
                         jobs = sorted(manager.jobs.values(),
                                       key=lambda j: j["created_at"], reverse=True)
@@ -3607,10 +3825,211 @@ class WebApp:
                             shutil.rmtree(manager.job_dir(job["id"]),
                                           ignore_errors=True)
                             self.send_json({"deleted": job["id"]})
+                    elif path == "/api/library" or re.fullmatch(
+                            r"/api/library/([a-f0-9]{12})", path):
+                        if not self.require_editor("edit"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        match = re.fullmatch(
+                            r"/api/library/([a-f0-9]{12})", path)
+                        job_id = (match.group(1) if match else
+                                  str(payload.get("job_id")
+                                      or payload.get("id") or ""))
+                        if job_id not in manager.jobs:
+                            self.send_json({"error": "Job not found"}, 404)
+                            return
+                        tags = payload.get("tags")
+                        if isinstance(tags, str):
+                            tags = [t.strip() for t in
+                                    re.split(r"[,;]", tags) if t.strip()]
+                        result = _enh_call(
+                            "update_library_entry", manager.data_dir,
+                            job_id, tags=tags,
+                            favorite=payload.get("favorite",
+                                                 payload.get("favourite")),
+                            collection=payload.get("collection"))
+                        self.send_json(_enh_payload(result, "entry"))
+                    elif path == "/api/cleanup":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        categories = (payload.get("categories")
+                                      or payload.get("selected")
+                                      or payload.get("category") or [])
+                        if isinstance(categories, str):
+                            categories = [categories]
+                        if not categories:
+                            raise ValueError(
+                                "Choose at least one cleanup category")
+                        result = _enh_call(
+                            "perform_cleanup", manager.data_dir,
+                            list(categories))
+                        self.send_json(_enh_payload(result, "cleaned"))
+                    elif path == "/api/backup":
+                        if not self.require_editor("settings"):
+                            return
+                        body = _zip_bytes(_enh_call(
+                            "create_backup_zip", manager.data_dir))
+                        self.send_bytes(body, "telugu-book-backup.zip",
+                                        "application/zip")
+                    elif path == "/api/restore":
+                        if not self.require_editor("settings"):
+                            return
+                        if any(j.get("status") in
+                               {"queued", "running", "downloading"}
+                               for j in manager.jobs.values()):
+                            self.send_json(
+                                {"error": "Stop the running book before "
+                                          "restoring a backup"}, 409)
+                            return
+                        content_type = self.headers.get(
+                            "Content-Type", "")
+                        body = self.read_body()
+                        if content_type.startswith("multipart/form-data"):
+                            _fields, files = parse_multipart(
+                                body, content_type)
+                            if not files:
+                                raise ValueError(
+                                    "Choose a backup ZIP file first")
+                            body = next(iter(files.values()))[1]
+                        if not body.startswith(b"PK"):
+                            raise ValueError(
+                                "That file is not a backup ZIP")
+                        result = _enh_call(
+                            "restore_backup_zip", manager.data_dir, body)
+                        # Reload restored jobs so Library/My Books agree.
+                        manager.jobs.clear()
+                        manager._load_existing()
+                        manager.job_queue.prune(set(manager.jobs))
+                        payload = _enh_payload(result, "restored")
+                        payload["jobs"] = len(manager.jobs)
+                        self.send_json(payload)
+                    elif path == "/api/presets":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        name = str(payload.get("name") or "").strip()
+                        kind = str(payload.get("kind") or "new").strip()
+                        settings = payload.get("settings")
+                        if not name:
+                            raise ValueError("Give the preset a name")
+                        if not isinstance(settings, dict):
+                            raise ValueError("Preset settings are missing")
+                        result = _enh_call(
+                            "save_preset", manager.data_dir, name, kind,
+                            settings)
+                        self.send_json(_enh_payload(result, "preset"))
+                    elif path == "/api/presets/delete":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        result = _enh_call(
+                            "delete_preset", manager.data_dir,
+                            str(payload.get("name") or ""),
+                            str(payload.get("kind") or "new"))
+                        self.send_json(_enh_payload(result, "deleted"))
+                    elif path == "/api/models/test":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        model = str(payload.get("model") or "").strip()
+                        if not model:
+                            raise ValueError("Choose a model to test")
+                        backend = str(payload.get("backend")
+                                      or payload.get("llm_backend")
+                                      or "ollama")
+                        if backend not in {"ollama", "llamacpp"}:
+                            raise ValueError("Unknown local LLM backend")
+                        url = str(payload.get("llm_url")
+                                  or "http://127.0.0.1:11434")
+                        try:
+                            timeout = max(5, min(60, int(
+                                payload.get("timeout") or 30)))
+                        except (TypeError, ValueError):
+                            timeout = 30
+                        started = time.time()
+                        try:
+                            # LocalLLM refuses non-localhost URLs.
+                            llm = LocalLLM(backend, model, url,
+                                           timeout=timeout, retries=1)
+                            reply = generate_local(
+                                llm, "Reply with one short word.",
+                                "Reply with: OK", max_tokens=16,
+                                temperature=0)
+                            self.send_json({
+                                "ok": True, "model": model,
+                                "reply": str(reply)[:200],
+                                "seconds": round(time.time() - started, 2)})
+                        except Exception as exc:
+                            self.send_json({
+                                "ok": False, "model": model,
+                                "error": str(exc),
+                                "seconds": round(time.time() - started, 2)})
+                    elif path == "/api/jobs/bulk-export":
+                        # Download only: viewer may export, like other
+                        # book downloads. Bulk delete below is editor-only.
+                        payload = json.loads(self.read_body() or b"{}")
+                        ids = [str(i) for i in (payload.get("ids")
+                                                or payload.get("job_ids")
+                                                or [])]
+                        ids = [i for i in ids if i in manager.jobs]
+                        if not ids:
+                            raise ValueError("Select at least one book")
+                        body = _zip_bytes(_enh_call(
+                            "bulk_export_zip", manager.data_dir,
+                            self.enh_jobs(), ids))
+                        self.send_bytes(body, "telugu-books-export.zip",
+                                        "application/zip")
+                    elif path == "/api/jobs/bulk-delete":
+                        if not self.require_editor("delete"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        ids = [str(i) for i in (payload.get("ids")
+                                                or payload.get("job_ids")
+                                                or [])]
+                        deleted, skipped = [], []
+                        for job_id in ids:
+                            job = manager.jobs.get(job_id)
+                            if not job or job.get("status") in {
+                                    "queued", "running", "downloading"}:
+                                skipped.append(job_id)
+                                continue
+                            manager.job_queue.cancel(job_id)
+                            manager.jobs.pop(job_id, None)
+                            shutil.rmtree(manager.job_dir(job_id),
+                                          ignore_errors=True)
+                            deleted.append(job_id)
+                        self.send_json({"deleted": deleted,
+                                        "skipped": skipped})
                     else:
                         self.send_json({"error": "Not found"}, 404)
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 400)
+                except Exception as exc:
+                    self.send_json({"error": str(exc)}, 500)
+
+            def do_DELETE(self):
+                parsed = urllib.parse.urlparse(self.path)
+                try:
+                    if not self.is_authorized():
+                        self.send_json(
+                            {"error": "Access code required"}, 401)
+                        return
+                    if not self.csrf_ok():
+                        self.send_json(
+                            {"error": "Cross-site request blocked"}, 403)
+                        return
+                    if parsed.path == "/api/presets":
+                        if not self.require_editor("settings"):
+                            return
+                        query = urllib.parse.parse_qs(parsed.query)
+                        result = _enh_call(
+                            "delete_preset", manager.data_dir,
+                            (query.get("name") or [""])[0],
+                            (query.get("kind") or ["new"])[0])
+                        self.send_json(_enh_payload(result, "deleted"))
+                    else:
+                        self.send_json({"error": "Not found"}, 404)
                 except Exception as exc:
                     self.send_json({"error": str(exc)}, 500)
 
@@ -4194,12 +4613,52 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 .stat{padding:16px}.stat span{font-size:27px}.stat .staticon{width:32px;height:32px}
 .topsub{display:none}#pageTitle{font-size:19px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* ---------- overall enhancements: library/settings/appearance ---------- */
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px;border-radius:6px}
+.enh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.enh-card{border:1px solid var(--line);border-radius:16px;padding:16px;background:var(--card);min-width:0}
+.enh-card h3{margin-top:0}.enh-num{font-size:26px;font-weight:800;color:var(--navy)}
+.lib-filters{display:grid;grid-template-columns:2fr 1fr 1fr 1fr 1fr auto;gap:10px;align-items:end}
+.lib-filters label{font-size:12px;font-weight:700;color:var(--muted)}
+.lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;margin-top:14px}
+.lib-card{border:1.5px solid var(--line);border-radius:17px;padding:16px;background:var(--card);min-width:0}
+.lib-card.selected{border-color:var(--blue);box-shadow:var(--shadow-lift)}
+.lib-title{font-weight:800;color:var(--navy);overflow-wrap:anywhere}
+.lib-meta{color:var(--muted);font-size:13px;margin:6px 0}
+.lib-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.lib-actions button{padding:7px 12px;min-height:38px}
+.fav-btn[aria-pressed="true"]{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+.dup-badge{background:#fff3cd;color:#664d03;border:1px solid #ffecb5;border-radius:99px;padding:2px 9px;font-size:12px;font-weight:700}
+.tagchip{display:inline-block;background:#e3ebff;color:#2446b8;border-radius:99px;padding:2px 9px;font-size:12px;font-weight:650;margin:2px 4px 2px 0}
+.lib-tablewrap{overflow-x:auto;margin-top:14px}
+.lib-table{border-collapse:collapse;width:100%;min-width:760px}
+.lib-table th,.lib-table td{border-bottom:1px solid var(--line);padding:10px;text-align:left;vertical-align:top}
+.bulkbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px;padding:12px;border:1px dashed var(--line2);border-radius:14px}
+.settings-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.settings-tabs button[aria-selected="true"]{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff}
+.kv{display:flex;justify-content:space-between;gap:14px;padding:7px 0;border-bottom:1px solid var(--line)}
+.kv b{text-align:right;overflow-wrap:anywhere}
+.modal-backdrop{position:fixed;inset:0;background:rgba(10,18,48,.55);z-index:80;display:grid;place-items:center;padding:18px}
+.modal{background:var(--card);color:var(--ink);border-radius:20px;max-width:560px;width:100%;max-height:86vh;overflow:auto;padding:24px;box-shadow:var(--shadow-lift)}
+.modal kbd{background:var(--bg);border:1px solid var(--line2);border-bottom-width:3px;border-radius:6px;padding:1px 7px;font-family:inherit;font-weight:700}
+.checklist label{display:block;padding:8px 0;border-bottom:1px solid var(--line)}
+body.font-large{font-size:17.5px}body.font-xlarge{font-size:19.5px}
+body.high-contrast{--muted:#33406b;--line:#9aa8cc;--line2:#7d8fbd}
+body.dark{color-scheme:dark;--bg:#0d1430;--card:#1a2347;--ink:#eef2ff;--muted:#b9c6f5;--line:#33406e;--line2:#46548a;--navy:#dbe4ff;--goldsoft:#2a2a14;background:linear-gradient(180deg,#0d1430,#121a3d 260px)}
+body.dark .topbar{background:rgba(13,20,48,.94)}
+body.dark .job,body.dark .stat,body.dark #menuToggle,body.dark .empty{background:var(--card);color:var(--ink)}
+body.dark input,body.dark select,body.dark textarea{background:#121a3d;color:var(--ink);border-color:var(--line2)}
+body.dark .tagchip{background:#26397e;color:#dbe4ff}
+body.dark .dup-badge{background:#3a2f08;color:#ffe69c;border-color:#664d03}
+body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
+@media(max-width:900px){.lib-filters{grid-template-columns:1fr 1fr}.lib-grid{grid-template-columns:1fr}.settings-tabs button{flex:1 1 42%}}
 </style></head><body>
 <div class="app">
 <aside class="sidebar" id="sidebar">
  <div class="brand"><div class="brandmark" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2.2-7-2.2v13.2c2.8 0 5.2.7 7 2.2 1.8-1.5 4.2-2.2 7-2.2V3.8c-2.8 0-5.2.7-7 2.2z"/><path d="M12 6v13.2"/></svg></div><div class="brandtext"><h1>Telugu <span class="gold">Book</span></h1><div class="brandsub">Local book studio</div></div></div>
  <nav class="menu" aria-label="Main menu">
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
+  <button type="button" class="navitem" data-nav="library"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span><span class="navlabel">Library</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
   <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Scanned PDF → Text PDF</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
@@ -4236,7 +4695,41 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <div class="stat green"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div><span id="dashImages">0</span><label>Images</label></div>
  </div>
  <div class="card"><h2>Book queue</h2><p class="muted">Books run one at a time, in this order. Reorder or remove queued books; the queue survives restarting the server.</p><div id="queueList" class="muted">Queue is empty.</div></div>
- <div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+  <div class="card" id="dashEnhancements"><h2>Library at a glance</h2>
+  <div id="dashAnalytics" class="enh-grid"><div class="muted">Loading analytics…</div></div>
+  <div class="enh-grid" style="margin-top:14px">
+   <div class="enh-card"><h3>Recent activity</h3><div id="dashActivity" class="muted">—</div></div>
+   <div class="enh-card"><h3>Storage usage</h3><div id="dashStorage" class="muted">—</div></div>
+   <div class="enh-card"><h3>Job history &amp; ETA</h3><div id="dashEta" class="muted">—</div>
+    <p><button type="button" class="secondary" data-go="library">Open Library</button></p></div>
+  </div>
+ </div>
+<div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+</section>
+<section class="view" id="view-library" data-view="library" hidden>
+ <div class="card"><h2>Library — all your books</h2>
+  <p class="muted">Every book in one place: Telugu books, scanned PDF → Text PDF, website and YouTube jobs. Search, filter by type/status/tag/collection/favourites, spot duplicates, and bulk export. <span data-editor-only>Editors can favourite, tag, collect and bulk-delete finished books.</span></p>
+  <div class="lib-filters" role="search">
+   <div><label for="librarySearch">Global search</label><input id="librarySearch" type="search" placeholder="Search title, tag, collection…  ( / )"></div>
+   <div><label for="libraryType">Type</label><select id="libraryType"><option value="">All types</option><option value="book">Telugu book</option><option value="scanned">Scanned PDF → Text PDF</option><option value="website">Website</option><option value="youtube">YouTube</option></select></div>
+   <div><label for="libraryStatus">Status</label><select id="libraryStatus"><option value="">All statuses</option><option value="done">Done</option><option value="running">Running</option><option value="queued">Queued</option><option value="interrupted">Interrupted</option><option value="failed">Failed</option></select></div>
+   <div><label for="libraryTag">Tag</label><input id="libraryTag" list="libraryTagList" placeholder="Any tag"><datalist id="libraryTagList"></datalist></div>
+   <div><label for="libraryCollection">Collection</label><input id="libraryCollection" list="libraryCollectionList" placeholder="Any collection"><datalist id="libraryCollectionList"></datalist></div>
+   <label class="check"><input id="libraryFavorite" type="checkbox"> Favourites only</label>
+  </div>
+  <div class="bulkbar">
+   <label class="check"><input id="librarySelectAll" type="checkbox"> Select all shown</label>
+   <span id="librarySelectedCount" class="muted">0 selected</span>
+   <button type="button" class="secondary" id="libraryBulkExport">Bulk export selected (ZIP)</button>
+   <button type="button" class="secondary" id="libraryBulkDelete" data-editor-only>Bulk delete selected</button>
+   <span style="margin-left:auto"></span>
+   <button type="button" class="secondary" id="libraryViewCards" aria-pressed="true">Cards</button>
+   <button type="button" class="secondary" id="libraryViewTable" aria-pressed="false">Table</button>
+   <button type="button" class="secondary" id="libraryRefresh">Refresh</button>
+  </div>
+  <div id="libraryDuplicates" class="muted" style="margin-top:12px"></div>
+  <div id="libraryList" class="lib-grid" aria-live="polite">Loading library…</div>
+ </div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
  <div class="card">
@@ -4597,7 +5090,78 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <section class="view" id="view-settings" data-view="settings" hidden>
  <div class="card"><h2>Telugu Book build</h2>
   <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
- <div class="card"><h2>Defaults for new books</h2>
+  <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+  <button type="button" class="secondary" data-settings-tab="health" aria-selected="true">Health diagnostics</button>
+  <button type="button" class="secondary" data-settings-tab="backup" aria-selected="false">Backup &amp; Restore</button>
+  <button type="button" class="secondary" data-settings-tab="storage" aria-selected="false">Storage cleanup</button>
+  <button type="button" class="secondary" data-settings-tab="models" aria-selected="false">Model manager</button>
+  <button type="button" class="secondary" data-settings-tab="presets" aria-selected="false">Presets &amp; templates</button>
+  <button type="button" class="secondary" data-settings-tab="appearance" aria-selected="false">Appearance &amp; notifications</button>
+  <button type="button" class="secondary" data-settings-tab="version" aria-selected="false">Version &amp; updates</button>
+ </div>
+ <div class="card" data-settings-panel="health"><h2>Health diagnostics</h2>
+  <p class="muted">One click checks this Mac's local setup (build, tools, models, storage) and shows fix guidance. Nothing is sent to the cloud.</p>
+  <button type="button" id="runDiagnostics">Run diagnostics</button>
+  <div id="diagnosticsResult" class="muted" style="margin-top:12px" aria-live="polite">Not run yet. Existing <b>Setup status</b> below still installs YouTube/Telugu OCR tools on this Mac.</div>
+ </div>
+ <div class="card" data-settings-panel="backup" hidden><h2>Backup &amp; Restore</h2>
+  <p class="muted" data-editor-only>Download a ZIP backup of books, checkpoints and settings, or restore one. Restore replaces current data — stop any running book first. Editor/admin only.</p>
+  <p class="muted" data-viewer-only hidden>View-only access cannot download or restore backups. Ask for the editor code on the Mac.</p>
+  <div data-editor-only>
+   <p><a class="btn" href="/api/backup" id="backupDownload">Download backup ZIP</a></p>
+   <label for="restoreFile">Restore from backup ZIP</label>
+   <input id="restoreFile" type="file" accept=".zip,application/zip">
+   <p><button type="button" class="secondary" id="restoreBackup">Restore backup</button></p>
+   <div id="restoreResult" class="muted" aria-live="polite"></div>
+  </div>
+ </div>
+ <div class="card" data-settings-panel="storage" hidden><h2>Storage cleanup manager</h2>
+  <div id="storageSummary" class="muted">Loading storage…</div>
+  <div id="cleanupCandidates" class="muted" style="margin-top:10px">Loading cleanup candidates…</div>
+  <p data-editor-only><button type="button" class="secondary" id="runCleanup">Clean selected</button>
+  <button type="button" class="secondary" id="refreshStorage">Refresh</button></p>
+  <div id="cleanupResult" class="muted" aria-live="polite"></div>
+ </div>
+ <div class="card" data-settings-panel="models" hidden><h2>Model manager</h2>
+  <p class="muted">Models installed in local Ollama on this Mac, with sizes and the default used for new books. The New Book dropdowns still list only installed models.</p>
+  <div id="modelManagerList" class="muted">Loading models…</div>
+  <div data-editor-only>
+   <label for="modelTestSelect">Test a model (tiny local request)</label>
+   <select id="modelTestSelect"></select>
+   <p><button type="button" class="secondary" id="testModel">Test model</button></p>
+   <div id="modelTestResult" class="muted" aria-live="polite"></div>
+  </div>
+ </div>
+ <div class="card" data-settings-panel="presets" hidden><h2>Presets &amp; templates</h2>
+  <p class="muted">Save the current New Book or Scanned PDF settings as a named preset and re-apply them later. Your last-used settings are also remembered on this device automatically.</p>
+  <div id="presetList" class="muted">Loading presets…</div>
+  <div data-editor-only>
+   <label for="presetName">Preset name</label><input id="presetName" placeholder="e.g. Sanskrit sample, Telugu scan balanced">
+   <label for="presetKind">Save settings from</label>
+   <select id="presetKind"><option value="new">New Book</option><option value="scanned">Scanned PDF → Text PDF</option></select>
+   <p><button type="button" class="secondary" id="savePreset">Save current settings as preset</button></p>
+  </div>
+  <div id="presetResult" class="muted" aria-live="polite"></div>
+ </div>
+ <div class="card" data-settings-panel="appearance" hidden><h2>Appearance, accessibility &amp; notifications</h2>
+  <label for="appearanceTheme">Theme</label>
+  <select id="appearanceTheme"><option value="light">Light</option><option value="dark">Dark mode</option><option value="system">Follow system</option></select>
+  <label for="appearanceFont">Font size</label>
+  <select id="appearanceFont"><option value="normal">Normal</option><option value="large">Large</option><option value="xlarge">Extra large</option></select>
+  <label class="check"><input id="appearanceContrast" type="checkbox"> Higher contrast</label>
+  <p class="helptext">Saved on this device only (localStorage). Keyboard focus stays visible; layout adapts on phones.</p>
+  <h3>Browser notifications</h3>
+  <p class="muted">Get a browser notification when a book finishes or fails, in addition to the in-app toast.</p>
+  <button type="button" class="secondary" id="enableNotifications">Enable completion notifications</button>
+  <span id="notificationStatus" class="muted" aria-live="polite"></span>
+ </div>
+ <div class="card" data-settings-panel="version" hidden><h2>Version &amp; local update check</h2>
+  <p class="muted">Installed build: <b>__APP_BUILD__</b>. This app is fully local, so there is no cloud update check — updates arrive as a zip you install on this Mac.</p>
+  <button type="button" class="secondary" id="checkBuild">Check installed build</button>
+  <div id="buildCheckResult" class="muted" style="margin-top:10px" aria-live="polite"></div>
+  <p class="muted">To update: quit the launcher, install everything in the new zip <b>including the src folder</b> while preserving <b>.venv</b> and <b>web-data</b>, relaunch, hard-refresh this page, and confirm the new build above and in the first Live Log line.</p>
+ </div>
+<div class="card"><h2>Defaults for new books</h2>
   <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main · Image model High quality Z-Image-Turbo for new books (existing jobs keep their stored image model until changed). Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
  <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
  <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button>
@@ -4626,6 +5190,22 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the editor code has full job control; view-only code cannot change anything. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
+ <div class="card"><h2>Find help &amp; getting started</h2>
+  <label for="helpSearch">Search help</label><input id="helpSearch" type="search" placeholder="e.g. scanned, resume, backup, keyboard">
+  <h3>Onboarding checklist</h3>
+  <div class="checklist" id="onboardingChecklist">
+   <label><input type="checkbox" data-onboard="setup"> Check Setup status in Settings &amp; Access</label>
+   <label><input type="checkbox" data-onboard="sample"> Run a small sample (pages 1–5) and approve quality</label>
+   <label><input type="checkbox" data-onboard="book"> Make your first full book or scanned conversion</label>
+   <label><input type="checkbox" data-onboard="library"> Organise it in Library (favourite, tags, collection)</label>
+   <label><input type="checkbox" data-onboard="backup"> Download a backup ZIP from Settings</label>
+   <label><input type="checkbox" data-onboard="family"> Share family access privately (Tailscale + role code)</label>
+  </div>
+  <h3>Keyboard shortcuts</h3>
+  <p class="muted"><b>?</b> shortcuts help · <b>/</b> Library search · <b>g</b> then <b>d</b> Dashboard, <b>l</b> Library, <b>n</b> New Book, <b>s</b> Scanned, <b>j</b> My Books, <b>h</b> Help · <b>Esc</b> close dialog.</p>
+  <h3>Library, presets, backup</h3>
+  <p class="muted">Library lists all books/scanned/website/YouTube jobs with search and filters; duplicates are badged. Presets in Settings save/re-apply New Book or Scanned settings; last settings are remembered on this device. Backup/Restore, cleanup, bulk delete, preset saving and model testing need the editor code (view-only cannot change anything); this Mac is admin.</p>
+ </div>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
   <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
@@ -4647,6 +5227,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </div>
 <nav class="bottomnav" aria-label="Quick menu">
 <button type="button" data-go="dashboard"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Home</button>
+<button type="button" data-go="library"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span>Library</button>
 <button type="button" data-go="new"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>New</button>
 <button type="button" data-go="scanned"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8"/></svg></span>Scanned</button>
 <button type="button" data-go="jobs"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>Books</button>
@@ -4654,18 +5235,25 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <button type="button" data-go="chat"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span>Chat</button>
 </nav>
 </div>
+<div id="shortcutModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="shortcutTitle">
+ <div class="modal"><h2 id="shortcutTitle">Keyboard shortcuts</h2>
+  <p><kbd>?</kbd> this help &nbsp; <kbd>/</kbd> Library search &nbsp; <kbd>Esc</kbd> close</p>
+  <p><kbd>g</kbd> then <kbd>d</kbd> Dashboard · <kbd>l</kbd> Library · <kbd>n</kbd> New Book · <kbd>s</kbd> Scanned PDF · <kbd>j</kbd> My Books · <kbd>h</kbd> Help</p>
+  <button type="button" id="shortcutClose">Close</button>
+ </div>
+</div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','library','new','scanned','jobs','log','review','chat','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Dashboard',library:'Library',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
@@ -4862,8 +5450,8 @@ $('jobSearch').oninput=e=>{jobQuery=e.target.value.trim().toLowerCase();renderJo
 $('scannedSearch').oninput=e=>{scannedQuery=e.target.value.trim().toLowerCase();renderScannedRecent()};
 $('scannedSort').onchange=e=>{scannedSort=e.target.value;renderScannedRecent()};
 document.querySelectorAll('[data-scan-filter]').forEach(b=>b.onclick=()=>{scannedFilter=b.dataset.scanFilter;renderScannedRecent()});
-async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
-populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();renderScannedRecent();loadQueue();
+async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;if(window.detectJobTransitions)detectJobTransitions(jobs);
+populateModels(d.models||[],d.default_model);renderDashboard();if(window.loadDashboardEnhancements)loadDashboardEnhancements();renderJobs();renderScannedRecent();loadQueue();
 if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length){const remembered=localStorage.getItem('teluguBookLastScannedJob');selectJob(jobs.some(j=>j.id===remembered)?remembered:jobs[0].id)}}
 window.selectJob=async id=>{selected=id;const known=(jobs||[]).find(j=>j.id===id);if(known&&isScannedJob(known))localStorage.setItem('teluguBookLastScannedJob',id);const r=await fetch('/api/jobs/'+id);const d=await r.json();if(d.job&&isScannedJob(d.job))localStorage.setItem('teluguBookLastScannedJob',id);
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
@@ -5032,7 +5620,7 @@ $('morePages').value='';moreModelJob=null;selectJob(selected);showView('log')};
 $('goRegenerateImages').onclick=()=>showView('downloads');$('goRegenerateBhavam').onclick=()=>showView('downloads');$('regenAllBhavam').onclick=()=>regenerateBhavam(null);$('stopBhavam').onclick=stopImages;$('regenAllImages').onclick=()=>regenerateImages(null);$('regenCoverImage').onclick=()=>regenerateImages('cover');$('stopImages').onclick=stopImages;$('stopImages2').onclick=stopImages;
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
 await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;toast('Job deleted');loadJobs()};
-async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();
+async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();if(window.setCurrentRole)setCurrentRole(d.role);
 if(!d.local||!d.code)return;$('accessCard').hidden=false;
 const lan=d.urls||[],ts=d.tailscale_urls||[];
 const links=list=>list.map(u=>`<div class="copyrow"><a href="${esc(u)}">${esc(u)}</a><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(u)}');toast('Address copied')">Copy</button></div>`).join('');
@@ -5076,6 +5664,168 @@ $('stopAudio').onclick=async()=>{if(!selected)return;const r=await fetch(`/api/j
 $('regenViewerCode').onclick=async()=>{if(!confirm('Generate a view-only code? Family with it can browse/download/chat but cannot change anything.'))return;
 const r=await fetch('/api/access/regenerate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'viewer'})});const d=await r.json();
 $('roleCodeOut').innerHTML=r.ok?`View-only code: <b style="letter-spacing:2px">${esc(d.code)}</b> — share privately with family.`:'Failed: '+esc(d.error||'')};
+
+// -- Overall enhancements: Library, analytics, settings, appearance --
+// Viewer is read-only in the UI too; the server enforces every mutation.
+let currentRole='admin',libraryItems=[],libraryDuplicates=[],libraryViewMode=localStorage.getItem('teluguBookLibraryView')||'cards';
+let librarySelected=new Set(),dashEnhAt=0,prevJobStatus={},jobStatusSeeded=false;
+function isViewer(){return currentRole==='viewer'}
+function setCurrentRole(role){if(role)currentRole=role;document.querySelectorAll('[data-editor-only]').forEach(el=>{el.hidden=isViewer()});document.querySelectorAll('[data-viewer-only]').forEach(el=>{el.hidden=!isViewer()})}
+function fmtBytes(n){n=Number(n);if(!isFinite(n)||n<0)return'—';if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<u.length-1);return n.toFixed(n>=100?0:1)+' '+u[i]}
+function fmtDate(v){if(!v)return'';const d=new Date(typeof v==='number'&&v<1e12?v*1000:v);return isNaN(d)?String(v):d.toLocaleString(undefined,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
+function scalarRows(obj,skip){if(!obj||typeof obj!=='object')return'';return Object.entries(obj).filter(([k,v])=>!(skip||[]).includes(k)&&['string','number','boolean'].includes(typeof v)).slice(0,14).map(([k,v])=>`<div class="kv"><span>${esc(k.replace(/_/g,' '))}</span><b>${esc(/bytes|size|storage/i.test(k)&&typeof v==='number'?fmtBytes(v):v)}</b></div>`).join('')}
+async function enhJson(url,opts){const r=await fetch(url,opts);let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw Error(d.error||('Request failed ('+r.status+')'));return d}
+function libField(it,...keys){for(const k of keys){if(it&&it[k]!==undefined&&it[k]!==null&&it[k]!=='')return it[k];if(it&&it.job&&it.job[k]!==undefined&&it.job[k]!==null&&it.job[k]!=='')return it.job[k]}return''}
+function libId(it){return String(libField(it,'id','job_id'))}
+function libType(it){const t=String(libField(it,'source_type','type','kind','conversion_mode')||'book');return t==='telugu-text'?'scanned':t}
+function libTags(it){const t=libField(it,'tags');return Array.isArray(t)?t:(t?String(t).split(',').map(x=>x.trim()).filter(Boolean):[])}
+function isDuplicate(it){if(libField(it,'duplicate','is_duplicate','duplicate_group','duplicate_of'))return true;const id=libId(it);return (libraryDuplicates||[]).some(g=>{const ids=Array.isArray(g)?g:(g.ids||g.job_ids||g.items||[]);return ids.map(x=>String(x&&x.id||x)).includes(id)})}
+async function loadLibrary(){const list=$('libraryList');if(!list)return;const q=new URLSearchParams();
+ const put=(k,v)=>{if(v)q.set(k,v)};put('q',$('librarySearch').value.trim());put('source_type',$('libraryType').value);put('status',$('libraryStatus').value);put('tag',$('libraryTag').value.trim());put('collection',$('libraryCollection').value.trim());if($('libraryFavorite').checked)q.set('favorite','1');
+ try{const d=await enhJson('/api/library?'+q);libraryItems=d.items||d.books||d.jobs||[];libraryDuplicates=d.duplicate_groups||d.duplicates||[];
+  if(d.role)setCurrentRole(d.role);
+  const meta=d.meta||{};const tags=new Set(meta.tags||[]),cols=new Set(meta.collections||[]);
+  libraryItems.forEach(it=>{libTags(it).forEach(t=>tags.add(t));const c=libField(it,'collection');if(c)cols.add(c)});
+  $('libraryTagList').innerHTML=[...tags].map(t=>`<option value="${esc(t)}">`).join('');$('libraryCollectionList').innerHTML=[...cols].map(t=>`<option value="${esc(t)}">`).join('');
+  renderLibrary();
+ }catch(e){list.innerHTML='<div class="empty">Library unavailable: '+esc(e.message)+'</div>'}}
+function libraryActions(it){const id=libId(it),fav=!!libField(it,'favorite','favourite'),running=['queued','running','downloading'].includes(libField(it,'status'));
+ let h=`<button type="button" class="secondary" onclick="openLibraryItem('${id}')">Open</button>`;
+ if(!isViewer())h+=`<button type="button" class="secondary fav-btn" aria-pressed="${fav}" onclick="toggleLibraryFavorite('${id}',${fav?'false':'true'})">${fav?'★ Favourite':'☆ Favourite'}</button><button type="button" class="secondary" onclick="editLibraryTags('${id}')">Edit tags</button><button type="button" class="secondary" onclick="editLibraryCollection('${id}')">Collection</button>`;
+ if(running)h+=' <span class="muted">running — cannot delete</span>';return h}
+function renderLibrary(){const list=$('libraryList');if(!list)return;
+ $('libraryViewCards').setAttribute('aria-pressed',libraryViewMode==='cards');$('libraryViewTable').setAttribute('aria-pressed',libraryViewMode==='table');
+ const groups=(libraryDuplicates||[]).filter(g=>g&&(Array.isArray(g)?g.length>1:((g.ids||g.job_ids||g.items||[]).length>1)));
+ $('libraryDuplicates').innerHTML=groups.length?`<span class="dup-badge">Duplicates</span> ${groups.length} possible duplicate group(s): `+groups.slice(0,6).map(g=>esc(g.title||g.name||((g.ids||g.job_ids||g.items||g).length+' copies'))).join(' · '):'';
+ librarySelected=new Set([...librarySelected].filter(id=>libraryItems.some(it=>libId(it)===id)));updateLibrarySelection();
+ if(!libraryItems.length){list.className='lib-grid';list.innerHTML='<div class="empty">No books match. Clear filters or start a New Book.</div>';return}
+ const meta=it=>{const tags=libTags(it),col=libField(it,'collection');return `<div class="lib-meta">${esc(libType(it))} · ${esc(libField(it,'status')||'')} · ${esc(fmtDate(libField(it,'updated_at','created_at')))}${libField(it,'size_bytes','total_bytes','bytes')?' · '+fmtBytes(libField(it,'size_bytes','total_bytes','bytes')):''}${col?' · Collection: '+esc(col):''}</div>${tags.map(t=>`<span class="tagchip">${esc(t)}</span>`).join('')}${isDuplicate(it)?' <span class="dup-badge">Possible duplicate</span>':''}`};
+ if(libraryViewMode==='table'){list.className='lib-tablewrap';list.innerHTML='<table class="lib-table"><thead><tr><th>Select</th><th>Title</th><th>Details</th><th>Actions</th></tr></thead><tbody>'+libraryItems.map(it=>{const id=libId(it);return `<tr><td><input type="checkbox" class="library-check" value="${id}" ${librarySelected.has(id)?'checked':''} aria-label="Select ${esc(libField(it,'title','name'))}"></td><td class="lib-title">${libField(it,'favorite','favourite')?'★ ':''}${esc(libField(it,'title','name')||'Untitled')}</td><td>${meta(it)}</td><td><div class="lib-actions">${libraryActions(it)}</div></td></tr>`}).join('')+'</tbody></table>'}
+ else{list.className='lib-grid';list.innerHTML=libraryItems.map(it=>{const id=libId(it);return `<div class="lib-card ${librarySelected.has(id)?'selected':''}"><label class="check"><input type="checkbox" class="library-check" value="${id}" ${librarySelected.has(id)?'checked':''}> Select</label><div class="lib-title">${libField(it,'favorite','favourite')?'★ ':''}${esc(libField(it,'title','name')||'Untitled')}</div>${meta(it)}<div class="lib-actions">${libraryActions(it)}</div></div>`}).join('')}
+ list.querySelectorAll('.library-check').forEach(cb=>cb.onchange=()=>{cb.checked?librarySelected.add(cb.value):librarySelected.delete(cb.value);updateLibrarySelection();cb.closest('.lib-card')?.classList.toggle('selected',cb.checked)})}
+function updateLibrarySelection(){$('librarySelectedCount').textContent=librarySelected.size+' selected';const all=$('librarySelectAll');if(all)all.checked=!!libraryItems.length&&librarySelected.size===libraryItems.length}
+window.openLibraryItem=async id=>{await selectJob(id);const it=libraryItems.find(x=>libId(x)===id);showView(it&&libType(it)==='scanned'?'scanned':'jobs')};
+async function updateLibraryEntry(id,patch){try{await enhJson('/api/library/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});toast('Library updated');loadLibrary()}catch(e){alert(e.message)}}
+window.toggleLibraryFavorite=(id,fav)=>updateLibraryEntry(id,{favorite:fav});
+window.editLibraryTags=id=>{const it=libraryItems.find(x=>libId(x)===id);const v=prompt('Tags (comma separated)',libTags(it).join(', '));if(v!==null)updateLibraryEntry(id,{tags:v.split(',').map(x=>x.trim()).filter(Boolean)})};
+window.editLibraryCollection=id=>{const it=libraryItems.find(x=>libId(x)===id);const v=prompt('Collection (blank = none)',libField(it,'collection')||'');if(v!==null)updateLibraryEntry(id,{collection:v.trim()})};
+async function loadDashboardEnhancements(force){const now=Date.now();if(!force&&now-dashEnhAt<15000)return;dashEnhAt=now;
+ try{const a=await enhJson('/api/analytics');const src=a.analytics||a;
+  const cards=[['Books',src.total_jobs??src.total_books??src.books??jobs.length],['Finished',src.done??src.completed??jobs.filter(j=>j.status==='done').length],['Running / queued',src.running??jobs.filter(j=>['running','queued','downloading'].includes(j.status)).length],['Failed',src.failed??jobs.filter(j=>['failed','error'].includes(j.status)).length],['Verses / paragraphs',src.total_verses??src.verses??src.units],['Favourites',src.favorites??src.favourites]].filter(([,v])=>v!==undefined&&v!==null);
+  $('dashAnalytics').innerHTML=cards.map(([k,v])=>`<div class="enh-card"><div class="enh-num">${esc(v)}</div><div class="muted">${esc(k)}</div></div>`).join('')+(scalarRows(src,['recent_activity','activity','recent','history','eta'])?`<div class="enh-card">${scalarRows(src,['recent_activity','activity','recent','history','eta'])}</div>`:'');
+  const act=src.recent_activity||src.activity||src.recent||[...jobs].sort((x,y)=>(y.updated_at||0)-(x.updated_at||0)).slice(0,6).map(j=>({title:j.title,status:j.status,time:j.updated_at}));
+  $('dashActivity').innerHTML=(Array.isArray(act)&&act.length)?act.slice(0,6).map(x=>`<div class="kv"><span>${esc(x.title||x.name||x.message||x)}</span><b>${esc(x.status||'')}${x.time||x.updated_at?' · '+esc(fmtDate(x.time||x.updated_at)):''}</b></div>`).join(''):'No activity yet.';
+  const eta=src.eta||src.etas||src.job_history||src.history;const running=jobs.find(j=>['running','downloading'].includes(j.status));
+  const etaHtml=Array.isArray(eta)?eta.map(x=>`<div class="kv"><span>${esc(x.title||x.id||'Job')} · ${Math.round(x.progress||0)}%</span><b>${x.eta_seconds!=null?'ETA ~'+Math.max(1,Math.round(x.eta_seconds/60))+' min':''}${x.eta_at?' · '+esc(fmtDate(x.eta_at)):''}</b></div>`).join(''):(eta?(typeof eta==='object'?scalarRows(eta):esc(eta)):'');
+  $('dashEta').innerHTML=etaHtml+(running?`<div class="kv"><span>Now: ${esc(running.title)}</span><b>${Math.round(running.progress||0)}%${running.eta?' · ETA '+esc(running.eta):''}</b></div>`:'<div>No book running now.</div>')+`<div class="muted">${jobs.length} job(s) in history · ${jobs.filter(j=>j.status==='done').length} finished</div>`;
+ }catch(e){$('dashAnalytics').innerHTML='<div class="muted">Analytics unavailable: '+esc(e.message)+'</div>'}
+ try{const st=await enhJson('/api/storage');const src=st.storage||st;$('dashStorage').innerHTML=scalarRows(src)||esc(JSON.stringify(src).slice(0,300))||'—';
+  const sum=$('storageSummary');if(sum)sum.innerHTML=scalarRows(src)||'Storage report loaded.';
+ }catch(e){$('dashStorage').textContent='Storage unavailable: '+e.message}}
+async function loadCleanup(){try{const d=await enhJson('/api/cleanup');const cats=d.candidates||d.categories||d.items||[];
+  const grouped={};(Array.isArray(cats)?cats:[]).forEach(c=>{const id=typeof c==='string'?c:(c.category||c.id||c.name);if(!id)return;const g=grouped[id]=grouped[id]||{id,label:(c.label||id),bytes:0,count:0,reason:c.reason||c.detail||c.description||''};g.bytes+=Number(c.bytes??c.size_bytes??c.size)||0;g.count++});
+  const groups=Object.values(grouped);
+  $('cleanupCandidates').innerHTML=groups.length?groups.map(g=>`<label class="check" style="display:block;padding:7px 0"><input type="checkbox" class="cleanup-check" value="${esc(g.id)}"> <b>${esc(g.label)}</b> · ${fmtBytes(g.bytes)} · ${g.count} file(s)${g.reason?' — '+esc(g.reason):''}</label>`).join(''):'Nothing to clean up.';
+ }catch(e){$('cleanupCandidates').textContent=isViewer()?'View-only access cannot run cleanup.':'Cleanup unavailable: '+e.message}}
+async function loadModelManager(){try{const d=await enhJson('/api/models/manager');if(d.role)setCurrentRole(d.role);const models=d.models||d.items||[];
+  $('modelManagerList').innerHTML=(models.length?models.map(m=>{const name=typeof m==='string'?m:(m.name||m.model);const size=m.size_bytes??m.size;const def=(m.default||name===d.default_model)?' · <b>default</b>':(m.recommended?' · <b>recommended'+(m.recommended_role?' ('+esc(m.recommended_role)+')':'')+'</b>':'');return `<div class="kv"><span>${esc(name)}${def}</span><b>${size!==undefined&&size!==null?fmtBytes(size):''}</b></div>`}).join(''):'No Ollama models installed yet.')+(d.default_model?`<p class="muted">Default for new books: <b>${esc(d.default_model)}</b></p>`:'');
+  $('modelTestSelect').innerHTML=models.map(m=>{const name=typeof m==='string'?m:(m.name||m.model);return `<option value="${esc(name)}">${esc(name)}</option>`}).join('');
+ }catch(e){$('modelManagerList').textContent='Model manager unavailable: '+e.message}}
+function captureSettings(kind){if(kind==='scanned'){const byId={};document.querySelectorAll('#view-scanned input[id],#view-scanned select[id],#view-scanned textarea[id]').forEach(el=>{if(el.type==='file'||['scannedSearch','scannedPdfUrl','scannedPages','scanEditorPage','scanSearchQ','scanToolRanges'].includes(el.id))return;byId[el.id]=el.type==='checkbox'?el.checked:el.value});
+  return{__by_id:byId,__radio:{scannedQuality:document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced'}}}
+ const o=collectOptions('new');['title','subtitle','source_note','introduction','pages','sample','max_verses'].forEach(k=>delete o[k]);return o}
+function applySettings(kind,settings,quiet){if(!settings||typeof settings!=='object')return;
+ if(kind==='scanned'||settings.__by_id){Object.entries(settings.__by_id||{}).forEach(([id,v])=>{const el=$(id);if(!el)return;if(el.type==='checkbox')el.checked=!!v;else{ensureOption(el,v);el.value=v}});
+  const q=settings.__radio&&settings.__radio.scannedQuality;if(q)document.querySelectorAll('input[name=scannedQuality]').forEach(r=>r.checked=r.value===q);
+  if(!quiet){showView('scanned');toast('Scanned preset applied')}return}
+ setOptions('new',settings);if(!quiet){showView('new');toast('Preset applied to New Book')}}
+async function loadPresets(){try{const d=await enhJson('/api/presets');if(d.role)setCurrentRole(d.role);const presets=d.presets||[];
+  window._presets=presets;
+  $('presetList').innerHTML=presets.length?presets.map((p,i)=>`<div class="kv"><span><b>${esc(p.name)}</b> · ${esc(p.kind||'new')}</span><span><button type="button" class="secondary" onclick="applyPreset(${i})">Apply</button> ${isViewer()?'':`<button type="button" class="secondary" onclick="deletePreset(${i})">Delete</button>`}</span></div>`).join(''):'No presets yet.';
+ }catch(e){$('presetList').textContent='Presets unavailable: '+e.message}}
+window.applyPreset=i=>{const p=(window._presets||[])[i];if(p)applySettings(p.kind||'new',p.settings||p.options||{})};
+window.deletePreset=async i=>{const p=(window._presets||[])[i];if(!p||!confirm('Delete preset "'+p.name+'"?'))return;
+ try{await enhJson('/api/presets/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:p.name,kind:p.kind||'new'})});toast('Preset deleted');loadPresets()}catch(e){alert(e.message)}};
+function rememberLastSettings(){try{localStorage.setItem('teluguBookLastNewSettings',JSON.stringify(captureSettings('new')));localStorage.setItem('teluguBookLastScannedSettings',JSON.stringify(captureSettings('scanned')))}catch(e){}}
+function restoreLastSettings(){try{const n=JSON.parse(localStorage.getItem('teluguBookLastNewSettings')||'null');if(n)setOptions('new',n);
+ const sc=JSON.parse(localStorage.getItem('teluguBookLastScannedSettings')||'null');if(sc&&sc.__by_id){const keep=libraryViewMode;applySettings('scanned',sc,true)}}catch(e){}}
+function applyAppearance(){const theme=localStorage.getItem('teluguBookTheme')||'light',font=localStorage.getItem('teluguBookFontSize')||'normal',contrast=localStorage.getItem('teluguBookContrast')==='1';
+ const dark=theme==='dark'||(theme==='system'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
+ document.body.classList.toggle('dark',dark);document.body.classList.toggle('font-large',font==='large');document.body.classList.toggle('font-xlarge',font==='xlarge');document.body.classList.toggle('high-contrast',contrast);
+ if($('appearanceTheme')){$('appearanceTheme').value=theme;$('appearanceFont').value=font;$('appearanceContrast').checked=contrast}
+ updateNotificationStatus()}
+function updateNotificationStatus(){const el=$('notificationStatus');if(!el)return;el.textContent=!window.Notification?' Browser notifications are not supported here.':Notification.permission==='granted'?' Notifications on.':Notification.permission==='denied'?' Blocked in browser settings.':' Not enabled yet.'}
+function detectJobTransitions(list){const next={};(list||[]).forEach(j=>{next[j.id]=j.status;const prev=prevJobStatus[j.id];
+  if(jobStatusSeeded&&prev&&prev!==j.status&&['done','failed','error'].includes(j.status)){
+   const done=j.status==='done';toast((done?'Finished: ':'Failed: ')+j.title);
+   // Selected-job completion already notifies via the live event stream.
+   if(!(done&&j.id===selected)&&localStorage.getItem('teluguBookNotify')==='1'&&window.Notification&&Notification.permission==='granted')new Notification(done?'Telugu book ready':'Telugu book failed',{body:j.title})}});
+ prevJobStatus=next;jobStatusSeeded=true}
+function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
+(function initEnhancements(){
+ let libTimer=null;const reloadLib=()=>{clearTimeout(libTimer);libTimer=setTimeout(loadLibrary,250)};
+ ['librarySearch','libraryTag','libraryCollection'].forEach(id=>$(id).addEventListener('input',reloadLib));
+ ['libraryType','libraryStatus','libraryFavorite'].forEach(id=>$(id).addEventListener('change',loadLibrary));
+ $('libraryRefresh').onclick=loadLibrary;
+ $('librarySelectAll').onchange=e=>{librarySelected=e.target.checked?new Set(libraryItems.map(libId)):new Set();renderLibrary()};
+ $('libraryViewCards').onclick=()=>{libraryViewMode='cards';localStorage.setItem('teluguBookLibraryView','cards');renderLibrary()};
+ $('libraryViewTable').onclick=()=>{libraryViewMode='table';localStorage.setItem('teluguBookLibraryView','table');renderLibrary()};
+ $('libraryBulkExport').onclick=async()=>{if(!librarySelected.size)return alert('Select at least one book first');
+  try{const r=await fetch('/api/jobs/bulk-export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[...librarySelected]})});
+   if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||'Export failed')}
+   const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='telugu-books-export.zip';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);toast('Bulk export downloaded')}catch(e){alert(e.message)}};
+ $('libraryBulkDelete').onclick=async()=>{if(!librarySelected.size)return alert('Select at least one book first');
+  if(!confirm('Delete '+librarySelected.size+' selected book(s) and their outputs? Running books are skipped.'))return;
+  try{const d=await enhJson('/api/jobs/bulk-delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[...librarySelected]})});
+   toast('Deleted '+(d.deleted||[]).length+' book(s)'+((d.skipped||[]).length?', skipped '+(d.skipped||[]).length+' running/missing':''));librarySelected.clear();loadLibrary();loadJobs()}catch(e){alert(e.message)}};
+ document.querySelectorAll('[data-settings-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-settings-tab]').forEach(x=>x.setAttribute('aria-selected',x===b));document.querySelectorAll('[data-settings-panel]').forEach(p=>p.hidden=p.dataset.settingsPanel!==b.dataset.settingsTab)});
+ $('runDiagnostics').onclick=async()=>{const out=$('diagnosticsResult');out.textContent='Running diagnostics…';
+  try{const d=await enhJson('/api/diagnostics');const checks=d.checks||d.items||[];
+   out.innerHTML=(Array.isArray(checks)&&checks.length?checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label||c.name||'Check')}</b> · ${esc(c.detail||c.message||'')}${!c.ok&&(c.fix||c.guidance||c.hint)?'<br>Fix: '+esc(c.fix||c.guidance||c.hint):''}</div>`).join(''):'')+(scalarRows(d,['checks','items'])?'<div style="margin-top:10px">'+scalarRows(d,['checks','items'])+'</div>':'')||'Diagnostics finished.'}
+  catch(e){out.textContent='Diagnostics failed: '+e.message}};
+ $('restoreBackup').onclick=async()=>{const f=$('restoreFile').files[0];if(!f)return alert('Choose a backup ZIP first');
+  if(!confirm('Restore this backup? Current books/settings will be replaced.'))return;
+  const fd=new FormData();fd.append('backup',f);$('restoreResult').textContent='Restoring…';
+  try{const d=await enhJson('/api/restore',{method:'POST',body:fd});$('restoreResult').textContent='Restore complete. '+(d.jobs!==undefined?d.jobs+' job(s) now in Library.':'');toast('Backup restored');loadJobs();loadLibrary()}catch(e){$('restoreResult').textContent='Restore failed: '+e.message}};
+ $('refreshStorage').onclick=()=>{loadCleanup();loadDashboardEnhancements(true)};
+ $('runCleanup').onclick=async()=>{const cats=[...document.querySelectorAll('.cleanup-check:checked')].map(x=>x.value);
+  if(!cats.length)return alert('Choose at least one cleanup category');
+  if(!confirm('Clean selected categories? This deletes those files.'))return;
+  try{const d=await enhJson('/api/cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({categories:cats})});
+   $('cleanupResult').innerHTML='Cleanup done. '+scalarRows(d);toast('Cleanup done');loadCleanup();loadDashboardEnhancements(true)}catch(e){alert(e.message)}};
+ $('testModel').onclick=async()=>{const model=$('modelTestSelect').value;if(!model)return alert('No model to test');
+  $('modelTestResult').textContent='Testing '+model+' locally (tiny request)…';$('testModel').disabled=true;
+  try{const d=await enhJson('/api/models/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,timeout:30})});
+   $('modelTestResult').textContent=d.ok?`✓ ${d.model} replied "${d.reply||'OK'}" in ${d.seconds}s.`:`✗ ${d.model}: ${d.error||'no reply'} (${d.seconds}s)`}
+  catch(e){$('modelTestResult').textContent='Test failed: '+e.message}finally{$('testModel').disabled=false}};
+ $('savePreset').onclick=async()=>{const name=$('presetName').value.trim(),kind=$('presetKind').value;
+  if(!name)return alert('Give the preset a name');
+  try{await enhJson('/api/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,kind,settings:captureSettings(kind)})});
+   $('presetResult').textContent='Preset "'+name+'" saved.';toast('Preset saved');loadPresets()}catch(e){alert(e.message)}};
+ $('appearanceTheme').onchange=e=>{localStorage.setItem('teluguBookTheme',e.target.value);applyAppearance()};
+ $('appearanceFont').onchange=e=>{localStorage.setItem('teluguBookFontSize',e.target.value);applyAppearance()};
+ $('appearanceContrast').onchange=e=>{localStorage.setItem('teluguBookContrast',e.target.checked?'1':'0');applyAppearance()};
+ $('enableNotifications').onclick=async()=>{if(!window.Notification)return alert('Browser notifications are not supported here');
+  const p=await Notification.requestPermission();localStorage.setItem('teluguBookNotify',p==='granted'?'1':'0');updateNotificationStatus();if(p==='granted')toast('Completion notifications on')};
+ $('checkBuild').onclick=async()=>{try{const d=await enhJson('/api/diagnostics');$('buildCheckResult').innerHTML='Server build: <b>'+esc(d.build||'unknown')+'</b> · this page: <b>__APP_BUILD__</b>'+(d.build==='__APP_BUILD__'?' — up to date with the installed zip.':' — different: hard-refresh; if it stays different, quit the old launcher and reinstall including src, preserving .venv and web-data.')}
+  catch(e){$('buildCheckResult').textContent='Could not check build: '+e.message}};
+ document.querySelectorAll('#view-new [data-option],#view-scanned input,#view-scanned select,#view-scanned textarea').forEach(el=>el.addEventListener('change',rememberLastSettings));
+ const helpCards=[...document.querySelectorAll('#view-help .card')].filter(c=>!c.querySelector('#helpSearch'));
+ $('helpSearch').addEventListener('input',e=>{const q=e.target.value.toLowerCase();helpCards.forEach(c=>c.hidden=!!q&&!c.textContent.toLowerCase().includes(q))});
+ document.querySelectorAll('[data-onboard]').forEach(cb=>{cb.checked=localStorage.getItem('teluguBookOnboard-'+cb.dataset.onboard)==='1';
+  cb.onchange=()=>localStorage.setItem('teluguBookOnboard-'+cb.dataset.onboard,cb.checked?'1':'0')});
+ $('shortcutClose').onclick=()=>{$('shortcutModal').hidden=true};
+ $('shortcutModal').addEventListener('click',e=>{if(e.target.id==='shortcutModal')e.target.hidden=true});
+ let gPending=false,gTimer=null;
+ document.addEventListener('keydown',e=>{const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+  if(e.key==='Escape'){$('shortcutModal').hidden=true;return}
+  if(typing||e.metaKey||e.ctrlKey||e.altKey)return;
+  if(e.key==='?'){e.preventDefault();$('shortcutModal').hidden=false;$('shortcutClose').focus();return}
+  if(e.key==='/'){e.preventDefault();showView('library');setTimeout(()=>$('librarySearch').focus(),60);return}
+  if(gPending){gPending=false;clearTimeout(gTimer);const map={d:'dashboard',l:'library',n:'new',s:'scanned',j:'jobs',h:'help'};if(map[e.key]){e.preventDefault();showView(map[e.key])}return}
+  if(e.key==='g'){gPending=true;gTimer=setTimeout(()=>gPending=false,900)}});
+ applyAppearance();restoreLastSettings();
+})();
 
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();

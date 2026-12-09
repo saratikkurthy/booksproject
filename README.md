@@ -715,3 +715,39 @@ Default remains **Scanned PDF → Text PDF**: searchable same-look smaller PDF +
 
 
 Scanned-book selection: the Scanned PDF page starts with an **Already scanned books** library — searchable/filterable/sortable cards with first-page thumbnails, date/pages/size/status, one-click Select/Open, Download searchable PDF, Resume and Edit text; the last selected scanned book is remembered.
+
+## Overall enhancements (build 2026-12-09.3-overall-enhancements)
+
+- **Library** (sidebar/bottom nav, shortcut `g` then `l`, `/` focuses
+  search): unified list of all Telugu-book, scanned PDF → Text PDF,
+  website and YouTube jobs with global search and type/status/tag/
+  collection/favourites filters, cards or table view, favourite toggle,
+  edit tags/collection, possible-duplicate badges/groups, bulk select
+  with **bulk export ZIP** and **bulk delete** (running books are
+  skipped, confirmation required).
+- **Dashboard**: analytics cards, recent activity, storage usage and
+  job-history/ETA summary, with a link into Library.
+- **Settings & Access** gains organised tabs: **Health diagnostics**
+  (one click, fix guidance; existing Setup status/install buttons are
+  unchanged), **Backup & Restore** (download backup ZIP; restore a ZIP
+  — stop running books first), **Storage cleanup manager** (candidates
+  with sizes, clean selected), **Model manager** (installed Ollama
+  models with sizes/defaults and a tiny local **Test model** request),
+  **Presets & templates** (save/apply/delete current New Book or
+  Scanned settings; last-used settings are remembered on the device),
+  **Appearance & notifications** (dark mode/system, font size, higher
+  contrast — saved in localStorage; opt-in browser notifications on
+  completion/failure, in-app toasts retained), and **Version &
+  updates** (installed build plus local install guidance; no cloud
+  update check — install the zip including `src`, preserving `.venv`
+  and `web-data`, relaunch and hard-refresh).
+- **Help**: searchable help, onboarding checklist, and keyboard
+  shortcuts (`?` help, `/` Library search, `g`+`d/l/n/s/j/h`, `Esc`).
+- **Roles**: viewer is read-only (browse/search/download/chat, Library
+  viewing and bulk export); backup download, restore, cleanup, bulk
+  delete, preset save/delete, model test and Library edits need the
+  editor code; this Mac (localhost) is admin. Enforced server-side.
+- Endpoints: `/api/library`, `/api/analytics`, `/api/storage`,
+  `/api/cleanup`, `/api/backup`, `/api/restore`, `/api/diagnostics`,
+  `/api/presets`, `/api/models/manager`, `/api/models/test`,
+  `/api/jobs/bulk-export`, `/api/jobs/bulk-delete`.

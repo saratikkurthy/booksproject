@@ -5,11 +5,14 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-09.2-scanned-library"
+APP_BUILD = "2026-12-09.3-overall-enhancements"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
-    "(scanned PDF: already-scanned books library with search/filter/sort, "
-    "thumbnails, one-click download/resume/edit, remembered selection)")
+    "(overall enhancements: unified Library with tags/collections/"
+    "favourites/duplicates/bulk export-delete, dashboard analytics/"
+    "storage/ETA, diagnostics, backup/restore, cleanup, model manager/"
+    "test, presets + remembered settings, dark mode/accessibility, "
+    "notifications, keyboard shortcuts, searchable help)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation
 # checkpoints are still reused on Resume (same fields/gates), so
