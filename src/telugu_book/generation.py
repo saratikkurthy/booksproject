@@ -32,7 +32,8 @@ from . import prompts
 from .llm import LLMUnavailableError, generate_local, parse_json_response
 from .models import UNREADABLE, Verse, WordMeaning
 from .prose_text import (
-    clean_telugu_transcript, dominant_script, has_repetition_loop,
+    clean_telugu_transcript, clean_transcript_text, dominant_script,
+    garbled_transcript_issue, has_repetition_loop,
     is_telugu_text,
     is_tiny_noncontent, is_very_short_source, source_word_count,
     split_sentences, split_translation_chunks, translation_length_issue,
@@ -56,7 +57,7 @@ def _devanagari_count(text: str) -> int:
 def _source_letter_count(text: str, source_language: str) -> int:
     if source_language == "english":
         return len(re.findall(r"[A-Za-z]", text or ""))
-    if source_language == "telugu":
+    if source_language in {"telugu", "telugu-text"}:
         return len(re.findall(r"[\u0c00-\u0c7f]", text or ""))
     return _devanagari_count(text)
 
@@ -1144,6 +1145,68 @@ def _translate_chunk(llm, chunk, language, context, cleanup_transcript,
         f"translation failed after {attempts} tries: {last}")
 
 
+
+def _cleanup_issue(source: str, cleaned: str) -> str:
+    """'' if an LLM transcript cleanup stayed constrained, else why."""
+    src_words = source_word_count(source)
+    dst_words = word_count(cleaned)
+    if not contains_telugu(cleaned):
+        return "cleanup is not Telugu"
+    if "\ufffd" in cleaned or garbled_transcript_issue(
+            cleaned, "telugu"):
+        return "cleanup still looks garbled"
+    if has_repetition_loop(cleaned):
+        return "cleanup contains a repetition loop"
+    if src_words >= 4:
+        ratio = dst_words / src_words
+        if ratio < 0.7 or ratio > 1.3:
+            return (f"cleanup changed length too much ({src_words} -> "
+                    f"{dst_words} words)")
+    if src_words >= 8:
+        similarity = difflib.SequenceMatcher(
+            None, clean_transcript_text(source), cleaned).ratio()
+        if similarity < 0.35:
+            return "cleanup rewrote the text instead of proofreading it"
+    return ""
+
+
+def _cleanup_telugu_chunk(llm, chunk, context, attempts, progress):
+    """One constrained cleanup call; falls back to the original text."""
+    original = clean_telugu_transcript(chunk)
+    if source_word_count(chunk) < 4:
+        return original
+    last = None
+    max_tokens = max(220, min(800, int(len(chunk) * 1.4) + 80))
+    for attempt in range(1, attempts + 1):
+        try:
+            feedback = ""
+            if attempt > 1:
+                feedback = (f"IMPORTANT: the previous reply failed: "
+                            f"{last}. Return the same text corrected, "
+                            f"about {source_word_count(chunk)} words.")
+            system, prompt = prompts.cleanup_telugu_transcript(
+                clean_transcript_text(chunk),
+                context=_compact_context(context),
+                retry_feedback=feedback)
+            text = clean_telugu_transcript(trim_repetition(
+                _clean_translation(generate_local(
+                    llm, system, prompt, temperature=0.1,
+                    max_tokens=max_tokens, context_tokens=8192))))
+            issue = _cleanup_issue(chunk, text)
+            if issue:
+                raise ValueError(issue)
+            return text
+        except LLMUnavailableError:
+            raise
+        except Exception as exc:
+            last = exc
+            if progress and attempt < attempts:
+                progress(f"transcript cleanup retry "
+                         f"{attempt + 1}/{attempts}: {exc}")
+    if progress:
+        progress(f"transcript cleanup kept original text ({last})")
+    return original
+
 def translate_paragraph(
     llm,
     verse: Verse,
@@ -1159,7 +1222,10 @@ def translate_paragraph(
     """Translate/clean one prose paragraph faithfully into Telugu.
 
     Telugu source (selected or dominant Telugu script) is never
-    LLM-rewritten: deterministic cleanup only. Other languages are
+    LLM-rewritten/translated: deterministic cleanup, plus optional
+    constrained proofreading (cleanup_transcript, default on for
+    YouTube) that must keep the same length/meaning or the original
+    is kept. Other languages are
     translated in sentence-boundary chunks with a length-ratio gate.
     """
     source = verse.source_text or verse.devanagari
@@ -1209,7 +1275,16 @@ def translate_paragraph(
             if is_telugu_text(sentence) or \
                     is_tiny_noncontent(sentence) or \
                     is_very_short_source(sentence):
-                out.append(clean_telugu_transcript(sentence))
+                if cleanup_transcript and is_telugu_text(sentence) \
+                        and not is_tiny_noncontent(sentence):
+                    # Constrained proofreading only (spelling/
+                    # punctuation, same length/meaning, validated,
+                    # original kept on any failure) -- never a rewrite.
+                    for chunk in split_translation_chunks(sentence):
+                        out.append(_cleanup_telugu_chunk(
+                            llm, chunk, context, attempts, progress))
+                else:
+                    out.append(clean_telugu_transcript(sentence))
                 continue
             try:
                 text, _flagged = _translate_chunk(
@@ -1224,7 +1299,10 @@ def translate_paragraph(
                 out.append(sentence.strip())
         text = clean_telugu_transcript(" ".join(out))
         if progress:
-            progress("Telugu source preserved without LLM rewrite "
+            progress("Telugu transcript cleaned (constrained "
+                     "spelling/punctuation proofread, same length)"
+                     if cleanup_transcript else
+                     "Telugu source preserved without LLM rewrite "
                      "(deterministic cleanup only)")
         _finish_prose(verse, text, progress, checkpoint, source)
         return

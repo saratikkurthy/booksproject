@@ -470,7 +470,7 @@ def estimate_time(units, model: str | None = None, workers: int = 1,
 def analyze_youtube_metadata(metadata: dict, *, model: str | None = None,
                              workers: int = 4,
                              transcription_engine: str = "auto",
-                             transcription_model: str = "large-v3-turbo",
+                             transcription_model: str = "large-v3",
                              use_captions: bool = False,
                              sample_minutes: int = 10,
                              status: dict | None = None) -> dict:

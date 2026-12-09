@@ -177,9 +177,25 @@ reuses finished paragraph translations. Sample mode transcribes only
 the first N minutes of the first video. Segmentation: YouTube
 chapters, else time sections; playlist = chapter per video with
 failed videos kept as honest gap chapters. Paragraphs carry
-timestamps/deep links; prose translation (with optional transcript
-cleanup) is used for every spoken language, including Sanskrit and
-Telugu. Cooperative stop is checked during fetch/transcription/
+timestamps/deep links; prose translation is used for every spoken
+language, including Sanskrit and Telugu. Transcription quality:
+default model Large v3 (recommended for Indic/singing/music; Turbo
+is the faster clear-speech option); when title/metadata or the
+user's Source language names a language, Whisper is forced to it
+(never auto-detect) with an initial prompt built only from the
+language lead-in plus title/channel keywords, temperature 0 and
+beam search where the engine supports them (options are
+signature-filtered per engine: mlx/faster/openai). Segment text is
+stripped of replacement/control characters and foreign-script
+(Cyrillic/Greek/etc.) gibberish tokens. On Resume a checkpointed
+chunk that looks garbled (replacement chars, mixed/foreign
+scripts, repetition loop, orthographically invalid Telugu words)
+is re-transcribed reusing the downloaded audio, and paragraphs/
+introduction redo while images are reused; clean chunks are reused
+even across the settings change. Telugu paragraphs then get a
+constrained LLM proofread (spelling/punctuation only, same
+length/meaning, length+similarity validated, original kept on
+failure; Web UI toggle, default on) instead of a rewrite. Cooperative stop is checked during fetch/transcription/
 generation/images. Pre-check uses metadata only.
 
 One-click setup (`youtube_setup.py`, Settings & Access → Setup
@@ -195,3 +211,34 @@ and starting/resuming/regenerating work is blocked while installing.
 Setup detection invalidates import caches and checks fixed tool
 locations, so Resume of the same failed YouTube job works after
 install without recreating it or restarting the server.
+
+## Telugu scanned PDF → Text PDF (2026-12-08)
+
+`conversion_mode="telugu-text"` is a distinct plain-OCR pipeline
+(`pipeline._run_telugu_text` + `telugu_text.py`), separate from the
+Telugu verse-translation mode: render/preprocess/deskew/split spreads
+as book mode, Tesseract `tel` (setup status checks the pack;
+`ocr_setup.TeluguOcrInstaller` one-click Homebrew install, localhost
+only), optional local-LLM correction in the pipeline (the dedicated
+**Scanned PDF → Text PDF** menu — separate from New Book, which has
+no conversion-mode option — always creates the job with correction
+off, so no Ollama/model is needed). Input/output byte sizes and
+size-reduction percent are reported/logged and shown in the UI. A substantial digital Telugu layer
+(≥200 Telugu letters) is used instead of OCR unless Force OCR.
+Per-page raw/corrected checkpoints are fingerprint-guarded and reused
+on Resume; paragraph checkpoints + segmentation.json feed Review/
+Search/Chat. Primary output: searchable same-look PDF
+(`telugu_text.build_searchable_pdf`): page images re-encoded JPEG
+(quality presets balanced/smaller/best; near-grayscale scans stored
+gray; balanced/smaller step DPI/quality down until below the
+processed share of the source size) plus invisible `render_mode=3`
+line strings scaled to Tesseract TSV line boxes (checkpointed per
+page; older jobs re-OCR for boxes only on Resume), so extraction
+copies line-by-line in reading order. Downloads/Scanned page show
+ONE primary "Download searchable PDF (same look, smaller)" with
+source→output sizes (size comparison is searchable-only) plus a
+small TXT; the secondary plain PDF and Word output were removed
+entirely (stale copies deleted on Resume, never listed/downloadable).
+Missing/failed searchable PDF shows an error + Resume button.
+No translation,
+pratipadartha, introduction or images; unreadable pages marked.

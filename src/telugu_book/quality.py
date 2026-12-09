@@ -15,8 +15,8 @@ import re
 
 from .models import Verse
 from .prose_text import (
-    has_repetition_loop, is_tiny_noncontent, is_very_short_source,
-    translation_length_issue)
+    garbled_transcript_issue, has_repetition_loop, is_tiny_noncontent,
+    is_very_short_source, translation_length_issue)
 from .pdf_pages import extraction_damage
 from .transliteration import contains_telugu, word_count
 
@@ -28,7 +28,8 @@ _GRAMMAR_LABELS = (
 # Flags a denser model cannot fix by regenerating meanings: the source
 # itself needs attention, so these go straight to human review.
 SOURCE_FLAGS = {"unreadable source", "source extraction damage",
-                "doubtful reading note", "source repetition loop"}
+                "doubtful reading note", "source repetition loop",
+                "garbled transcript source"}
 # A short bhavam is fixed by the dedicated Regenerate bhavam action,
 # never by regenerating the whole verse: existing completed verses keep
 # their bhavam on ordinary Resume until that button is clicked.
@@ -83,6 +84,12 @@ def quality_flags(verse: Verse) -> list[str]:
             if has_repetition_loop(
                     verse.source_text or verse.devanagari):
                 add("source repetition loop")
+            if garbled_transcript_issue(
+                    verse.source_text or verse.devanagari,
+                    verse.source_language or "telugu"):
+                add("garbled transcript source")
+            if garbled_transcript_issue(translation, "telugu"):
+                add("garbled transcript")
         if verse.note:
             add("doubtful reading note")
         return flags

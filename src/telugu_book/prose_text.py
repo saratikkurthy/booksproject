@@ -126,8 +126,44 @@ def is_telugu_text(text: str, source_language: str = "") -> bool:
         and counts["telugu"] >= 8
 
 
+# Scripts that should never appear inside an Indic transcript; Whisper
+# music hallucinations sprinkle Cyrillic/Greek/Arabic tokens into
+# Telugu text (Sarat's Kalika PDF: 'శершంకరలు', 'ak им medium').
+_FOREIGN_SCRIPT_RE = re.compile(
+    "[\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff"
+    "\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_CONTROL_RE = re.compile(
+    "[\ufffd\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f"
+    "\u200b-\u200f\u202a-\u202e\ufeff]")
+
+
+def clean_transcript_text(text: str) -> str:
+    """Strip replacement/control chars and foreign-script tokens.
+
+    Deterministic only: U+FFFD and control characters are removed,
+    and any whitespace token containing Cyrillic/Greek/Arabic/CJK
+    etc. letters is dropped (a mixed token like 'శершంకరలు' is
+    Whisper gibberish, not a word).  Latin words are kept: speakers
+    legitimately code-switch to English names/terms.
+    """
+    text = _CONTROL_RE.sub("", text or "")
+    kept = []
+    for token in text.split():
+        if _FOREIGN_SCRIPT_RE.search(token):
+            # Keep a Telugu/Indic prefix/suffix glued to the gibberish
+            # only when it is a plausible word on its own.
+            parts = _FOREIGN_SCRIPT_RE.split(token)
+            kept.extend(part for part in parts
+                        if len(part.strip(".,;:!?")) >= 3
+                        and not _FOREIGN_SCRIPT_RE.search(part))
+            continue
+        kept.append(token)
+    return re.sub(r"\s+", " ", " ".join(kept)).strip()
+
+
 def clean_telugu_transcript(text: str) -> str:
     """Deterministic punctuation/spacing cleanup only (no LLM rewrite)."""
+    text = clean_transcript_text(text)
     text = re.sub(r"\s+", " ", text or "").strip()
     text = re.sub(r"\s+([,.;:!?।॥%\)\]])", r"\1", text)
     text = re.sub(r"([\(\[])\s+", r"\1", text)
@@ -278,4 +314,86 @@ def translation_length_issue(source: str, translation: str) -> str:
     if ratio > 2.2:
         return (f"translation too long ({src} source words -> "
                 f"{dst} Telugu words)")
+    return ""
+
+
+# ---- Garbled-transcript detection (Resume repair) -----------------------
+# Telugu orthography checks: a dependent vowel sign cannot start a
+# word, a virama cannot end most words or double up, and very long
+# unbroken tokens are usually merged mis-hearings.
+_TELUGU_VOWEL_SIGNS = set(
+    "\u0c3e\u0c3f\u0c40\u0c41\u0c42\u0c43\u0c44\u0c46\u0c47"
+    "\u0c48\u0c4a\u0c4b\u0c4c\u0c4d\u0c55\u0c56\u0c62\u0c63")
+_TELUGU_VIRAMA = "\u0c4d"
+
+
+def _suspicious_telugu_word(word: str) -> bool:
+    core = word.strip(".,;:!?|()[]{}\"'“”‘’।॥-")
+    if not core:
+        return False
+    if _CONTROL_RE.search(core) or _FOREIGN_SCRIPT_RE.search(core):
+        return True
+    telugu = [ch for ch in core if "\u0c00" <= ch <= "\u0c7f"]
+    if not telugu:
+        return False
+    if core[0] in _TELUGU_VOWEL_SIGNS:
+        return True
+    if _TELUGU_VIRAMA * 2 in core:
+        return True
+    if len(core) > 20:
+        return True
+    # Word-final virama is rare in spoken Telugu prose (halant forms
+    # occur in Sanskrit loans, but many in one chunk = mis-hearing).
+    if core.endswith(_TELUGU_VIRAMA) and len(core) > 3:
+        return True
+    return False
+
+
+def garbled_transcript_issue(text: str, language: str = "telugu") -> str:
+    """'' if plausible, else why this transcript chunk looks garbled.
+
+    Used on Resume: a garbled checkpointed chunk is re-transcribed
+    with forced language + initial prompt instead of being reused
+    into the book.  Thresholds are chunk-level (hundreds of chars),
+    so a stray odd word never triggers a re-transcription.
+    """
+    raw = text or ""
+    if len(raw.strip()) < 120:
+        return ""
+    replacement = raw.count("\ufffd")
+    if replacement >= 2:
+        return f"{replacement} replacement character(s)"
+    foreign = len(_FOREIGN_SCRIPT_RE.findall(raw))
+    if foreign >= 3:
+        return f"{foreign} foreign-script (Cyrillic/Greek/etc.) character(s)"
+    if has_repetition_loop(raw):
+        return "repetition loop"
+    counts = script_counts(raw)
+    total = sum(counts.values()) or 1
+    lang = (language or "").lower()
+    expected = {"telugu": "telugu", "te": "telugu", "tamil": "tamil",
+                "ta": "tamil", "hindi": "devanagari",
+                "sanskrit": "devanagari", "kannada": "kannada",
+                "malayalam": "malayalam", "bengali": "bengali",
+                "marathi": "devanagari"}.get(lang)
+    if expected:
+        other_indic = sum(v for k, v in counts.items()
+                          if k not in {expected, "latin"})
+        if other_indic >= 40 and other_indic > counts.get(expected, 0):
+            return (f"mixed Indic scripts ({other_indic} non-{expected} "
+                    "characters)")
+        if counts.get(expected, 0) / total < 0.45 and \
+                counts.get(expected, 0) >= 40:
+            return (f"only {counts.get(expected, 0) * 100 // total}% "
+                    f"{expected} script")
+    if expected == "telugu":
+        words = [w for w in raw.split() if w.strip()]
+        telugu_words = [w for w in words
+                        if any("\u0c00" <= ch <= "\u0c7f" for ch in w)]
+        if len(telugu_words) >= 30:
+            suspicious = sum(1 for w in telugu_words
+                             if _suspicious_telugu_word(w))
+            if suspicious >= 6 and suspicious / len(telugu_words) >= 0.12:
+                return (f"{suspicious}/{len(telugu_words)} Telugu words "
+                        "look orthographically invalid")
     return ""

@@ -31,6 +31,7 @@ chunk and (in the pipeline) every finished paragraph translation.
 from __future__ import annotations
 
 import html
+import inspect
 import importlib
 import importlib.util
 import json
@@ -48,8 +49,9 @@ from urllib.parse import parse_qs, urlparse
 from .checkpoint import atomic_write_json, fingerprint, sha256_file
 from .models import UNREADABLE, Chapter, Verse
 from .prose_text import (
-    dominant_script, has_repetition_loop, is_tiny_noncontent,
-    script_counts, trim_repetition)
+    clean_transcript_text, dominant_script, garbled_transcript_issue,
+    has_repetition_loop, is_tiny_noncontent, script_counts,
+    trim_repetition)
 
 YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com",
@@ -72,10 +74,11 @@ TRANSCRIPTION_MODELS = {
     "medium": {"label": "Medium — slower, better accuracy · ~1.5 GB first download",
                "size_mb": 1500},
     "large-v3-turbo": {
-        "label": "Large v3 Turbo — recommended quality/speed · ~1.6 GB first download",
+        "label": "Large v3 Turbo — faster, good for clear speech · ~1.6 GB first download",
         "size_mb": 1600},
-    "large-v3": {"label": "Large v3 — slowest, best accuracy · ~3.1 GB first download",
-                 "size_mb": 3100},
+    "large-v3": {
+        "label": "Large v3 — recommended for Telugu/Indic, singing & music (slower, best accuracy) · ~3.1 GB first download",
+        "size_mb": 3100},
 }
 TRANSCRIPTION_ENGINES = ("auto", "mlx-whisper", "faster-whisper",
                          "openai-whisper")
@@ -354,8 +357,9 @@ def plain_youtube_error(message: str) -> str:
 def _clean_segment_text(text: str) -> str:
     text = html.unescape(str(text or ""))
     text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    # Strip U+FFFD/control chars and Cyrillic/Greek/etc. gibberish
+    # tokens Whisper sprinkles into Indic transcripts.
+    return clean_transcript_text(text)
 
 
 _CHROME_PHRASES = (
@@ -446,6 +450,58 @@ def metadata_language_hint(metadata: dict) -> str:
     if code in CODE_TO_LANGUAGE:
         return CODE_TO_LANGUAGE[code]
     return ""
+
+
+# Short language/script lead-ins for Whisper's initial_prompt, in the
+# target language itself so decoding is biased to that script.  Only
+# the video's own title/channel keywords are appended -- no invented
+# content, lyrics or facts.
+_PROMPT_LEAD = {
+    "te": "ఇది తెలుగు భాషలో మాట్లాడే వీడియో. తెలుగు లిపిలోనే రాయండి.",
+    "hi": "यह हिंदी भाषा का वीडियो है। देवनागरी लिपि में लिखें।",
+    "sa": "इदं संस्कृतभाषायाः चलचित्रम्। देवनागरीलिप्यां लिखत।",
+    "ta": "இது தமிழ் மொழி வீடியோ. தமிழ் எழுத்தில் எழுதவும்.",
+    "kn": "ಇದು ಕನ್ನಡ ಭಾಷೆಯ ವೀಡಿಯೋ. ಕನ್ನಡ ಲಿಪಿಯಲ್ಲಿ ಬರೆಯಿರಿ.",
+    "ml": "ഇത് മലയാളം വീഡിയോ ആണ്. മലയാളം ലിപിയിൽ എഴുതുക.",
+    "bn": "এটি বাংলা ভাষার ভিডিও। বাংলা লিপিতে লিখুন।",
+    "mr": "हा मराठी भाषेचा व्हिडिओ आहे. देवनागरी लिपीत लिहा.",
+    "en": "This is an English-language video.",
+}
+
+
+def build_initial_prompt(metadata: dict, language_code: str | None) -> str:
+    """Whisper initial_prompt from language + title/channel keywords."""
+    code = (language_code or "").split("-")[0].lower()
+    lead = _PROMPT_LEAD.get(code, "")
+    meta = metadata or {}
+    keywords = []
+    for value in (meta.get("title"), meta.get("channel")):
+        text = clean_youtube_title(str(value or "")) \
+            if value is meta.get("title") else _clean_segment_text(
+                str(value or ""))
+        if text and text.lower() not in {k.lower() for k in keywords}:
+            keywords.append(text)
+    prompt = " ".join(part for part in [lead, ". ".join(keywords)]
+                      if part).strip()
+    return prompt[:240].strip()
+
+
+def _call_supported(func, *args, **kwargs):
+    """Call func with only the kwargs its signature supports.
+
+    Whisper engines differ (mlx has no beam_size, faster-whisper
+    spells log_prob_threshold, ...); filtering by signature keeps
+    one option set safe across engines and test fakes.
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return func(*args, **kwargs)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD
+           for p in params.values()):
+        return func(*args, **kwargs)
+    return func(*args, **{k: v for k, v in kwargs.items()
+                          if k in params})
 
 
 def _is_bracket_only(text: str) -> bool:
@@ -957,40 +1013,46 @@ class LocalTranscriber:
         return self._loaded
 
     def transcribe(self, audio_path: Path, language_code: str | None,
-                   offset: float = 0.0) -> dict:
+                   offset: float = 0.0,
+                   initial_prompt: str | None = None) -> dict:
         loaded = self._load()
+        # Forced language (never auto when title/metadata/user named
+        # one) + initial prompt + deterministic decoding: temperature
+        # 0 and beam search where the engine supports them.  Options
+        # are signature-filtered per engine.
+        common = {
+            "language": language_code or None,
+            "initial_prompt": initial_prompt or None,
+            "condition_on_previous_text": False,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.4,
+        }
         try:
             if self.engine == "mlx-whisper":
-                result = loaded.transcribe(
-                    str(audio_path),
+                result = _call_supported(
+                    loaded.transcribe, str(audio_path),
                     path_or_hf_repo=f"mlx-community/whisper-{self.model}",
-                    language=language_code or None,
                     word_timestamps=False, verbose=False,
-                    condition_on_previous_text=False,
-                    no_speech_threshold=0.6, logprob_threshold=-1.0,
-                    compression_ratio_threshold=2.4)
+                    temperature=0.0, logprob_threshold=-1.0, **common)
                 return {
                     "segments": normalize_segments(
                         result.get("segments") or [], offset),
                     "language": str(result.get("language") or ""),
                 }
             if self.engine == "faster-whisper":
-                segments, info = loaded.transcribe(
-                    str(audio_path), language=language_code or None,
-                    vad_filter=True, beam_size=5,
-                    condition_on_previous_text=False,
-                    no_speech_threshold=0.6, log_prob_threshold=-1.0,
-                    compression_ratio_threshold=2.4)
+                segments, info = _call_supported(
+                    loaded.transcribe, str(audio_path),
+                    vad_filter=True, beam_size=5, best_of=5,
+                    temperature=0.0, log_prob_threshold=-1.0, **common)
                 return {
                     "segments": normalize_segments(list(segments), offset),
                     "language": str(getattr(info, "language", "") or ""),
                 }
-            result = loaded.transcribe(
-                str(audio_path), language=language_code or None,
-                fp16=False, verbose=False,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.6, logprob_threshold=-1.0,
-                compression_ratio_threshold=2.4)
+            result = _call_supported(
+                loaded.transcribe, str(audio_path),
+                fp16=False, verbose=False, temperature=0.0,
+                beam_size=5, best_of=5, logprob_threshold=-1.0,
+                **common)
             return {
                 "segments": normalize_segments(
                     result.get("segments") or [], offset),
@@ -1005,8 +1067,7 @@ class LocalTranscriber:
                 "are kept. A smaller transcription model may help on "
                 "a busy Mac.") from exc
 
-
-def create_transcriber(engine: str = "auto", model: str = "large-v3-turbo",
+def create_transcriber(engine: str = "auto", model: str = "large-v3",
                        log=print, status: dict | None = None,
                        module_loader=None) -> LocalTranscriber:
     status = status or youtube_setup_status()
@@ -1028,7 +1089,7 @@ def create_transcriber(engine: str = "auto", model: str = "large-v3-turbo",
 
 def estimate_transcription_minutes(duration_seconds: float,
                                    engine: str = "",
-                                   model: str = "large-v3-turbo") -> dict:
+                                   model: str = "large-v3") -> dict:
     """Rough local transcription time range (realtime factors)."""
     minutes = max(0.0, float(duration_seconds or 0) / 60.0)
     factors = {
@@ -1145,13 +1206,16 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
         raise YouTubeError(plain_youtube_error(
             "live stream not started/upcoming premiere"))
     language_code = LANGUAGE_CODES.get(source_language)
+    language_source = "selected in Web UI" if language_code else ""
     if not language_code:
         hint = metadata_language_hint(metadata)
         if hint:
             language_code = LANGUAGE_CODES.get(hint)
             if language_code:
+                language_source = "title/metadata"
                 log(f"YouTube language hint from title/metadata: {hint} "
-                    "(used for local transcription)")
+                    "(forced for local transcription, not auto-detect)")
+    initial_prompt = build_initial_prompt(metadata, language_code)
     duration = metadata.get("duration")
 
     if use_captions:
@@ -1231,6 +1295,20 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
               if sample_limit is None or c["start"] < sample_limit]
     engine = getattr(transcriber, "engine", "local-whisper")
     model = getattr(transcriber, "model", "")
+    log("YouTube transcription settings: "
+        f"engine={engine} model={model} "
+        f"language={language_code or 'auto'}"
+        + (f" (forced, {language_source})" if language_code else "")
+        + ", temperature=0, beam_size=5 where supported, "
+          "condition_on_previous_text=off"
+        + (f", initial_prompt={initial_prompt!r}"
+           if initial_prompt else ", no initial prompt"))
+    if language_code in {"te", "hi", "ta", "kn", "ml", "bn", "mr",
+                         "sa"} and model == "large-v3-turbo":
+        log("YouTube transcription note: Large v3 (not Turbo) is "
+            "recommended for Telugu/Indic speech, singing and music; "
+            "select it on Resume to re-transcribe with it (slower, "
+            "~3.1 GB first download).")
     segments: list[dict] = []
     detected = ""
     for position, chunk in enumerate(needed, 1):
@@ -1242,8 +1320,11 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
             "audio_size": audio_path.stat().st_size,
             "engine": engine, "model": model,
             "language": language_code or "auto"}
-        fp = fingerprint({**fp_data, "anti_hallucination": 1})
-        legacy_fp = fingerprint(fp_data)
+        fp = fingerprint({**fp_data, "anti_hallucination": 2,
+                          "initial_prompt": initial_prompt,
+                          "temperature": 0, "beam_size": 5})
+        legacy_fp = fingerprint({**fp_data, "anti_hallucination": 1})
+        legacy_plain_fp = fingerprint(fp_data)
         # Older checkpoints used language auto even with a metadata hint.
         legacy_auto_fp = fingerprint({**fp_data, "language": "auto"})
         checkpoint_path = video_dir / f"transcript-chunk-{chunk['index']:04d}.json"
@@ -1270,12 +1351,17 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
             and saved_script != "latin"
             and saved_ratio >= 0.5
             and counts.get(saved_script, 0) > 40)
+        garbled_issue = garbled_transcript_issue(
+            saved_text,
+            CODE_TO_LANGUAGE.get(language_code or "", "telugu")
+            if language_code else "")
         bad_saved = bool(saved_segments) and (
             has_repetition_loop(saved_text) or script_mismatch
+            or bool(garbled_issue)
             or (language_code == "te" and counts["tamil"] > 40
                 and counts["tamil"] > counts["telugu"] * 2))
         if isinstance(saved, dict) and saved.get("fingerprint") in {
-                fp, legacy_fp, legacy_auto_fp} \
+                fp, legacy_fp, legacy_plain_fp, legacy_auto_fp} \
                 and isinstance(saved_segments, list) and not bad_saved:
             chunk_segments = normalize_segments(saved_segments)
             detected = detected or str(saved.get("language") or "")
@@ -1286,22 +1372,28 @@ def _transcribe_video(metadata: dict, video_dir: Path, client,
         else:
             if bad_saved:
                 log(f"YouTube transcript repair: chunk {position}/"
-                    f"{len(needed)} had a repetition/language problem; "
-                    "re-transcribing it with safer settings"
-                    + (f" and language hint {language_code}"
-                       if language_code else ""))
+                    f"{len(needed)} looked garbled"
+                    + (f" ({garbled_issue})" if garbled_issue else
+                       " (repetition/language problem)")
+                    + "; re-transcribing it reusing the downloaded "
+                      "audio, with forced language"
+                    + (f" {language_code}" if language_code else " auto")
+                    + ", initial prompt and temperature=0/beam=5")
             percent = int((position - 1) * 100 / max(len(needed), 1))
             log(f"Transcribing YouTube audio: {percent}% "
                 f"(chunk {position}/{len(needed)}, "
                 f"{format_timestamp(chunk['start'])}-"
                 f"{format_timestamp(chunk['end'])}, {engine} {model})")
-            result = transcriber.transcribe(
-                chunk_path, language_code, offset=chunk["start"])
+            result = _call_supported(
+                transcriber.transcribe, chunk_path, language_code,
+                offset=chunk["start"], initial_prompt=initial_prompt)
             chunk_segments = normalize_segments(result.get("segments") or [])
             detected = detected or str(result.get("language") or "")
             atomic_write_json(checkpoint_path, {
                 "fingerprint": fp, "segments": chunk_segments,
-                "language": detected, "engine": engine, "model": model})
+                "language": detected, "engine": engine, "model": model,
+                "forced_language": language_code or "",
+                "initial_prompt": initial_prompt})
             log(f"Transcribing YouTube audio: "
                 f"{int(position * 100 / max(len(needed), 1))}% "
                 f"(chunk {position}/{len(needed)} done, "
@@ -1351,7 +1443,7 @@ def load_youtube_book(url: str, work_dir: Path, *,
                       source_language: str = "auto",
                       use_captions: bool = False,
                       transcription_engine: str = "auto",
-                      transcription_model: str = "large-v3-turbo",
+                      transcription_model: str = "large-v3",
                       max_videos: int = 20,
                       sample_mode: bool = False,
                       sample_minutes: int = 10,

@@ -628,10 +628,23 @@ Exact Web UI steps:
    relaunch **Start Telugu Book.command**, and click the button
    again. No command-prompt setup is needed.
 2. **New Book → YouTube URL**: paste the link. Choose the
-   **Transcription model** (sizes shown; default Large v3 Turbo
-   ~1.6 GB first download; Tiny ~75 MB, Base ~145 MB, Small ~465 MB,
-   Medium ~1.5 GB, Large v3 ~3.1 GB). First use downloads it once,
-   then transcription is local/offline.
+   **Transcription model** (sizes shown; default **Large v3**
+   ~3.1 GB first download — recommended for Telugu/Indic speech,
+   singing and music; Large v3 Turbo ~1.6 GB is faster for clear
+   speech; Tiny ~75 MB, Base ~145 MB, Small ~465 MB, Medium
+   ~1.5 GB). First use downloads it once, then transcription is
+   local/offline. When the title or Source language names a
+   language (e.g. "In Telugu"), Whisper is forced to that language
+   with a title/channel initial prompt and temperature 0 / beam
+   search instead of auto-detect. On Resume, a transcript chunk
+   that looks garbled (replacement characters, Cyrillic/mixed
+   scripts, repetition, invalid Telugu words) is re-transcribed
+   reusing the downloaded audio; paragraphs and the introduction
+   are then redone, images are reused. Telugu transcripts get a
+   constrained spelling/punctuation proofread (Advanced → YouTube
+   → Clean up transcript, on by default; same length/meaning or
+   the original is kept). Singing/music transcription remains
+   imperfect — check the sample.
 3. **Source language**: Auto (recommended) or English/Hindi/Sanskrit/
    Telugu. Tick **Sample first** for the first minutes (Advanced →
    YouTube → Sample minutes, default 10), check quality, then Resume
@@ -652,3 +665,41 @@ names/words (especially Sanskrit, overlapping speech, music/noise);
 the book is a draft. Private, members-only, age-restricted,
 copyright/region-blocked or still-live videos may fail with a plain
 message. Only use videos you have the right to use.
+
+## Telugu scanned PDF → Text PDF (plain OCR, Web UI only)
+
+For scanned image PDFs that are already in Telugu and only need to
+become text (no translation/pratipadartha/images):
+
+1. Open the separate **Scanned PDF → Text PDF** menu (not New Book).
+2. Choose the scanned PDF file or paste a PDF link, and the output
+   quality/size: **Balanced** (recommended; same look, aims smaller
+   than the source), **Smaller file**, or **Best quality**. Plain
+   Telugu OCR only, no translation/model/images/correction.
+3. Sample first (Pages 1-5), then **Start conversion**. Progress,
+   log and downloads are shown; Stop/Resume reuse finished page
+   checkpoints. Source → searchable-PDF file sizes are shown in the log,
+   on the conversion page and in Downloads.
+4. If Setup status says the Telugu (**tel**) OCR pack is missing:
+   **Settings & Access → Setup status → Install Telugu OCR** on the
+   Mac (one click, Homebrew `tesseract` + `tesseract-lang`), then
+   Resume the same job.
+
+Downloads show ONE primary button: **Download searchable PDF
+(same look, smaller)**, with source → output sizes — page images
+re-encoded compressed (grayscale when the scan is near-grayscale;
+Balanced steps compression down automatically until smaller than
+the source share, unless the source is already highly compressed)
+with an invisible Telugu text layer on the printed lines (Tesseract
+TSV line boxes), so text selects/copies in reading order. A small
+TXT is the only secondary download; there is no secondary plain
+PDF and no Word file. If the searchable PDF is missing/failed, the
+page shows an error with a Resume button to regenerate it (finished
+OCR checkpoints are reused) instead of offering a plain PDF.
+Resume of an older job reuses OCR text checkpoints and re-OCRs pages
+only for line boxes if they are missing. Page order
+and page breaks are preserved; headings/paragraphs are heuristic;
+unreadable pages are marked honestly, never invented. Review/Search/
+Chat work over the extracted text; edit text in Review and Resume to
+rebuild. OCR quality depends on scan quality and the tel language
+data — verify against the source before publication.

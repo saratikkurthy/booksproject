@@ -7,6 +7,8 @@ Aggressive binarisation destroys Devanagari conjuncts, so we do not do it.
 """
 from __future__ import annotations
 
+import csv
+import io
 import re
 import shutil
 import subprocess
@@ -131,7 +133,7 @@ def digital_text(path: Path, page_no: int,
     # A scanned page sometimes carries a junk OCR layer of a few characters.
     if source_language == "english":
         letters = len(re.findall(r"[A-Za-z]", text))
-    elif source_language == "telugu":
+    elif source_language in {"telugu", "telugu-text"}:
         letters = len(re.findall(r"[\u0c00-\u0c7f]", text))
     else:
         letters = len(re.findall(r"[\u0900-\u097f]", text))
@@ -293,26 +295,156 @@ def devanagari_count(text: str) -> int:
     return len(re.findall(r"[\u0900-\u097f]", text or ""))
 
 
-def ocr_image(image, langs: str = "san+hin", psm: int = 6) -> str:
-    """OCR one image with the local Tesseract CLI (san+hin packs)."""
-    import io
+def find_tesseract() -> str | None:
+    """Tesseract executable, including the usual Homebrew locations
+    (the Web UI server may not inherit a shell PATH)."""
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/tesseract",
+                      "/usr/local/bin/tesseract"):
+        if Path(candidate).exists():
+            return candidate
+    return None
 
-    tesseract = shutil.which("tesseract")
+
+_LANGS_CACHE: dict = {}
+
+
+def tesseract_languages(refresh: bool = False) -> list[str]:
+    """Installed Tesseract language packs ([] if tesseract missing).
+
+    Cached per tesseract path (OCR calls this per page); the Web UI
+    installer refreshes after installing tesseract-lang.
+    """
+    tesseract = find_tesseract()
+    if not refresh and tesseract in _LANGS_CACHE:
+        return list(_LANGS_CACHE[tesseract])
+    if not tesseract:
+        return []
+    try:
+        out = subprocess.run(
+            [tesseract, "--list-langs"], text=True,
+            capture_output=True, timeout=30)
+    except Exception:
+        return []
+    langs = []
+    for line in (out.stdout or "").splitlines():
+        name = line.strip()
+        # First line is a header: 'List of available languages ...'
+        if name and " " not in name and ":" not in name:
+            langs.append(name)
+    _LANGS_CACHE[tesseract] = list(langs)
+    return langs
+
+
+def telugu_ocr_status() -> dict:
+    """Setup status for Telugu (tel) OCR, for Web UI / --check."""
+    tesseract = find_tesseract()
+    langs = tesseract_languages(refresh=True) if tesseract else []
+    return {
+        "tesseract": bool(tesseract),
+        "tesseract_detail": tesseract or "not found",
+        "tel": "tel" in langs,
+        "languages": langs,
+        "setup_hint": (
+            "Settings & Access -> Setup status -> Install Telugu OCR "
+            "(on this Mac only) installs Tesseract + the Telugu (tel) "
+            "language pack with Homebrew in one click."),
+    }
+
+
+def _tesseract_or_raise(langs: str) -> str:
+    tesseract = find_tesseract()
     if not tesseract:
         raise RuntimeError(
-            "tesseract not found. On macOS: brew install tesseract tesseract-lang"
-        )
+            "tesseract not found. Open Settings & Access -> Setup "
+            "status -> Install Telugu OCR on this Mac (one click), "
+            "then Resume.")
+    missing = [x for x in langs.split("+")
+               if x and x not in tesseract_languages()]
+    if missing:
+        raise RuntimeError(
+            f"Tesseract language pack(s) missing: {', '.join(missing)}. "
+            "Open Settings & Access -> Setup status -> Install "
+            "Telugu OCR on this Mac (one click installs tesseract-lang, "
+            "which includes tel), then Resume.")
+    return tesseract
+
+
+def _run_tesseract(image, langs: str, psm: int, config: str = "") -> bytes:
+    tesseract = _tesseract_or_raise(langs)
     buf = io.BytesIO()
     image.save(buf, format="PNG")
-    proc = subprocess.run(
-        [tesseract, "stdin", "stdout", "-l", langs, "--psm", str(psm)],
-        input=buf.getvalue(),
-        capture_output=True,
-        timeout=600,
-    )
+    args = [tesseract, "stdin", "stdout", "-l", langs,
+            "--psm", str(psm)]
+    if config:
+        args.append(config)
+    proc = subprocess.run(args, input=buf.getvalue(),
+                          capture_output=True, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(
             f"tesseract failed ({proc.returncode}): "
-            + proc.stderr.decode("utf-8", "replace")[:500]
-        )
-    return proc.stdout.decode("utf-8", "replace")
+            + proc.stderr.decode("utf-8", "replace")[:500])
+    return proc.stdout
+
+
+def ocr_image(image, langs: str = "san+hin", psm: int = 6) -> str:
+    """OCR one image with the local Tesseract CLI (san+hin packs)."""
+    return _run_tesseract(image, langs, psm).decode("utf-8", "replace")
+
+
+def parse_tsv_lines(tsv: str) -> list[dict]:
+    """Tesseract TSV -> reading-order lines with pixel bounding boxes.
+
+    Words (level 5) are grouped by block/paragraph/line in the order
+    Tesseract emits them (its reading order, including columns), so a
+    searchable layer built from these lines copies line-by-line in the
+    printed order instead of scrambling.
+    """
+    lines: list[dict] = []
+    by_key: dict[tuple, dict] = {}
+    reader = csv.DictReader(io.StringIO(tsv or ""), delimiter="\t",
+                            quoting=csv.QUOTE_NONE)
+    for row in reader:
+        try:
+            if int(row.get("level") or 0) != 5:
+                continue
+            text = (row.get("text") or "").strip()
+            conf = float(row.get("conf") or -1)
+            left, top = int(row["left"]), int(row["top"])
+            width, height = int(row["width"]), int(row["height"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not text or conf < 0 or width <= 0 or height <= 0:
+            continue
+        key = (row.get("block_num"), row.get("par_num"),
+               row.get("line_num"))
+        line = by_key.get(key)
+        if line is None:
+            line = {"text": text, "x": left, "y": top,
+                    "w": width, "h": height}
+            by_key[key] = line
+            lines.append(line)
+        else:
+            line["text"] += " " + text
+            right = max(line["x"] + line["w"], left + width)
+            bottom = max(line["y"] + line["h"], top + height)
+            line["x"] = min(line["x"], left)
+            line["y"] = min(line["y"], top)
+            line["w"] = right - line["x"]
+            line["h"] = bottom - line["y"]
+    return lines
+
+
+def ocr_image_lines(image, langs: str = "tel",
+                    psm: int = 3) -> list[dict]:
+    """OCR line bounding boxes (image pixels) via Tesseract TSV.
+
+    Run on the rendered original page (not the cropped/deskewed OCR
+    preprocessing) so coordinates map straight onto the page image in
+    the searchable PDF.  psm 3 (automatic layout) keeps columns and
+    two-page spreads in reading order.
+    """
+    out = _run_tesseract(image, langs, psm, config="tsv")
+    return parse_tsv_lines(out.decode("utf-8", "replace"))

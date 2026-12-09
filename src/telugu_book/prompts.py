@@ -29,6 +29,7 @@ SYSTEM = (
 _LANGUAGE_NAMES = {
     "sanskrit": "Sanskrit/Hindi Devanagari",
     "telugu": "Telugu-script Sanskrit",
+    "telugu-text": "Telugu",
     "hindi": "Hindi Devanagari",
     "english": "English",
     # Whisper/caption language codes that may be auto-detected for a
@@ -54,6 +55,10 @@ def _system_for(source_language: str) -> str:
     if source_language == "hindi":
         return ("Faithful Hindi-to-Telugu translator. Never invent or "
                 "borrow text; mark unreadable source plainly.")
+    if source_language == "telugu-text":
+        return ("Faithful Telugu OCR proofreader. Never invent, "
+                "translate or borrow text; mark unreadable source "
+                "plainly.")
     if source_language == "telugu":
         return ("Faithful Telugu-script Sanskrit-to-Telugu scholar. "
                 "Never invent or borrow text; mark unreadable source "
@@ -93,7 +98,9 @@ Rules:
   [verse text not readable in source] ONLY for a line with no readable
   words at all.
 - Preserve a doubtful printed reading exactly; do not silently emend it.
-- Remove running headers, footers and printed page numbers only.
+- Remove running headers, footers and printed page numbers only,
+  unless the text is Telugu scanned-book text, where headings and
+  printed page numbers are part of the book and must be kept.
 - If nothing needs correction, return {{"edits": []}}.
 
 Lines:
@@ -114,7 +121,9 @@ Rules:
   [verse text not readable in source] ONLY for a line with no readable
   words at all.
 - Preserve a doubtful printed reading exactly; do not silently emend it.
-- Remove running headers, footers and printed page numbers only.
+- Remove running headers, footers and printed page numbers only,
+  unless the text is Telugu scanned-book text, where headings and
+  printed page numbers are part of the book and must be kept.
 - Output only the corrected text, nothing else.
 
 OCR text:
@@ -628,6 +637,30 @@ Rules:
   lipi; keep numbers/dates accurate.
 {cleanup_rule}- Output ONLY the Telugu translation, with no heading, label, quotes
   around the whole paragraph, or original-language text.
+{retry_feedback}"""
+
+
+def cleanup_telugu_transcript(source_text: str, context: str = "",
+                              retry_feedback: str = "") -> tuple[str, str]:
+    """Constrained Telugu transcript cleanup: spelling/punctuation only.
+
+    The reply must stay the same text at the same length -- this is
+    proofreading a Whisper transcript, not rewriting or translating.
+    """
+    return _system_for("telugu"), f"""Proofread this Telugu speech-transcript text. Fix ONLY spelling, word-joining/splitting and punctuation errors that are clear from context (obvious Whisper mis-hearings of common Telugu words).
+
+Same-book context (neighbouring paragraphs, for names only; do not copy it):
+{context or "No neighbouring context available."}
+
+Transcript text to proofread:
+{source_text}
+
+Rules:
+- Output the SAME text, corrected: same sentences, same meaning, same person/tense/negation/questions/names/numbers, and almost the same number of words (within about 15%).
+- Do NOT summarise, shorten, expand, explain, translate, add commentary, invent words, or replace clear words with synonyms.
+- Remove replacement characters and foreign-script gibberish tokens. Keep genuine English names/terms as they are.
+- If a word is unclear, keep it as-is rather than guessing a different meaning.
+- Output ONLY the corrected Telugu text, with no heading, label or quotes.
 {retry_feedback}"""
 
 
