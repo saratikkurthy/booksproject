@@ -83,7 +83,7 @@ class ProductiveUiTests(unittest.TestCase):
         return status, json.loads(data or b"{}")
 
     def test_build_and_ui_present(self):
-        self.assertEqual(APP_BUILD, "2026-12-09.4-productive-features")
+        self.assertEqual(APP_BUILD, "2026-12-09.5-book-studio")
         for text in ('data-nav="productivity"', 'id="view-productivity"',
                      "Reading font size", "Continue reading",
                      "Search all books", "Quality queue",

@@ -72,6 +72,9 @@ from .ocr_setup import TeluguOcrInstaller
 from .pdf_pages import telugu_ocr_status
 from . import productive as _prod
 from . import productive_ops as _pops
+from . import book_studio as _studio
+from . import book_processing as _bproc
+from . import book_design as _bdesign
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -1642,6 +1645,329 @@ class JobManager:
                 target.unlink()
                 removed.append(name2)
         return {"created": name, "removed": removed, "plan": plan}
+
+
+    # -- book creation & processing studio -------------------------------
+    def _studio_state(self, job):
+        path = self.job_dir(job["id"]) / "studio.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            return state if isinstance(state, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_studio_state(self, job, state):
+        path = self.job_dir(job["id"]) / "studio.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+        return state
+
+    def _tm(self):
+        path = self.data_dir / "translation-memory.json"
+        try:
+            return _bproc.tm_import(path.read_text(encoding="utf-8"))
+        except Exception:
+            return _bproc.tm_import({})
+
+    def _save_tm(self, tm):
+        path = self.data_dir / "translation-memory.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(_bproc.tm_export(tm), encoding="utf-8")
+        tmp.replace(path)
+
+    def studio_chapters(self, job):
+        """Chapters with verses nested; studio segmentation override wins."""
+        override = self._checkpoint_dir(job) / "studio-segmentation.json"
+        if override.exists():
+            try:
+                data = json.loads(override.read_text(encoding="utf-8"))
+                chapters = data.get("chapters") or []
+                if chapters and all(isinstance(c, dict) for c in chapters):
+                    return chapters
+            except Exception:
+                pass
+        chapters, verses, _c, _i = self.load_book(job)
+        out = []
+        for chapter in chapters:
+            item = chapter.to_dict()
+            item["verses"] = [v.to_dict() for v in verses
+                              if v.chapter_index == chapter.index]
+            out.append(item)
+        return out
+
+    def _save_segmentation_override(self, job, chapters):
+        checkpoint = self._checkpoint_dir(job)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        flat = []
+        for pos, chapter in enumerate(chapters, 1):
+            for verse in chapter.get("verses") or []:
+                verse = dict(verse)
+                verse.setdefault("chapter_index", chapter.get("index", pos))
+                flat.append(verse)
+        payload = {"chapters": [{k: v for k, v in c.items() if k != "verses"}
+                                for c in chapters],
+                   "verses": flat, "nested_chapters": chapters}
+        # Pipeline hook reads nested_chapters; keep flat too for tools.
+        (checkpoint / "studio-segmentation.json").write_text(
+            json.dumps({"chapters": chapters, **payload},
+                       ensure_ascii=False, indent=2), encoding="utf-8")
+        return payload
+
+    def _page_texts(self, job, suffix):
+        output = self.job_dir(job["id"]) / "output"
+        name = (job.get("options") or {}).get("output_name") or "telugu-book"
+        for candidate in (output / f"{name}.{suffix}",
+                          output / f"telugu-book.{suffix}"):
+            if candidate.exists():
+                raw = candidate.read_text(encoding="utf-8", errors="replace")
+                return {int(m.group(1)): m.group(2).strip() for m in
+                        re.finditer(r"--- page (\d+) ---\n(.*?)(?=\n--- page |\Z)",
+                                    raw, re.DOTALL)}
+        return {}
+
+    def studio_overview(self, job):
+        state = self._studio_state(job)
+        try:
+            chapters = self.studio_chapters(job)
+        except Exception:
+            chapters = []
+        raw_pages = self._page_texts(job, "raw-ocr.txt")
+        corrected = self._page_texts(job, "corrected.txt")
+        pages = []
+        for page_no in sorted(set(raw_pages) | set(corrected))[:200]:
+            text = corrected.get(page_no) or raw_pages.get(page_no) or ""
+            pages.append({"page": page_no,
+                          "quality": _studio.ocr_page_quality(text),
+                          "raw_chars": len(raw_pages.get(page_no) or ""),
+                          "corrected_chars": len(corrected.get(page_no) or "")})
+        dictionary = state.get("dictionary") or []
+        design = _bdesign.validate_design(state.get("design") or {})
+        notes = []
+        try:
+            notes = NotesStore(self.job_dir(job["id"])).list_notes()
+        except Exception:
+            pass
+        images = []
+        try:
+            images = self.images(job)
+        except Exception:
+            pass
+        approvals = state.get("image_approvals") or {}
+        for image in images:
+            image["status"] = approvals.get(image.get("id"), "pending")
+            image.setdefault("path", f"images/{image.get('id')}.png")
+            image.setdefault("kind", "cover" if image.get("id") == "cover" else "scene")
+        tm = self._tm()
+        return {
+            "job": {"id": job["id"], "title": job.get("title"),
+                    "status": job.get("status"),
+                    "model": (job.get("options") or {}).get("model")},
+            "sample_gate": _studio.sample_gate_status(
+                {**job, **state}),
+            "preflight": {"pages": pages,
+                          "thumbnail_url": f"/api/jobs/{job['id']}/scanned-thumbnail",
+                          "segmentation": _studio.segmentation_preview(chapters)
+                          if chapters else None},
+            "chapters": [{"index": c.get("index"),
+                          "title": (c.get("title_telugu") or c.get("title_translation")
+                                    or c.get("title_devanagari") or c.get("title") or ""),
+                          "verses": [{"id": v.get("id"), "number": v.get("number"),
+                                      "text": (v.get("devanagari") or v.get("source_text") or "")[:160]}
+                                     for v in c.get("verses") or []]}
+                         for c in chapters],
+            "consistency": _studio.check_book(chapters, dictionary) if chapters else None,
+            "dictionary": dictionary,
+            "translation_memory": {"entries": len(tm.get("entries") or []),
+                                   "glossary_overrides": state.get("glossary_overrides") or {}},
+            "design": design, "templates": _bdesign.list_templates(),
+            "cover": _bdesign.cover_design(
+                job.get("title") or "", (job.get("options") or {}).get("subtitle") or "",
+                state.get("author") or "", design=design),
+            "images": _bdesign.image_gallery(images),
+            "index": _bproc.build_index(chapters, dictionary) if chapters else [],
+            "bibliography": _bproc.bibliography_entries(
+                (job.get("options") or {}).get("source_note") or "",
+                title=job.get("title") or "", author=state.get("author") or ""),
+            "footnotes": _bproc.footnotes_from_notes(notes),
+            "volumes": _bproc.multi_volume_split(chapters) if chapters else [],
+            "print": _bproc.print_options(state.get("print") or {}),
+            "pdf_metadata": _bproc.pdf_metadata(
+                job.get("title") or "", author=state.get("author") or ""),
+            "accessibility": _bproc.accessibility_check(chapters) if chapters else None,
+            "preferred_model": state.get("preferred_model") or "",
+        }
+
+    def studio_action(self, job, action, payload):
+        payload = payload or {}
+        state = self._studio_state(job)
+        chapters = None
+        def need_chapters():
+            nonlocal chapters
+            if chapters is None:
+                chapters = self.studio_chapters(job)
+            return chapters
+        if action == "approve_sample":
+            state.update(_studio.approve_sample({**job, **state}))
+            # approve_sample may return full job; keep only gate fields.
+            state = {k: v for k, v in state.items()
+                     if k in {"sample_approved", "sample_approved_at",
+                              "sample_approved_by", "design", "dictionary",
+                              "glossary_overrides", "image_approvals",
+                              "print", "author", "preferred_model"}}
+            state["sample_approved"] = True
+            self._save_studio_state(job, state)
+            return {"sample_gate": _studio.sample_gate_status({**job, **state})}
+        if action in {"seg_merge", "seg_split", "seg_move", "seg_rename",
+                      "seg_renumber"}:
+            ch = need_chapters()
+            cp = int(payload.get("chapter_pos") or 0)
+            vp = int(payload.get("verse_pos") or 0)
+            if action == "seg_merge":
+                ch = _studio.merge_verses(ch, cp, [vp, vp + 1])
+            elif action == "seg_split":
+                ch = _studio.split_verse(ch, cp, vp,
+                                         marker=payload.get("marker") or None)
+            elif action == "seg_move":
+                ch = _studio.move_verse(ch, cp, vp,
+                                        int(payload.get("to_chapter_pos") or 0))
+            elif action == "seg_rename":
+                ch = _studio.rename_chapter(ch, cp, str(payload.get("title") or ""))
+            else:
+                ch = _studio.renumber_chapters(ch)
+            self._save_segmentation_override(job, ch)
+            return {"segmentation": _studio.segmentation_preview(ch),
+                    "message": "Segmentation edit saved. Resume the book to rebuild Word/PDF; changed/new verses regenerate, unchanged checkpoints are reused."}
+        if action == "ocr_diff":
+            page = int(payload.get("page") or 1)
+            raw = self._page_texts(job, "raw-ocr.txt").get(page, "")
+            corrected = self._page_texts(job, "corrected.txt").get(page, "")
+            return {"page": page, "raw": raw, "corrected": corrected,
+                    "edits": _studio.diff_edits(raw, corrected),
+                    "quality": _studio.ocr_page_quality(corrected or raw)}
+        if action == "ocr_accept":
+            page = int(payload.get("page") or 1)
+            raw = self._page_texts(job, "raw-ocr.txt").get(page, "")
+            corrected = self._page_texts(job, "corrected.txt").get(page, "")
+            edits = _studio.diff_edits(raw, corrected)
+            text = _studio.apply_accepted_edits(
+                raw, edits, payload.get("accepted_ids") or [])
+            accepted = state.setdefault("ocr_accepted", {})
+            accepted[str(page)] = text
+            self._save_studio_state(job, state)
+            return {"page": page, "text": text,
+                    "message": "Accepted OCR text saved in Book Studio. It does not silently rewrite checkpoints; use Review/Resume for book rebuild."}
+        if action == "dict_import":
+            entries = _studio.import_custom_dictionary(
+                str(payload.get("text") or ""))
+            if isinstance(entries, dict):
+                entries = entries.get("entries") or []
+            state["dictionary"] = entries
+            self._save_studio_state(job, state)
+            return {"dictionary": entries, "count": len(entries)}
+        if action == "dict_export":
+            return {"text": _studio.export_custom_dictionary(
+                state.get("dictionary") or [],
+                format=str(payload.get("format") or "csv"))}
+        if action == "terminology":
+            texts = []
+            for c in need_chapters():
+                for v in c.get("verses") or []:
+                    texts.append(v.get("tatparyam") or "")
+            return _studio.terminology_consistency(
+                texts, state.get("dictionary") or [])
+        if action == "compare_models":
+            other = self.jobs.get(str(payload.get("other_job_id") or ""))
+            if not other:
+                raise ValueError("Choose a second processed book/sample to compare")
+            a = [v for c in need_chapters() for v in c.get("verses") or []]
+            b = [v for c in self.studio_chapters(other)
+                 for v in c.get("verses") or []]
+            return _bproc.compare_model_samples(
+                {"model": (job.get("options") or {}).get("model") or "A",
+                 "verses": a},
+                {"model": (other.get("options") or {}).get("model") or "B",
+                 "verses": b})
+        if action == "choose_model":
+            model = str(payload.get("model") or "").strip()
+            if not model:
+                raise ValueError("Choose a model")
+            state["preferred_model"] = model
+            self._save_studio_state(job, state)
+            return {"preferred_model": model,
+                    "message": "Saved as preferred model for this book; select it on Resume/New Book to use it."}
+        if action == "tm_add":
+            tm = self._tm()
+            _bproc.tm_add(tm, str(payload.get("source") or ""),
+                          str(payload.get("target") or ""),
+                          kind=str(payload.get("kind") or "glossary"))
+            self._save_tm(tm)
+            return {"entries": len(tm.get("entries") or [])}
+        if action == "tm_extract":
+            tm = _bproc.approved_pratipadartha_to_tm(
+                need_chapters(), tm=self._tm())
+            self._save_tm(tm)
+            return {"entries": len(tm.get("entries") or []),
+                    "message": "Approved pratipadartha saved to translation memory for reuse across books."}
+        if action == "glossary_override":
+            overrides = dict(state.get("glossary_overrides") or {})
+            term = str(payload.get("term") or "").strip()
+            if term:
+                overrides[term] = str(payload.get("replacement") or "")
+            state["glossary_overrides"] = overrides
+            self._save_studio_state(job, state)
+            return {"glossary_overrides": overrides}
+        if action == "consistency":
+            return _studio.check_book(need_chapters(),
+                                      state.get("dictionary") or [])
+        if action == "design_save":
+            design = _bdesign.validate_design(payload.get("design") or {})
+            state["design"] = design
+            if payload.get("author") is not None:
+                state["author"] = str(payload.get("author") or "")
+            self._save_studio_state(job, state)
+            return {"design": design,
+                    "cover": _bdesign.cover_design(job.get("title") or "",
+                                                   design=design),
+                    "message": "Design saved. Resume/rebuild applies fonts/glossary/front-back choices stored for this book; cover preview updates here."}
+        if action in {"image_approve", "image_reject", "image_regenerate"}:
+            approvals = dict(state.get("image_approvals") or {})
+            status = {"image_approve": "approved", "image_reject": "rejected",
+                      "image_regenerate": "regenerate"}[action]
+            approvals[str(payload.get("image_id") or "")] = status
+            state["image_approvals"] = approvals
+            self._save_studio_state(job, state)
+            return {"image_approvals": approvals,
+                    "message": "Image decision saved. Use Downloads → Regenerate images for actual regeneration."}
+        if action == "incremental_plan":
+            return _bproc.plan_incremental(
+                need_chapters(), new_pages=payload.get("pages"),
+                chapter_range=payload.get("chapter_range"),
+                verse_range=payload.get("verse_range"))
+        if action == "reprocess_range":
+            if job.get("status") in {"queued", "running", "downloading"}:
+                raise ValueError("Book is already running")
+            selected = _bproc.select_verse_range(
+                need_chapters(), payload.get("chapter"),
+                payload.get("start"), payload.get("end"))
+            ids = [v.get("id") for v in selected if isinstance(v, dict)]
+            checkpoint = self._checkpoint_dir(job)
+            removed = 0
+            for verse_id in ids:
+                path = checkpoint / "verses" / f"{verse_id}.json"
+                if path.exists():
+                    path.unlink(); removed += 1
+            self.resume(job, options={})
+            return {"selected": ids, "checkpoints_cleared": removed,
+                    "message": "Resume queued; only selected verse checkpoints were cleared, others are reused."}
+        if action == "print_save":
+            _po=_bproc.print_options(payload.get("print") or {})
+            state["print"] = _po.get("options") or _po
+            self._save_studio_state(job, state)
+            return {"print": state["print"],
+                    "pdf_metadata": _bproc.pdf_metadata(job.get("title") or "")}
+        raise ValueError(f"Unknown Book Studio action: {action}")
 
     # -- scanned features: history/search/editor/tools --------------------
     def record_download(self, job, name, role):
@@ -3405,6 +3731,13 @@ class WebApp:
                         payload["role"] = self.role
                         self.send_json(payload)
 
+                    elif path == "/api/studio/overview":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        job = self.job_or_404((query.get("job_id") or [""])[0])
+                        if job:
+                            payload = manager.studio_overview(job)
+                            payload["role"] = self.role
+                            self.send_json(payload)
                     elif path == "/api/productivity/overview":
                         payload = manager.productivity_overview()
                         payload["role"] = self.role
@@ -4399,6 +4732,19 @@ class WebApp:
                         elif ab["enabled"]:
                             result.update(manager.run_autobackup())
                         self.send_json(result)
+                    elif path == "/api/studio/action":
+                        payload = json.loads(self.read_body() or b"{}")
+                        job = manager.jobs.get(str(payload.get("job_id") or ""))
+                        if not job:
+                            raise ValueError("Choose a processed book first")
+                        action = str(payload.get("action") or "")
+                        read_actions = {"ocr_diff", "dict_export", "terminology",
+                                        "compare_models", "consistency",
+                                        "incremental_plan"}
+                        if action not in read_actions and not self.require_editor("edit"):
+                            return
+                        self.send_json(manager.studio_action(
+                            job, action, payload.get("payload") or {}))
                     elif path == "/api/productivity/compare":
                         payload = json.loads(self.read_body() or b"{}")
                         left = manager.jobs.get(str(payload.get("left") or ""))
@@ -5106,6 +5452,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
   <button type="button" class="navitem" data-nav="library"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span><span class="navlabel">Library</span></button>
   <button type="button" class="navitem" data-nav="productivity"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V10M18 20V4M6 20v-4"/></svg></span><span class="navlabel">Productivity</span></button>
+  <button type="button" class="navitem" data-nav="studio"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span><span class="navlabel">Book Studio</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
   <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Scanned PDF → Text PDF</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
@@ -5268,6 +5615,108 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <div><label>Book / edition B</label><select id="compareB"></select></div>
    <button type="button" id="compareBtn">Compare books</button></div>
    <div id="compareResult" class="muted">Shows similarity, changed verses/paragraphs and field differences.</div>
+  </div>
+ </div>
+</section>
+
+<section class="view" id="view-studio" data-view="studio" hidden>
+ <div class="card"><h2>Book Studio — creation &amp; processing</h2>
+  <p class="muted">Preflight/sample approval, segmentation &amp; OCR correction, model A/B, translation memory, consistency, design, index/volumes, incremental reprocessing and print options for a processed book. Local only; viewer is read-only.</p>
+  <div class="row"><div><label>Book</label><select id="studioBook"></select></div>
+  <button type="button" id="studioLoad">Load Book Studio</button>
+  <span id="studioStatus" class="muted" role="status"></span></div>
+  <div class="prod-tabs" role="tablist" aria-label="Book Studio sections">
+   <button type="button" data-studio-tab="preflight" aria-selected="true">Preflight &amp; sample</button>
+   <button type="button" data-studio-tab="segmentation" aria-selected="false">Segmentation editor</button>
+   <button type="button" data-studio-tab="ocr" aria-selected="false">OCR correction</button>
+   <button type="button" data-studio-tab="models" aria-selected="false">Model A/B</button>
+   <button type="button" data-studio-tab="memory" aria-selected="false">Memory &amp; glossary</button>
+   <button type="button" data-studio-tab="consistency" aria-selected="false">Consistency</button>
+   <button type="button" data-studio-tab="design" aria-selected="false">Design studio</button>
+   <button type="button" data-studio-tab="index" aria-selected="false">Index &amp; volumes</button>
+   <button type="button" data-studio-tab="incremental" aria-selected="false">Incremental</button>
+   <button type="button" data-studio-tab="print" aria-selected="false">Print &amp; export</button>
+  </div>
+  <div data-studio-pane="preflight">
+   <div id="studioPreflight" class="muted">Load a processed book.</div>
+   <p data-editor-only><button type="button" id="studioApproveSample">Approve sample — allow full book</button></p>
+  </div>
+  <div data-studio-pane="segmentation" hidden>
+   <p class="muted">Chapter/verse positions are 0-based as shown. Edits save as an override; Resume rebuilds Word/PDF, changed/new verses regenerate, unchanged checkpoints are reused.</p>
+   <div class="row"><label>Chapter pos <input id="segChapter" type="number" value="0" min="0"></label>
+   <label>Verse pos <input id="segVerse" type="number" value="0" min="0"></label>
+   <label>To chapter pos <input id="segToChapter" type="number" value="1" min="0"></label>
+   <label>Split marker <input id="segMarker" placeholder="॥"></label>
+   <label>Chapter title <input id="segTitle" placeholder="New chapter title"></label></div>
+   <p data-editor-only>
+    <button type="button" data-seg="seg_merge">Merge with next verse</button>
+    <button type="button" class="secondary" data-seg="seg_split">Split verse</button>
+    <button type="button" class="secondary" data-seg="seg_move">Move verse to chapter</button>
+    <button type="button" class="secondary" data-seg="seg_rename">Rename chapter</button>
+    <button type="button" class="secondary" data-seg="seg_renumber">Fix numbering</button></p>
+   <div id="studioChapters"></div>
+  </div>
+  <div data-studio-pane="ocr" hidden>
+   <div class="row"><label>Page <input id="ocrPage" type="number" value="1" min="1"></label>
+   <button type="button" id="ocrDiffBtn">Show raw vs corrected</button></div>
+   <div id="ocrDiff" class="muted">Page image thumbnail is in Preflight. Tick edits to accept, then save.</div>
+   <p data-editor-only><button type="button" id="ocrAcceptBtn">Save accepted edits</button></p>
+   <h3>Custom dictionary / terminology</h3>
+   <textarea id="dictText" rows="5" placeholder="term,meaning&#10;వరుణుడు,జల దేవుడు"></textarea>
+   <p data-editor-only><button type="button" id="dictImport">Import dictionary CSV/JSON</button>
+   <button type="button" class="secondary" id="dictExport">Export dictionary</button>
+   <button type="button" class="secondary" id="terminologyBtn">Check terminology consistency</button></p>
+   <div id="dictResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="models" hidden>
+   <div class="row"><div><label>Compare with book/sample B</label><select id="studioBookB"></select></div>
+   <button type="button" id="modelCompareBtn">Compare model samples A/B</button></div>
+   <div id="modelCompare" class="muted">Mechanical scoring: completeness, script, length, placeholders. It does not prove better meanings.</div>
+   <div class="row"><label>Preferred model <input id="preferredModel" placeholder="gemma4:31b"></label></div>
+   <p data-editor-only><button type="button" id="chooseModelBtn">Save preferred model</button></p>
+  </div>
+  <div data-studio-pane="memory" hidden>
+   <div id="tmStatus" class="muted"></div>
+   <div class="row"><label>Source term <input id="tmSource"></label><label>Approved Telugu <input id="tmTarget"></label></div>
+   <p data-editor-only><button type="button" id="tmAdd">Add to translation memory</button>
+   <button type="button" class="secondary" id="tmExtract">Save approved pratipadartha to memory</button></p>
+   <div class="row"><label>Glossary term <input id="glossTerm"></label><label>Always use <input id="glossReplacement"></label></div>
+   <p data-editor-only><button type="button" id="glossOverride">Save glossary override</button></p>
+  </div>
+  <div data-studio-pane="consistency" hidden><div id="studioConsistency" class="muted"></div></div>
+  <div data-studio-pane="design" hidden>
+   <div class="row"><div><label>Layout template</label><select id="designTemplate">
+    <option value="classic">Classic navy/gold</option><option value="minimal">Minimal</option>
+    <option value="temple">Temple maroon/gold</option><option value="scholarly">Scholarly</option></select></div>
+   <label>Author <input id="designAuthor"></label>
+   <label>Cover colour <input id="designCoverColor" type="color" value="#0b3556"></label>
+   <label>Accent colour <input id="designAccentColor" type="color" value="#f6c453"></label>
+   <div><label>Header/footer</label><select id="designHeaderFooter">
+    <option value="page_only">Page number only</option><option value="title_and_page">Book title + page</option>
+    <option value="chapter_and_page">Chapter + page</option><option value="none">None</option></select></div></div>
+   <label>Preface / front matter text</label><textarea id="designPreface" rows="3"></textarea>
+   <label class="check"><input id="designIndex" type="checkbox"> Include index</label>
+   <label class="check"><input id="designBibliography" type="checkbox"> Include bibliography</label>
+   <p data-editor-only><button type="button" id="designSave">Save design</button></p>
+   <div id="coverPreview"></div><h3>Image gallery — approve / replace / regenerate</h3><div id="studioImages"></div>
+  </div>
+  <div data-studio-pane="index" hidden><div id="studioIndex" class="muted"></div></div>
+  <div data-studio-pane="incremental" hidden>
+   <p class="muted">Add pages/chapters with My Books → Process more pages (checkpoints reused). Reprocess only a chapter/verse range here: only those verse checkpoints are cleared before Resume.</p>
+   <div class="row"><label>Chapter <input id="incChapter" type="number" value="1" min="1"></label>
+   <label>From verse <input id="incStart" type="number" value="1" min="1"></label>
+   <label>To verse <input id="incEnd" type="number" value="12" min="1"></label>
+   <button type="button" class="secondary" id="incPlan">Plan incremental</button></div>
+   <p data-editor-only><button type="button" id="incReprocess">Reprocess selected range only</button></p>
+   <div id="incResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="print" hidden>
+   <div class="row"><div><label>Page size</label><select id="printSize"><option>A4</option><option>A5</option><option>Letter</option></select></div>
+   <label>Margin mm <input id="printMargin" type="number" value="15" min="5" max="40"></label>
+   <label>Bleed mm <input id="printBleed" type="number" value="0" min="0" max="10"></label>
+   <label class="check"><input id="printGray" type="checkbox"> Grayscale print</label></div>
+   <p data-editor-only><button type="button" id="printSave">Save print options</button></p>
+   <div id="printResult" class="muted"></div>
   </div>
  </div>
 </section>
@@ -5785,15 +6234,15 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','library','productivity','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',library:'Library',productivity:'Productivity',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Dashboard',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
@@ -6516,6 +6965,60 @@ $('compareBtn').onclick=async()=>{try{const d=await enhJson('/api/productivity/c
    ((d.changes||[]).slice(0,50).map(c=>`<div class="prod-result"><b>${esc(c.label||c.key||'')}</b> <span class="muted">${esc((c.fields_changed||[]).join(', '))}</span>
     ${Object.entries(c.field_diffs||{}).map(([f,v])=>`<div><b>${esc(f)} A:</b> ${esc(String(v.left||'').slice(0,300))}<br><b>${esc(f)} B:</b> ${esc(String(v.right||'').slice(0,300))}</div>`).join('')}</div>`).join('')||'<p>No differences.</p>');
  }catch(e){alert(e.message)}};
+
+
+// -- Book Studio: creation & processing ---------------------------------
+let studioData=null, ocrEdits=[];
+function studioBookOptions(){const opts=jobs.length?jobs.map(j=>`<option value="${j.id}">${esc(j.title)} · ${esc(j.status)}</option>`).join(''):'<option value="">No books yet</option>';
+ ['studioBook','studioBookB'].forEach(id=>{const el=$(id);if(el){const v=el.value;el.innerHTML=opts;if(v)el.value=v}})}
+async function studioAction(action,payload={}){const id=$('studioBook').value;if(!id)throw Error('Choose a processed book first');
+ return enhJson('/api/studio/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id:id,action,payload})})}
+async function loadStudio(){studioBookOptions();const id=$('studioBook').value;if(!id){$('studioStatus').textContent='No books yet.';return}
+ try{studioData=await enhJson('/api/studio/overview?job_id='+encodeURIComponent(id));renderStudio()}catch(e){$('studioStatus').textContent=e.message}}
+window.loadStudio=loadStudio;
+function renderStudio(){const d=studioData;if(!d)return;$('studioStatus').textContent=d.job.title+' · '+d.job.status;
+ const gate=d.sample_gate||{},seg=(d.preflight||{}).segmentation||{};
+ $('studioPreflight').innerHTML=`<p><img alt="First page thumbnail" style="max-width:220px;border:1px solid var(--line);border-radius:10px" src="${esc(d.preflight.thumbnail_url)}" onerror="this.remove()"></p>
+ <p><b>Sample gate:</b> ${esc(gate.status||'')} — ${esc(gate.reason||'')} ${gate.approved_at?'Approved: '+esc(gate.approved_at):''}</p>
+ <p><b>Segmentation preview:</b> ${seg.chapter_count??seg.chapters??'?'} chapter(s), ${seg.verse_count??seg.verses??seg.total_verses??'?'} verse(s)/paragraph(s)</p>
+ <pre style="white-space:pre-wrap">${esc(JSON.stringify(seg,null,1).slice(0,2500))}</pre>
+ <h3>OCR quality per page</h3>`+((d.preflight.pages||[]).map(p=>`<div class="prod-result">Page ${p.page}: score ${esc(p.quality.score??p.quality.grade??'')} ${esc(p.quality.grade||'')} · raw ${p.raw_chars} chars · corrected ${p.corrected_chars} chars ${esc((p.quality.issues||[]).map(i=>i.message||i).join('; '))}</div>`).join('')||'<p>No OCR page text yet (website/YouTube/digital book).</p>');
+ $('studioChapters').innerHTML=(d.chapters||[]).map((c,ci)=>`<div class="prod-result"><b>[${ci}] Chapter ${esc(c.index)} ${esc(c.title)}</b> · ${(c.verses||[]).length} verse(s)<br>`+(c.verses||[]).slice(0,30).map((v,vi)=>`<span class="tagchip">[${vi}] ${esc(v.number)} ${esc(v.text.slice(0,60))}</span>`).join('')+'</div>').join('')||'No segmentation yet.';
+ $('studioConsistency').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.consistency,null,1).slice(0,6000))+'</pre>';
+ $('tmStatus').textContent='Translation memory entries: '+(d.translation_memory.entries||0)+' · glossary overrides: '+JSON.stringify(d.translation_memory.glossary_overrides||{});
+ const cover=d.cover||{};$('coverPreview').innerHTML=`<div style="background:${esc((cover.colors||{}).background||'#0b3556')};color:${esc((cover.colors||{}).accent||'#f6c453')};border-radius:16px;padding:28px;text-align:center"><h3>${esc(cover.title||d.job.title)}</h3><p>${esc(cover.subtitle||'')}</p></div>`;
+ const imgs=(d.images&&d.images.images)||d.images||[];
+ $('studioImages').innerHTML=imgs.length?imgs.map(im=>`<div class="prod-result"><b>${esc(im.label||im.id)}</b> · ${esc(im.status||'pending')}
+  <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_approve')">Approve</button>
+  <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_reject')">Reject</button>
+  <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_regenerate')">Mark regenerate</button></div>`).join(''):'No images yet. Regenerate from Downloads.';
+ $('studioIndex').innerHTML='<h3>Index</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.index,null,1).slice(0,4000))+'</pre><h3>Bibliography</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.bibliography,null,1).slice(0,2000))+'</pre><h3>Footnotes from notes</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.footnotes,null,1).slice(0,2000))+'</pre><h3>Multi-volume split</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.volumes,null,1).slice(0,2000))+'</pre>';
+ $('printResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify({print:d.print,pdf_metadata:d.pdf_metadata,accessibility:d.accessibility},null,1).slice(0,4000))+'</pre>';
+ if(d.preferred_model)$('preferredModel').value=d.preferred_model;}
+window.studioImage=async(id,action)=>{try{const r=await studioAction(action,{image_id:id});toast(r.message||'Saved');loadStudio()}catch(e){alert(e.message)}};
+document.querySelectorAll('[data-studio-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-studio-tab]').forEach(x=>x.setAttribute('aria-selected',x===b));document.querySelectorAll('[data-studio-pane]').forEach(p=>p.hidden=p.dataset.studioPane!==b.dataset.studioTab)});
+$('studioLoad').onclick=loadStudio;$('studioBook').onchange=loadStudio;
+$('studioApproveSample').onclick=async()=>{try{await studioAction('approve_sample');toast('Sample approved — full book may run');loadStudio()}catch(e){alert(e.message)}};
+document.querySelectorAll('[data-seg]').forEach(b=>b.onclick=async()=>{try{const r=await studioAction(b.dataset.seg,{chapter_pos:+$('segChapter').value,verse_pos:+$('segVerse').value,to_chapter_pos:+$('segToChapter').value,marker:$('segMarker').value||null,title:$('segTitle').value});toast(r.message||'Segmentation saved');loadStudio()}catch(e){alert(e.message)}});
+$('ocrDiffBtn').onclick=async()=>{try{const d=await studioAction('ocr_diff',{page:+$('ocrPage').value});ocrEdits=d.edits||[];
+ $('ocrDiff').innerHTML=`<div class="enh-grid"><div class="enh-card"><h3>Raw OCR</h3><pre style="white-space:pre-wrap">${esc(d.raw.slice(0,4000))}</pre></div><div class="enh-card"><h3>Corrected</h3><pre style="white-space:pre-wrap">${esc(d.corrected.slice(0,4000))}</pre></div></div><h3>Edits — tick to accept</h3>`+(ocrEdits.map((e,i)=>`<label class="check" style="display:block"><input type="checkbox" data-ocr-edit="${esc(e.id||i)}" checked> ${esc(e.raw||e.before||'')} → ${esc(e.corrected||e.after||'')}</label>`).join('')||'No differences.')}catch(e){alert(e.message)}};
+$('ocrAcceptBtn').onclick=async()=>{try{const ids=[...document.querySelectorAll('[data-ocr-edit]:checked')].map(c=>c.dataset.ocrEdit);const r=await studioAction('ocr_accept',{page:+$('ocrPage').value,accepted_ids:ids});toast(r.message||'Saved')}catch(e){alert(e.message)}};
+$('dictImport').onclick=async()=>{try{const r=await studioAction('dict_import',{text:$('dictText').value});$('dictResult').textContent='Imported '+r.count+' dictionary entries.';loadStudio()}catch(e){alert(e.message)}};
+$('dictExport').onclick=async()=>{try{const r=await studioAction('dict_export',{format:'csv'});$('dictText').value=r.text||''}catch(e){alert(e.message)}};
+$('terminologyBtn').onclick=async()=>{try{const r=await studioAction('terminology');$('dictResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>'}catch(e){alert(e.message)}};
+$('modelCompareBtn').onclick=async()=>{try{const r=await studioAction('compare_models',{other_job_id:$('studioBookB').value});
+ $('modelCompare').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,6000))+'</pre>'}catch(e){alert(e.message)}};
+$('chooseModelBtn').onclick=async()=>{try{const r=await studioAction('choose_model',{model:$('preferredModel').value});toast(r.message)}catch(e){alert(e.message)}};
+$('tmAdd').onclick=async()=>{try{await studioAction('tm_add',{source:$('tmSource').value,target:$('tmTarget').value,kind:'glossary'});toast('Saved to translation memory');loadStudio()}catch(e){alert(e.message)}};
+$('tmExtract').onclick=async()=>{try{const r=await studioAction('tm_extract');toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('glossOverride').onclick=async()=>{try{await studioAction('glossary_override',{term:$('glossTerm').value,replacement:$('glossReplacement').value});toast('Glossary override saved');loadStudio()}catch(e){alert(e.message)}};
+$('designSave').onclick=async()=>{try{const design={template:$('designTemplate').value,colors:{cover_background:$('designCoverColor').value,cover_accent:$('designAccentColor').value},header_footer:{style:$('designHeaderFooter').value},front_back_matter:{preface:{enabled:!!$('designPreface').value.trim(),text:$('designPreface').value},index:{enabled:$('designIndex').checked},bibliography:{enabled:$('designBibliography').checked}}};
+ const r=await studioAction('design_save',{design,author:$('designAuthor').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('incPlan').onclick=async()=>{try{const r=await studioAction('incremental_plan',{chapter_range:[$('incChapter').value,$('incChapter').value],verse_range:[$('incStart').value,$('incEnd').value]});
+ $('incResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>'}catch(e){alert(e.message)}};
+$('incReprocess').onclick=async()=>{if(!confirm('Reprocess only this verse range? Other checkpoints are reused.'))return;try{const r=await studioAction('reprocess_range',{chapter:+$('incChapter').value,start:+$('incStart').value,end:+$('incEnd').value});toast(r.message);showView('log')}catch(e){alert(e.message)}};
+$('printSave').onclick=async()=>{try{const m=+$('printMargin').value;const r=await studioAction('print_save',{print:{page_size:$('printSize').value,margins_mm:{top:m,bottom:m,left:m,right:m},bleed_mm:+$('printBleed').value,grayscale:$('printGray').checked}});
+ $('printResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1))+'</pre>';toast('Print options saved — Resume/rebuild to apply')}catch(e){alert(e.message)}};
 
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();

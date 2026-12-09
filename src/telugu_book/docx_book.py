@@ -226,6 +226,11 @@ def build_docx(
     glossary_entries=None,
     prose: bool | None = None,
     show_timestamps: bool = False,
+    design: dict | None = None,
+    print_options: dict | None = None,
+    index_entries=None,
+    bibliography=None,
+    footnotes=None,
 ) -> Path:
     """Muse-style A4 book: cover, title page, introduction, TOC, then
     Devanagari + Telugu lipi + pratipadartha + tatparyam + vivaranam +
@@ -238,6 +243,19 @@ def build_docx(
         prose = source_language in {"hindi", "english"} or any(
             v.kind == "paragraph" for v in verses)
     telugu_source = source_language == "telugu" and not prose
+    _design = design or {}
+    _colors = _design.get("colors") or {}
+    def _col(key, default):
+        v=str(_colors.get(key) or default).lstrip("#")
+        return v if len(v)==6 else default
+    _cover_bg=_col("cover_background", _col("background","0B3556"))
+    _cover_accent=_col("cover_accent", _col("accent","F6C453"))
+    _cover_border=_col("cover_border", _col("border","D9A441"))
+    _heading_color=_col("heading","6B3410")
+    _margins=_design.get("margins_cm") or {}
+    _print=(print_options or {}).get("options") or print_options or {}
+    _fb=_design.get("front_back_matter") or {}
+    _front_back=_fb.get("sections") or _fb
     from docx import Document
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
     from docx.enum.text import (
@@ -248,8 +266,17 @@ def build_docx(
     doc = Document()
     section = doc.sections[0]
     section.page_width, section.page_height = Cm(21.0), Cm(29.7)  # A4
-    section.top_margin = section.bottom_margin = Cm(1.9)
-    section.left_margin = section.right_margin = Cm(1.8)
+    _pm=_print.get("margins_mm") or {}
+    def _margin_cm(key, default):
+        if isinstance(_pm, dict) and _pm.get(key) is not None:
+            return Cm(max(0.5, float(_pm[key])/10))
+        return Cm(float(_margins.get(key) or default))
+    section.top_margin=_margin_cm("top",1.9); section.bottom_margin=_margin_cm("bottom",1.9)
+    section.left_margin=_margin_cm("left",1.8); section.right_margin=_margin_cm("right",1.8)
+    if _print.get("page_size")=="A5":
+        section.page_width, section.page_height = Cm(14.8), Cm(21.0)
+    elif _print.get("page_size")=="Letter":
+        section.page_width, section.page_height = Cm(21.59), Cm(27.94)
     section.different_first_page_header_footer = True
 
     settings = doc.settings.element
@@ -266,15 +293,22 @@ def build_docx(
         style.font.name = telugu_font
         style.font.size = Pt(size)
         style.font.bold = True
-        style.font.color.rgb = RGBColor.from_string("6B3410")
+        style.font.color.rgb = RGBColor.from_string(_heading_color)
         style.paragraph_format.space_before = Pt(14)
         style.paragraph_format.space_after = Pt(8)
         style.paragraph_format.keep_with_next = True
         style.paragraph_format.line_spacing = 1.35
 
+    _hf=_design.get("header_footer") or {}
+    _hf_style=_hf.get("style") or "page_only"
+    if _hf_style in {"title_and_page","chapter_and_page"}:
+        header_p=section.header.paragraphs[0]
+        header_p.alignment=WD_ALIGN_PARAGRAPH.CENTER
+        _set_run(header_p.add_run(title), telugu_font, 9, italic=True)
     footer_p = section.footer.paragraphs[0]
     footer_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _add_field(footer_p, "PAGE", "1")
+    if _hf_style != "none":
+        _add_field(footer_p, "PAGE", "1")
 
     def para(text="", size=12, bold=False, italic=False, align=None, font=None,
              lang="te-IN", color=None, space_before=None, space_after=8,
@@ -311,8 +345,8 @@ def build_docx(
     cover.rows[0].height = Cm(25.8)
     cell = cover.cell(0, 0)
     cell.width = Cm(17.4)
-    _set_cell_shading(cell, "0B3556")
-    _set_cell_borders(cell, color="D9A441", size="12")
+    _set_cell_shading(cell, _cover_bg)
+    _set_cell_borders(cell, color=_cover_border, size="12")
     _set_cell_margins(cell, top=180, bottom=180, left=260, right=260)
     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
 
@@ -329,8 +363,8 @@ def build_docx(
 
     if not prose:
         cover_para("॥ శ్రీగణేశాయ నమః ॥", size=12, bold=True,
-                   color="F6C453", space_after=10)
-    cover_para(title, size=34, bold=True, color="F6C453", space_after=8)
+                   color=_cover_accent, space_after=10)
+    cover_para(title, size=34, bold=True, color=_cover_accent, space_after=8)
     cover_para("తెలుగు అనువాదం" if prose else
                "ప్రతిపదార్థ — తాత్పర్య — వివరణ — భావ సహితం",
                size=12.5, bold=True, space_after=14)
@@ -340,7 +374,7 @@ def build_docx(
         image_p.paragraph_format.space_after = Pt(14)
         image_p.add_run().add_picture(cover_path, height=Inches(6.2))
     if subtitle:
-        cover_para(subtitle, size=12.5, bold=True, color="F6C453", space_after=6)
+        cover_para(subtitle, size=12.5, bold=True, color=_cover_accent, space_after=6)
 
     # ---- Title page -------------------------------------------------------
     title_p = para(title, size=20, bold=True, align=WD_ALIGN_PARAGRAPH.CENTER,
@@ -356,12 +390,19 @@ def build_docx(
     para(LBL_DRAFT_PROSE if prose else LBL_DRAFT, size=10.5, italic=True,
          align=WD_ALIGN_PARAGRAPH.CENTER, space_after=8)
 
+    for _key in ("dedication","preface"):
+        _sec=_front_back.get(_key) or {}
+        if _sec.get("enabled") and (_sec.get("text") or "").strip():
+            _h=doc.add_heading(level=1); _h.paragraph_format.page_break_before=True
+            _set_run(_h.add_run(_sec.get("title") or _key.title()), telugu_font,17,bold=True,color=_heading_color)
+            for _block in str(_sec["text"]).split("\n\n"):
+                if _block.strip(): para(_block.strip(), size=12, space_after=10)
     # ---- Introduction -----------------------------------------------------
     if introduction:
         heading = doc.add_heading(level=1)
         heading.paragraph_format.page_break_before = True
         _set_run(heading.add_run(LBL_INTRO), telugu_font, 17, bold=True,
-                 color="6B3410")
+                 color=_heading_color)
         _add_bookmark(heading, "introduction", 9000)
         for block in introduction.split("\n\n"):
             block = block.strip()
@@ -373,7 +414,7 @@ def build_docx(
     toc_heading = doc.add_heading(level=1)
     toc_heading.paragraph_format.page_break_before = True
     _set_run(toc_heading.add_run(LBL_TOC), telugu_font, 17, bold=True,
-             color="6B3410")
+             color=_heading_color)
     toc_para = doc.add_paragraph()
     _add_field(toc_para, 'TOC \\o "1-1" \\h \\z \\u')
     if introduction:
@@ -404,7 +445,7 @@ def build_docx(
         heading.paragraph_format.space_after = Pt(14)
         _set_run(heading.add_run(
             chapter_label(chapter, verses, source_language, prose=prose)),
-                 telugu_font, 17, bold=True, color="6B3410")
+                 telugu_font, 17, bold=True, color=_heading_color)
         _add_bookmark(heading, chapter.bookmark, chapter.index)
         if telugu_source and chapter.invocation_telugu:
             para(chapter.invocation_telugu, size=12,
@@ -442,7 +483,7 @@ def build_docx(
                         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
                         _set_run(p.add_run(f"[{verse.timestamp_label}] "),
                                  telugu_font, 10.5, bold=True,
-                                 color="6B3410")
+                                 color=_heading_color)
                         _set_run(p.add_run(translation), telugu_font, 12)
                     else:
                         p = para(translation, size=12, space_after=10)
@@ -479,7 +520,7 @@ def build_docx(
                 v_heading.add_run(
                     f"{LBL_VERSE} {telugu_number(chapter.index)}."
                     f"{telugu_number(verse.number)}"),
-                telugu_font, 13, bold=True, color="6B3410")
+                telugu_font, 13, bold=True, color=_heading_color)
             if verse.is_unreadable:
                 para(LBL_UNREADABLE, italic=True)
                 continue
@@ -572,6 +613,41 @@ def build_docx(
              size=10.5, italic=True, space_after=10)
         for w, m in entries:
             para(f"{w} = {m}", size=11, space_after=2)
+    def _back_section(key, default_title, lines):
+        sec=_front_back.get(key) or {}
+        custom=(sec.get("text") or "").strip()
+        if sec.get("enabled") is False and not custom:
+            return
+        if not lines and not custom:
+            return
+        doc.add_page_break()
+        h=doc.add_paragraph(); _set_run(h.add_run(sec.get("title") or default_title), telugu_font,17,bold=True,color=_heading_color)
+        if custom:
+            for block in custom.split("\n\n"):
+                if block.strip(): para(block.strip(), size=11, space_after=6)
+        for line in lines or []:
+            para(str(line), size=11, space_after=2)
+    _index_lines=[]
+    if isinstance(index_entries, dict) and isinstance(index_entries.get("entries"), list):
+        for e in index_entries["entries"][:2000]:
+            labels=e.get("labels") or [r.get("label") for r in e.get("refs") or [] if isinstance(r,dict)]
+            _index_lines.append(f"{e.get('term','')} — {', '.join(str(x) for x in labels if x)}")
+    elif isinstance(index_entries, dict):
+        for term, refs in list(index_entries.items())[:2000]:
+            if isinstance(refs, dict): refs=refs.get("refs") or refs.get("references") or []
+            _index_lines.append(f"{term} — {', '.join(str(r) for r in refs)}")
+    _back_section("index","Index",_index_lines)
+    _bib_lines=[str(x.get("text") or x) if isinstance(x,dict) else str(x) for x in (bibliography or [])]
+    _back_section("bibliography","Bibliography",_bib_lines)
+    _fn_lines=[f"{x.get('number','')}. {x.get('text','')}" if isinstance(x,dict) else str(x) for x in (footnotes or [])]
+    if _fn_lines:
+        doc.add_page_break(); h=doc.add_paragraph(); _set_run(h.add_run("Notes"),telugu_font,17,bold=True,color=_heading_color)
+        for line in _fn_lines: para(line,size=11,space_after=4)
+    # PDF/DOCX metadata (print/export)
+    try:
+        core=doc.core_properties; core.title=title; core.subject=subtitle or ""
+        core.keywords="Telugu book"; core.comments=source_note or ""
+    except Exception: pass
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     return output_path

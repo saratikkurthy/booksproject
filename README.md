@@ -790,3 +790,46 @@ are unchanged. Limitations: reading position/streak are per-device
 on-demand from the UI (no background daemon while the app is closed);
 quality re-run queues whole affected books (existing selective
 flagged-verse re-run), not individual verses.
+
+## Book Studio — creation & processing (build 2026-12-09.5-book-studio)
+
+New sidebar **Book Studio** page for a processed book, tabs:
+
+- **Preflight & sample**: first-page thumbnail, OCR quality per page,
+  segmentation preview (chapter/verse counts, gaps/duplicates), and
+  **Approve sample** gate before a full-book run.
+- **Segmentation editor**: merge/split/move verses, rename chapters,
+  fix numbering. Edits save as `studio-segmentation.json` override;
+  Resume rebuilds Word/PDF applying it — changed/new verses regenerate
+  (fingerprint), unchanged checkpoints are reused.
+- **OCR correction**: raw vs corrected page text side-by-side, tick
+  edits to accept; custom dictionary CSV/JSON import/export and
+  terminology-consistency check for names/terms.
+- **Model A/B**: compare two processed samples side-by-side with
+  mechanical scoring (completeness/script/length/placeholders — not a
+  meaning-quality proof) and save a preferred model for the book.
+- **Memory & glossary**: translation memory (local
+  `web-data/translation-memory.json`) reused across books, save approved
+  pratipadartha into it, per-book glossary overrides.
+- **Consistency**: field completeness, verse-count gaps/duplicates,
+  Telugu-script and term-spelling report.
+- **Design studio**: layout templates (classic navy/gold, minimal,
+  temple maroon, scholarly), cover colours/preview, author,
+  header/footer style, preface/front matter, index/bibliography
+  toggles, image gallery approve/reject/mark-regenerate (actual
+  regeneration stays in Downloads). Saved design/print options are
+  applied on Resume/rebuild (DOCX-first).
+- **Index & volumes**: generated index from glossary/dictionary,
+  bibliography, footnotes from notes, multi-volume chapter split plan.
+- **Incremental**: add pages/chapters via Process more pages
+  (checkpoints reused), plan a range, or reprocess only a selected
+  chapter/verse range (only those verse checkpoints are cleared).
+- **Print & export**: page size/margins/bleed/grayscale options saved
+  for rebuild, PDF metadata, accessibility headings/bookmarks check.
+
+Viewer is read-only (overview, OCR diff, dictionary export, terminology,
+model compare, consistency, incremental plan); all edits need the editor
+code; localhost is admin. Limitations: model A/B scoring is mechanical;
+accepted OCR edits are saved in Book Studio and do not silently rewrite
+checkpoints (use Review/Resume to rebuild); grayscale/bleed are saved
+print options, not a press-ready CMYK conversion.

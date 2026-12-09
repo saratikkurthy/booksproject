@@ -78,7 +78,8 @@ from .transliteration import contains_telugu, devanagari_to_telugu, word_count
 from .website import (crawl_result_to_website_data, crawl_website_chapters,
                       detect_source_language, extract_readable, fetch_website,
                       segment_website)
-from .book_tools import build_glossary
+from .book_tools import NotesStore, build_glossary
+from . import book_processing as _bproc
 from .youtube import (YouTubeCancelled, clean_youtube_title,
                       load_youtube_book, segment_youtube)
 
@@ -729,6 +730,29 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
     return result
 
 
+
+def _studio_state_for(config):
+    try:
+        path = Path(config.output_dir).parent / "studio.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _studio_book_extras(config, chapters, verses):
+    state=_studio_state_for(config)
+    nested=[]
+    for c in chapters:
+        item=c.to_dict(); item["verses"]=[v.to_dict() for v in verses if v.chapter_index==c.index]; nested.append(item)
+    try: notes=NotesStore(Path(config.output_dir).parent).list_notes()
+    except Exception: notes=[]
+    try:
+        return {"index_entries": _bproc.build_index(nested, state.get("dictionary") or []),
+                "bibliography": _bproc.bibliography_entries(config.source_note or "", title=config.book_title, author=state.get("author") or ""),
+                "footnotes": _bproc.footnotes_from_notes(notes)}
+    except Exception:
+        return {}
+
 def _build_book(config, chapters, verses, introduction: str,
                 cover_image_path: str, log):
     """DOCX-first build to temp files; replace the old book on success."""
@@ -752,6 +776,9 @@ def _build_book(config, chapters, verses, introduction: str,
                    show_timestamps=bool(
                        config.is_youtube
                        and config.youtube_show_timestamps),
+                   **_studio_book_extras(config, chapters, verses),
+                   design=_studio_state_for(config).get('design'),
+                   print_options=_studio_state_for(config).get('print'),
                    glossary_entries=(build_glossary(chapters, verses)
                                      if getattr(config, 'include_glossary', True)
                                      else None))
@@ -781,6 +808,9 @@ def _build_book(config, chapters, verses, introduction: str,
                    show_timestamps=bool(
                        config.is_youtube
                        and config.youtube_show_timestamps),
+                   **_studio_book_extras(config, chapters, verses),
+                   design=_studio_state_for(config).get('design'),
+                   print_options=_studio_state_for(config).get('print'),
                    glossary_entries=(build_glossary(chapters, verses)
                                      if getattr(config, 'include_glossary', True)
                                      else None))
@@ -2654,6 +2684,29 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # not appear in the introduction summary, TOC, or as a blank chapter.
     retained_chapters = {v.chapter_index for v in verses}
     chapters = [c for c in chapters if c.index in retained_chapters]
+    # Book Studio segmentation editor override (merge/split/move/rename/
+    # renumber saved from Web UI). Applied on Resume/rebuild; changed or
+    # new verses regenerate via fingerprint, unchanged checkpoints reuse.
+    try:
+        _override = checkpoint.read_json("studio-segmentation.json")
+    except Exception:
+        _override = None
+    if isinstance(_override, dict) and _override.get("chapters"):
+        try:
+            _nested = _override["chapters"]
+            _chapters = [Chapter.from_dict({k: v for k, v in c.items()
+                                           if k != "verses"})
+                         for c in _nested]
+            _verses = []
+            for _c in _nested:
+                for _v in _c.get("verses") or []:
+                    _verses.append(Verse.from_dict(_v))
+            if _chapters and _verses:
+                chapters, verses = _chapters, _verses
+                log("Book Studio segmentation override applied "
+                    f"({len(chapters)} chapter(s), {len(verses)} verse(s))")
+        except Exception as _exc:
+            log(f"Book Studio segmentation override ignored: {_exc}")
     per_chapter = "/".join(
         str(sum(1 for v in verses if v.chapter_index == c.index))
         for c in chapters)
