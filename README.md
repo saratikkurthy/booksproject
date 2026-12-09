@@ -751,3 +751,42 @@ Scanned-book selection: the Scanned PDF page starts with an **Already scanned bo
   `/api/cleanup`, `/api/backup`, `/api/restore`, `/api/diagnostics`,
   `/api/presets`, `/api/models/manager`, `/api/models/test`,
   `/api/jobs/bulk-export`, `/api/jobs/bulk-delete`.
+
+## Productive features (build 2026-12-09.4-productive-features)
+
+New sidebar **Productivity** page with tabs:
+
+- **Read**: chapter/verse/paragraph reading mode, font-size slider,
+  continue-reading position, mark-read progress, daily goal and streak
+  (saved per book on this device), copy citation per verse.
+- **Search all books**: cross-book full-text search with verse/paragraph
+  filter, snippets with book/verse/page, tap a result to jump into
+  Reading mode at that verse.
+- **Quality queue**: flagged verses, failed/unreadable units and
+  low-OCR-confidence pages across books, correction progress, bulk
+  approve selected, or re-run selected books through the existing
+  selective quality re-run on Resume (checkpoints reused).
+- **Study & exports**: pratipadartha flashcards as Anki CSV
+  (Front/Back/Tags), annotations (notes/bookmarks) and saved chat Q&A
+  exports as Markdown/TXT (PDF-ready), study-notes combined export, and
+  library catalog CSV/JSON.
+- **Organize**: smart collections (recent/unfinished/flagged/large/
+  no-images) and a bulk metadata editor (title/author/tags/collection).
+- **Automate**: watch-folder/inbox auto-queue (`web-data/inbox` on the
+  Mac, or upload PDFs in the UI; already-queued files are skipped by
+  name+size+mtime), pause/resume all queued work, overnight-only
+  schedule window, resource monitor (CPU/RAM/disk/Ollama loaded models,
+  low-disk warning; queue holds under 256 MB free), and local
+  auto-backup with interval/retention (runs while the app is open,
+  checked when Productivity loads; secrets excluded).
+- **Compare**: two books/editions diff summary — similarity, changed
+  verses/paragraphs and per-field differences.
+
+Roles are enforced server-side: viewer can read/search/export/compare;
+quality actions, metadata edits, queue/inbox/autobackup changes need
+the editor code; localhost is admin. Defaults and existing workflows
+are unchanged. Limitations: reading position/streak are per-device
+(localStorage), not synced between family devices; inbox scanning is
+on-demand from the UI (no background daemon while the app is closed);
+quality re-run queues whole affected books (existing selective
+flagged-verse re-run), not individual verses.

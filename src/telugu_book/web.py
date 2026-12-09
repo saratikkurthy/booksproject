@@ -70,6 +70,8 @@ from .youtube import (TRANSCRIPTION_MODELS, YouTubeCancelled,
 from .youtube_setup import YouTubeToolsInstaller
 from .ocr_setup import TeluguOcrInstaller
 from .pdf_pages import telugu_ocr_status
+from . import productive as _prod
+from . import productive_ops as _pops
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -1338,6 +1340,13 @@ class JobManager:
 
     def _queue_loop(self) -> None:
         while True:
+            # Productivity: pause-all / overnight window / very low disk
+            # hold queued work (running job is never interrupted).
+            while self.job_queue.next_queued():
+                gate = self.queue_gate()
+                if gate.get("can_run", True):
+                    break
+                time.sleep(20)
             job_id = self.job_queue.next_queued()
             if not job_id:
                 return
@@ -1424,6 +1433,215 @@ class JobManager:
             except (OSError, json.JSONDecodeError, AttributeError):
                 pass
         return chapters, verses, (str(cover) if cover.exists() else ""), introduction
+
+
+    # -- productivity pack: reading/search/quality/study/ops ----------
+    def _productive_state(self) -> dict:
+        path = self.data_dir / "productive-state.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                state = {}
+        except Exception:
+            state = {}
+        state.setdefault("queue", _pops.default_queue_state())
+        state.setdefault("autobackup", {"enabled": False,
+                                        "interval_hours": 24, "keep": 7,
+                                        "last_backup_at": None})
+        state.setdefault("inbox_known", [])
+        return state
+
+    def _save_productive_state(self, state: dict) -> dict:
+        path = self.data_dir / "productive-state.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+        return state
+
+    def queue_gate(self) -> dict:
+        state = self._productive_state()
+        gate = _pops.queue_can_run(state.get("queue"))
+        try:
+            free = shutil.disk_usage(self.data_dir).free
+        except OSError:
+            free = None
+        gate["disk_free_bytes"] = free
+        gate["low_disk_warning"] = _pops.low_disk_warning(
+            {"free_bytes": free} if free is not None else {})
+        if free is not None and free < 256 * 1024 * 1024:
+            gate["can_run"] = False
+            gate["reason"] = "Paused: less than 256 MB disk free"
+        return gate
+
+    def book_dict(self, job: dict) -> dict:
+        chapters, verses, _cover, intro = self.load_book(job)
+        return {"id": job["id"], "title": job.get("title") or "",
+                "author": job.get("author") or "",
+                "status": job.get("status"),
+                "source_type": job.get("source_type"),
+                "report": job.get("report") or {},
+                "introduction": intro,
+                "chapters": [c.to_dict() for c in chapters],
+                "verses": [v.to_dict() for v in verses],
+                "notes": NotesStore(
+                    self.job_dir(job["id"])).list_notes(),
+                "review_overrides": load_review_overrides(
+                    self.job_dir(job["id"])),
+                "chat": job.get("chat") or []}
+
+    def _book_dicts(self, ids=None):
+        out = []
+        for job in self.jobs.values():
+            if ids and job["id"] not in ids:
+                continue
+            try:
+                out.append(self.book_dict(job))
+            except Exception:
+                continue
+        return out
+
+    def reading_book(self, job: dict) -> dict:
+        book = self.book_dict(job)
+        units = []
+        for v in book["verses"]:
+            units.append({
+                "id": v.get("id"), "chapter_index": v.get("chapter_index"),
+                "number": v.get("number"),
+                "label": f"{v.get('chapter_index')}.{v.get('number')}",
+                "kind": v.get("kind"), "source_page": v.get("source_page"),
+                "timestamp_label": v.get("timestamp_label") or "",
+                "devanagari": v.get("devanagari") or "",
+                "telugu": v.get("telugu") or "",
+                "source_text": v.get("source_text") or "",
+                "translation": v.get("translation") or "",
+                "pratipadartha": v.get("pratipadartha") or [],
+                "tatparyam": v.get("tatparyam") or "",
+                "summary": v.get("summary") or "",
+                "bhavam": v.get("bhavam") or "",
+                "note": v.get("note") or "",
+                "quality_flags": v.get("quality_flags") or [],
+                "citation": _prod.format_citation(book, v)})
+        return {"id": book["id"], "title": book["title"],
+                "introduction": book["introduction"],
+                "chapters": [{"index": c.get("index"),
+                              "title": (c.get("title_telugu")
+                                        or c.get("title_translation")
+                                        or c.get("title_devanagari")
+                                        or c.get("title_source") or "")}
+                             for c in book["chapters"]],
+                "units": units, "total": len(units)}
+
+    def productivity_overview(self) -> dict:
+        jobs = [self.public(j) for j in self.jobs.values()]
+        try:
+            meta = _enh_call("load_library_meta", self.data_dir)
+        except Exception:
+            meta = {}
+        state = self._productive_state()
+        books = self._book_dicts()
+        inbox = self.inbox_status()
+        backups = self._backup_files()
+        ab = state.get("autobackup") or {}
+        plan = _pops.auto_backup_plan(
+            backups, last_backup_at=ab.get("last_backup_at"),
+            interval_hours=float(ab.get("interval_hours") or 24),
+            enabled=bool(ab.get("enabled")),
+            keep=int(ab.get("keep") or 7))
+        return {"smart_collections": _pops.smart_collections(jobs),
+                "quality": _prod.quality_summary(books),
+                "resources": self.resources(),
+                "queue_gate": self.queue_gate(),
+                "queue": self.queue_status(),
+                "inbox": inbox, "autobackup": {**ab, "plan": plan,
+                                               "backups": backups},
+                "library_meta": meta}
+
+    def resources(self) -> dict:
+        def ollama_ps():
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:11434/api/ps", timeout=2) as r:
+                return json.loads(r.read().decode("utf-8"))
+        return _pops.resource_snapshot(self.data_dir,
+                                       ollama_fetcher=ollama_ps)
+
+    def inbox_status(self) -> dict:
+        folder = self.data_dir / "inbox"
+        folder.mkdir(parents=True, exist_ok=True)
+        state = self._productive_state()
+        scan = _pops.scan_inbox_folder(
+            folder, known=state.get("inbox_known") or [])
+        scan["folder"] = str(folder)
+        return scan
+
+    def inbox_queue(self, options: dict | None = None) -> dict:
+        folder = self.data_dir / "inbox"
+        folder.mkdir(parents=True, exist_ok=True)
+        state = self._productive_state()
+        scan = _pops.scan_inbox_folder(
+            folder, known=state.get("inbox_known") or [])
+        created, known = [], list(state.get("inbox_known") or [])
+        for entry in scan.get("new_files") or scan.get("files") or []:
+            if entry.get("known") or entry.get("duplicate"):
+                continue
+            path = Path(entry.get("path") or "")
+            if not path.is_file() or path.suffix.lower() != ".pdf":
+                continue
+            opts = dict(options or {})
+            opts.setdefault("title", path.stem)
+            job = self.create_job(opts, {"type": "upload",
+                                         "name": path.name,
+                                         "title": path.stem})
+            self.start(job, path.read_bytes())
+            created.append({"id": job["id"], "title": job["title"],
+                            "file": path.name})
+            known.append({k: entry.get(k) for k in
+                          ("name", "size_bytes", "mtime")})
+        state["inbox_known"] = known[-500:]
+        self._save_productive_state(state)
+        return {"created": created, "scan": scan}
+
+    def _backup_files(self) -> list[dict]:
+        folder = self.data_dir / "backups"
+        if not folder.is_dir():
+            return []
+        return [{"name": f.name, "path": str(f),
+                 "size_bytes": f.stat().st_size,
+                 "modified_at": f.stat().st_mtime}
+                for f in sorted(folder.glob("*.zip")) if f.is_file()]
+
+    def run_autobackup(self, force: bool = False) -> dict:
+        state = self._productive_state()
+        ab = state.get("autobackup") or {}
+        plan = _pops.auto_backup_plan(
+            self._backup_files(),
+            last_backup_at=ab.get("last_backup_at"),
+            interval_hours=float(ab.get("interval_hours") or 24),
+            enabled=bool(ab.get("enabled")) or force,
+            keep=int(ab.get("keep") or 7))
+        due = force or plan.get("due") or plan.get("backup_due") or \
+            (plan.get("due_info") or {}).get("due")
+        if not due:
+            return {"created": None, "plan": plan,
+                    "message": "Auto-backup not due yet"}
+        folder = self.data_dir / "backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = _pops.backup_filename()
+        body = _zip_bytes(_enh_call("create_backup_zip", self.data_dir))
+        (folder / name).write_bytes(body)
+        ab["last_backup_at"] = time.time()
+        state["autobackup"] = ab
+        self._save_productive_state(state)
+        prune = _pops.backups_to_prune(
+            self._backup_files(), keep=int(ab.get("keep") or 7))
+        removed = []
+        for entry in prune.get("prune") or prune.get("files") or []:
+            name2 = Path(str(entry.get("name") or entry)).name
+            target = folder / name2
+            if target.is_file() and target.name != name:
+                target.unlink()
+                removed.append(name2)
+        return {"created": name, "removed": removed, "plan": plan}
 
     # -- scanned features: history/search/editor/tools --------------------
     def record_download(self, job, name, role):
@@ -3186,6 +3404,78 @@ class WebApp:
                             default_model([m["name"] for m in detailed]))
                         payload["role"] = self.role
                         self.send_json(payload)
+
+                    elif path == "/api/productivity/overview":
+                        payload = manager.productivity_overview()
+                        payload["role"] = self.role
+                        self.send_json(payload)
+                    elif path == "/api/productivity/search":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        q = (query.get("q") or [""])[0]
+                        ids = [i for i in (query.get("book_ids") or [""])[0].split(",") if i]
+                        fields = [f for f in (query.get("fields") or [""])[0].split(",") if f]
+                        self.send_json({"results": _prod.search_books(
+                            manager._book_dicts(ids or None), q,
+                            fields=fields or None,
+                            kinds=[k for k in (query.get("kinds") or [""])[0].split(",") if k] or None,
+                            limit=100)})
+                    elif path == "/api/productivity/quality":
+                        books = manager._book_dicts()
+                        self.send_json({"queue": _prod.quality_queue(books, limit=300),
+                                        "summary": _prod.quality_summary(books),
+                                        "correction_progress": _prod.correction_progress(books)})
+                    elif path == "/api/productivity/resources":
+                        self.send_json(manager.resources())
+                    elif path == "/api/productivity/inbox":
+                        self.send_json(manager.inbox_status())
+                    elif path in {"/api/productivity/catalog.csv",
+                                  "/api/productivity/catalog.json"}:
+                        try:
+                            meta = _enh_call("load_library_meta", manager.data_dir)
+                        except Exception:
+                            meta = {}
+                        jobs = [manager.public(j) for j in manager.jobs.values()]
+                        if path.endswith(".csv"):
+                            self.send_bytes(_pops.export_library_catalog_csv(
+                                jobs, library_meta=meta).encode("utf-8"),
+                                "library-catalog.csv", "text/csv; charset=utf-8")
+                        else:
+                            self.send_bytes(_pops.export_library_catalog_json(
+                                jobs, library_meta=meta).encode("utf-8"),
+                                "library-catalog.json", "application/json")
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/reading", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            self.send_json(manager.reading_book(job))
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/export/(annotations|chat|study|flashcards)\.(md|txt|csv)", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            kind, ext = match.group(2), match.group(3)
+                            book = manager.book_dict(job)
+                            if kind == "flashcards":
+                                cards = _prod.flashcards_from_pratipadartha(
+                                    book, book_title=book["title"],
+                                    include_context=True)
+                                body = _prod.flashcards_to_anki_csv(cards)
+                                name, ctype = "flashcards-anki.csv", "text/csv; charset=utf-8"
+                            else:
+                                fmt = "markdown" if ext == "md" else "txt"
+                                if kind == "annotations":
+                                    body = _prod.export_annotations(
+                                        book["notes"], book_title=book["title"], format=fmt)
+                                elif kind == "chat":
+                                    body = _prod.export_chat(
+                                        book["chat"], book_title=book["title"], format=fmt)
+                                else:
+                                    body = _prod.export_study_notes(
+                                        book["notes"], book["chat"],
+                                        book_title=book["title"], format=fmt)
+                                name = f"{kind}.{ext}"
+                                ctype = "text/markdown; charset=utf-8" if ext == "md" else "text/plain; charset=utf-8"
+                            self.send_bytes(body.encode("utf-8"),
+                                            f"{_slug(job['title'])}-{name}", ctype)
                     elif path == "/api/jobs":
                         jobs = sorted(manager.jobs.values(),
                                       key=lambda j: j["created_at"], reverse=True)
@@ -3965,6 +4255,158 @@ class WebApp:
                                 "ok": False, "model": model,
                                 "error": str(exc),
                                 "seconds": round(time.time() - started, 2)})
+
+                    elif path == "/api/productivity/quality/action":
+                        if not self.require_editor("edit"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        action = str(payload.get("action") or "")
+                        items = payload.get("items") or []
+                        approved, queued, skipped = 0, [], []
+                        if action == "approve":
+                            for item in items:
+                                job = manager.jobs.get(str(item.get("book_id") or ""))
+                                verse_id = str(item.get("verse_id") or "")
+                                if not job or not verse_id:
+                                    skipped.append(item); continue
+                                overrides = load_review_overrides(manager.job_dir(job["id"]))
+                                prior = overrides.get(verse_id) or {}
+                                save_review_override(manager.job_dir(job["id"]), verse_id,
+                                                     {**prior, "reviewed": True})
+                                approved += 1
+                        elif action == "rerun":
+                            # Existing selective quality re-run runs on
+                            # Resume with a quality model; queue each
+                            # affected book once (checkpoints reused).
+                            seen = set()
+                            for item in items:
+                                jid = str(item.get("book_id") or "")
+                                if jid in seen:
+                                    continue
+                                seen.add(jid)
+                                job = manager.jobs.get(jid)
+                                if not job or job.get("status") in {"queued", "running", "downloading"}:
+                                    skipped.append(item); continue
+                                try:
+                                    manager.resume(job, quality_model=str(
+                                        payload.get("quality_model") or "") or None)
+                                    queued.append(jid)
+                                except Exception:
+                                    skipped.append(item)
+                        else:
+                            raise ValueError("Choose approve or rerun")
+                        self.send_json({"approved": approved, "queued": queued,
+                                        "skipped": len(skipped)})
+                    elif path == "/api/productivity/metadata":
+                        if not self.require_editor("edit"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        ids = [str(i) for i in payload.get("ids") or []]
+                        ids = [i for i in ids if i in manager.jobs]
+                        if not ids:
+                            raise ValueError("Select at least one book")
+                        title = str(payload.get("title") or "").strip()
+                        author = payload.get("author")
+                        tags = payload.get("tags")
+                        if isinstance(tags, str):
+                            tags = [t.strip() for t in re.split(r"[,;]", tags) if t.strip()]
+                        collection = payload.get("collection")
+                        for jid in ids:
+                            job = manager.jobs[jid]
+                            if title:
+                                # Bulk rename: same title only sensible
+                                # for one book; suffix others to avoid
+                                # identical names.
+                                job["title"] = title if len(ids) == 1 else f"{title} ({jid[:4]})"
+                                if isinstance(job.get("options"), dict):
+                                    job["options"]["title"] = job["title"]
+                            if author is not None:
+                                job["author"] = str(author).strip()[:200]
+                            manager._save(job)
+                            if tags is not None or collection is not None:
+                                _enh_call("update_library_metadata",
+                                          manager.data_dir, jid,
+                                          tags=tags, collection=collection)
+                        self.send_json({"updated": ids})
+                    elif path == "/api/productivity/queue":
+                        if not self.require_editor("queue"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        state = manager._productive_state()
+                        action = str(payload.get("action") or "")
+                        if action == "pause":
+                            state["queue"] = _pops.pause_queue(state.get("queue"), reason="Paused from Productivity")
+                        elif action == "resume":
+                            state["queue"] = _pops.resume_queue(state.get("queue"))
+                        elif action == "schedule":
+                            state["queue"] = _pops.set_queue_schedule(
+                                state.get("queue"),
+                                enabled=bool(payload.get("enabled")),
+                                start=payload.get("start") or "22:00",
+                                end=payload.get("end") or "07:00")
+                        else:
+                            raise ValueError("Choose pause, resume or schedule")
+                        manager._save_productive_state(state)
+                        if action == "resume" or (action == "schedule" and manager.queue_gate().get("can_run")):
+                            manager._ensure_queue_worker()
+                        self.send_json({"queue_gate": manager.queue_gate(),
+                                        "queue": manager.queue_status()})
+                    elif path == "/api/productivity/inbox/queue":
+                        if not self.require_editor("create"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        self.send_json(manager.inbox_queue(payload.get("options") or {}))
+                    elif path == "/api/productivity/inbox/upload":
+                        if not self.require_editor("upload"):
+                            return
+                        body = self.read_body()
+                        _fields, files = parse_multipart(
+                            body, self.headers.get("Content-Type", ""))
+                        if not files:
+                            raise ValueError("Choose PDF file(s) first")
+                        folder = manager.data_dir / "inbox"
+                        folder.mkdir(parents=True, exist_ok=True)
+                        saved = []
+                        for filename, data in files.values():
+                            name = Path(filename).name
+                            if not name.lower().endswith(".pdf") or not data.startswith(b"%PDF"):
+                                continue
+                            target = folder / name
+                            if target.exists():
+                                target = folder / f"{target.stem}-{uuid.uuid4().hex[:6]}.pdf"
+                            target.write_bytes(data)
+                            saved.append(target.name)
+                        if not saved:
+                            raise ValueError("No valid PDF files were uploaded")
+                        self.send_json({"saved": saved, **manager.inbox_queue({})})
+                    elif path == "/api/productivity/autobackup":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        state = manager._productive_state()
+                        ab = state.get("autobackup") or {}
+                        for key in ("enabled", "interval_hours", "keep"):
+                            if key in payload:
+                                ab[key] = payload[key]
+                        ab["enabled"] = bool(ab.get("enabled"))
+                        ab["interval_hours"] = max(1, min(720, float(ab.get("interval_hours") or 24)))
+                        ab["keep"] = max(1, min(100, int(ab.get("keep") or 7)))
+                        state["autobackup"] = ab
+                        manager._save_productive_state(state)
+                        result = {"autobackup": ab}
+                        if payload.get("run_now"):
+                            result.update(manager.run_autobackup(force=True))
+                        elif ab["enabled"]:
+                            result.update(manager.run_autobackup())
+                        self.send_json(result)
+                    elif path == "/api/productivity/compare":
+                        payload = json.loads(self.read_body() or b"{}")
+                        left = manager.jobs.get(str(payload.get("left") or ""))
+                        right = manager.jobs.get(str(payload.get("right") or ""))
+                        if not left or not right:
+                            raise ValueError("Choose two processed books to compare")
+                        self.send_json(_prod.compare_books(
+                            manager.book_dict(left), manager.book_dict(right)))
                     elif path == "/api/jobs/bulk-export":
                         # Download only: viewer may export, like other
                         # book downloads. Bulk delete below is editor-only.
@@ -4652,6 +5094,10 @@ body.dark .tagchip{background:#26397e;color:#dbe4ff}
 body.dark .dup-badge{background:#3a2f08;color:#ffe69c;border-color:#664d03}
 body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 @media(max-width:900px){.lib-filters{grid-template-columns:1fr 1fr}.lib-grid{grid-template-columns:1fr}.settings-tabs button{flex:1 1 42%}}
+.prod-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}.prod-tabs button[aria-selected="true"]{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff}
+.read-unit{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:var(--card)}
+.read-unit.current{border-color:var(--gold);box-shadow:var(--shadow-lift)}
+#readingUnits{line-height:1.75}.prod-result{border-bottom:1px solid var(--line);padding:10px 0}
 </style></head><body>
 <div class="app">
 <aside class="sidebar" id="sidebar">
@@ -4659,6 +5105,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <nav class="menu" aria-label="Main menu">
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
   <button type="button" class="navitem" data-nav="library"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span><span class="navlabel">Library</span></button>
+  <button type="button" class="navitem" data-nav="productivity"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V10M18 20V4M6 20v-4"/></svg></span><span class="navlabel">Productivity</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
   <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Scanned PDF → Text PDF</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
@@ -4729,6 +5176,99 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   </div>
   <div id="libraryDuplicates" class="muted" style="margin-top:12px"></div>
   <div id="libraryList" class="lib-grid" aria-live="polite">Loading library…</div>
+ </div>
+</section>
+
+<section class="view" id="view-productivity" data-view="productivity" hidden>
+ <div class="card"><h2>Productivity — read, search, study, automate</h2>
+  <p class="muted">Reading mode, cross-book search, quality queue, flashcards/exports, smart collections, inbox auto-queue, overnight schedule, resources, auto-backup and book comparison. Everything stays local.</p>
+  <div class="prod-tabs" role="tablist" aria-label="Productivity sections">
+   <button type="button" data-prod-tab="read" aria-selected="true">Read</button>
+   <button type="button" data-prod-tab="search" aria-selected="false">Search all books</button>
+   <button type="button" data-prod-tab="quality" aria-selected="false">Quality queue</button>
+   <button type="button" data-prod-tab="study" aria-selected="false">Study &amp; exports</button>
+   <button type="button" data-prod-tab="organize" aria-selected="false">Organize</button>
+   <button type="button" data-prod-tab="automate" aria-selected="false">Automate</button>
+   <button type="button" data-prod-tab="compare" aria-selected="false">Compare</button>
+  </div>
+
+  <div data-prod-pane="read">
+   <div class="row"><div><label>Book</label><select id="readBook"></select></div>
+   <div><label>Chapter</label><select id="readChapter"><option value="">All chapters</option></select></div>
+   <div><label>Reading font size</label><input id="readFont" type="range" min="14" max="28" value="18"></div>
+   <div><label>Daily goal (verses/paragraphs)</label><input id="readGoal" type="number" min="1" max="500" value="10"></div></div>
+   <p><button type="button" id="readContinue">Continue reading</button>
+   <span id="readProgress" class="muted" role="status"></span></p>
+   <div class="bar"><i id="readProgressFill" style="width:0%"></i></div>
+   <div id="readingUnits">Choose a processed book.</div>
+  </div>
+
+  <div data-prod-pane="search" hidden>
+   <div class="row"><input id="crossSearchQ" type="search" placeholder="Search every processed book…">
+   <select id="crossSearchKind"><option value="">Verses + paragraphs</option><option value="verse">Verses only</option><option value="paragraph">Paragraphs only</option></select>
+   <button type="button" id="crossSearchBtn">Search all books</button></div>
+   <div id="crossSearchResults" class="muted">Results show book, verse/page and snippet; tap to open in Reading mode.</div>
+  </div>
+
+  <div data-prod-pane="quality" hidden>
+   <p id="qualitySummary" class="muted">Loading quality queue…</p>
+   <div class="row" data-editor-only><button type="button" id="qualityApprove">Approve selected</button>
+   <button type="button" class="secondary" id="qualityRerun">Re-run selected books (quality model)</button></div>
+   <div id="qualityQueue"></div>
+  </div>
+
+  <div data-prod-pane="study" hidden>
+   <label>Book for flashcards / exports</label><select id="studyBook"></select>
+   <p class="muted">Flashcards come from pratipadartha (word = meaning). Anki CSV imports into Anki as Front/Back/Tags. Annotations = notes/bookmarks; study notes = annotations + saved chat Q&amp;A.</p>
+   <div id="studyLinks" class="lib-actions"></div>
+   <p><a class="btn secondary" href="/api/productivity/catalog.csv">Library catalog CSV</a>
+   <a class="btn secondary" href="/api/productivity/catalog.json">Library catalog JSON</a></p>
+  </div>
+
+  <div data-prod-pane="organize" hidden>
+   <h3>Smart collections</h3><div id="smartCollections" class="enh-grid">Loading…</div>
+   <h3>Bulk metadata editor</h3>
+   <p class="muted">Tick books, then set title/author/tags/collection. Leave a field blank to keep it.</p>
+   <div id="metaBooks"></div>
+   <div class="row"><input id="metaTitle" placeholder="Title (one book, or base title)">
+   <input id="metaAuthor" placeholder="Author">
+   <input id="metaTags" placeholder="Tags, comma separated">
+   <input id="metaCollection" placeholder="Collection"></div>
+   <p data-editor-only><button type="button" id="metaSave">Save metadata for selected</button></p>
+  </div>
+
+  <div data-prod-pane="automate" hidden>
+   <div class="enh-grid">
+    <div class="enh-card"><h3>Watch folder / inbox</h3><div id="inboxStatus" class="muted">Loading…</div>
+     <p class="muted">Drop PDFs into the inbox folder on the Mac, or upload here; new PDFs are queued automatically (already-queued files are skipped).</p>
+     <input id="inboxFiles" type="file" accept="application/pdf,.pdf" multiple>
+     <p data-editor-only><button type="button" id="inboxUpload">Upload &amp; queue PDFs</button>
+     <button type="button" class="secondary" id="inboxScan">Scan inbox &amp; queue new</button></p></div>
+    <div class="enh-card"><h3>Queue pause &amp; overnight schedule</h3><div id="queueGate" class="muted">Loading…</div>
+     <div class="row"><label>From <input id="schedStart" type="time" value="22:00"></label>
+     <label>To <input id="schedEnd" type="time" value="07:00"></label>
+     <label class="check"><input id="schedEnabled" type="checkbox"> Overnight only</label></div>
+     <p data-editor-only><button type="button" id="queuePause">Pause all queued</button>
+     <button type="button" class="secondary" id="queueResume">Resume queue</button>
+     <button type="button" class="secondary" id="schedSave">Save schedule</button></p></div>
+    <div class="enh-card"><h3>Resources</h3><div id="resourceStatus" class="muted">Loading…</div>
+     <p><button type="button" class="secondary" id="resourceRefresh">Refresh resources</button></p></div>
+    <div class="enh-card"><h3>Auto-backup (local)</h3><div id="autobackupStatus" class="muted">Loading…</div>
+     <div class="row"><label class="check"><input id="abEnabled" type="checkbox"> Enabled</label>
+     <label>Every hours <input id="abHours" type="number" min="1" max="720" value="24"></label>
+     <label>Keep backups <input id="abKeep" type="number" min="1" max="100" value="7"></label></div>
+     <p class="muted">Runs while this app is open (checked when Productivity loads); old backups beyond “keep” are removed. Secrets are excluded, as in manual backup.</p>
+     <p data-editor-only><button type="button" id="abSave">Save auto-backup</button>
+     <button type="button" class="secondary" id="abRun">Back up now</button></p></div>
+   </div>
+  </div>
+
+  <div data-prod-pane="compare" hidden>
+   <div class="row"><div><label>Book / edition A</label><select id="compareA"></select></div>
+   <div><label>Book / edition B</label><select id="compareB"></select></div>
+   <button type="button" id="compareBtn">Compare books</button></div>
+   <div id="compareResult" class="muted">Shows similarity, changed verses/paragraphs and field differences.</div>
+  </div>
  </div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
@@ -5245,15 +5785,15 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','library','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',library:'Library',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','library','productivity','new','scanned','jobs','log','review','chat','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Dashboard',library:'Library',productivity:'Productivity',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
@@ -5826,6 +6366,156 @@ function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets
   if(e.key==='g'){gPending=true;gTimer=setTimeout(()=>gPending=false,900)}});
  applyAppearance();restoreLastSettings();
 })();
+
+
+// -- Productivity pack -----------------------------------------------------
+let prodOverview=null,readingData=null,qualityItems=[];
+function prodBookOptions(sel,keep){const el=$(sel);if(!el)return;const cur=keep?el.value:(selected||el.value);
+ el.innerHTML=jobs.length?jobs.map(j=>`<option value="${j.id}">${esc(j.title)} (${esc(j.status)})</option>`).join(''):'<option value="">No books yet</option>';
+ if(cur&&jobs.some(j=>j.id===cur))el.value=cur}
+function scalarText(o){if(!o||typeof o!=='object')return esc(o??'');
+ return Object.entries(o).filter(([,v])=>v!==null&&v!==undefined&&typeof v!=='object')
+  .map(([k,v])=>`<div class="kv"><span>${esc(k.replaceAll('_',' '))}</span><b>${esc(typeof v==='number'?Math.round(v*10)/10:v)}</b></div>`).join('')}
+async function loadProductivity(){['readBook','studyBook','compareA','compareB'].forEach(id=>prodBookOptions(id,true));
+ if($('compareB').options.length>1&&$('compareA').value===$('compareB').value)$('compareB').selectedIndex=1;
+ renderStudyLinks();renderMetaBooks();
+ try{prodOverview=await enhJson('/api/productivity/overview');renderProdOverview()}catch(e){$('qualitySummary').textContent='Could not load productivity data: '+e.message}
+ if($('readBook').value&&!readingData)loadReading()}
+window.loadProductivity=loadProductivity;
+document.querySelectorAll('[data-prod-tab]').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('[data-prod-tab]').forEach(x=>x.setAttribute('aria-selected',x===b?'true':'false'));
+ document.querySelectorAll('[data-prod-pane]').forEach(p=>p.hidden=p.dataset.prodPane!==b.dataset.prodTab)});
+function renderProdOverview(){const d=prodOverview;if(!d)return;
+ const sc=(d.smart_collections||{}).collections||{};
+ $('smartCollections').innerHTML=Object.values(sc).map(c=>`<div class="enh-card"><h3>${esc(c.label||c.name)}</h3><div class="enh-num">${c.count}</div><div class="muted">${(c.job_ids||[]).map(id=>esc((jobs.find(j=>j.id===id)||{}).title||id)).slice(0,6).join('<br>')||'—'}</div></div>`).join('')||'No books yet.';
+ const q=d.quality||{};$('qualitySummary').innerHTML=
+  `<b>${q.queue_total??0}</b> item(s) need attention · flagged ${q.unreviewed_flagged_units??0} · failed ${q.failed_units??0} · unreadable ${q.unreadable_units??0} · low-OCR pages ${q.low_ocr_pages??0} · correction progress ${(q.correction_progress||{}).percent??0}%`;
+ loadQuality();
+ const inbox=d.inbox||{};$('inboxStatus').innerHTML=`Inbox folder: <b>${esc(inbox.folder||'web-data/inbox')}</b><br>${inbox.total??0} PDF(s), <b>${inbox.new_count??0} new</b> waiting.`;
+ const gate=d.queue_gate||{};$('queueGate').innerHTML=(gate.can_run?'Queue can run now.':'<b>Queue held:</b> '+esc(gate.reason||'paused/schedule'))+
+  (gate.low_disk_warning?`<br><b>⚠ ${esc(gate.low_disk_warning)}</b>`:'')+`<br>Queued: ${((d.queue||{}).queued||[]).length}`;
+ renderResources(d.resources);
+ const ab=d.autobackup||{};$('abEnabled').checked=!!ab.enabled;$('abHours').value=ab.interval_hours||24;$('abKeep').value=ab.keep||7;
+ $('autobackupStatus').innerHTML=`${ab.enabled?'Enabled':'Disabled'} · every ${ab.interval_hours||24}h · keep ${ab.keep||7} · ${(ab.backups||[]).length} backup(s) stored locally.`}
+function renderResources(r){if(!r)return;$('resourceStatus').innerHTML=scalarText(r)+
+ ((r.ollama&&r.ollama.models)?`<div class="kv"><span>Ollama loaded</span><b>${esc(r.ollama.models.map(m=>m.name||m.model).join(', ')||'none')}</b></div>`:'')+
+ (r.low_disk_warning?`<p><b>⚠ ${esc(r.low_disk_warning)}</b></p>`:'')}
+async function loadQuality(){try{const d=await enhJson('/api/productivity/quality');qualityItems=d.queue||[];
+ $('qualityQueue').innerHTML=qualityItems.length?qualityItems.map((it,i)=>
+  `<div class="prod-result"><label class="check"><input type="checkbox" data-quality="${i}"> <b>${esc(it.book_title||'')}</b> ${esc(it.label||'')} ${it.source_page?'· page '+it.source_page:''}</label>
+   <div class="muted">${esc((it.flags||[]).join(', ')||it.type||'')} ${it.confidence!=null?'· OCR confidence '+Math.round(it.confidence)+'%':''}</div>
+   <div>${esc(it.snippet||'')}</div></div>`).join('')
+  :'<div class="empty">Quality queue is empty. 🎉</div>'}catch(e){$('qualityQueue').textContent=e.message}}
+function selectedQuality(){return [...document.querySelectorAll('[data-quality]:checked')].map(c=>qualityItems[+c.dataset.quality])}
+$('qualityApprove').onclick=async()=>{const items=selectedQuality();if(!items.length)return alert('Tick quality items first');
+ try{const d=await enhJson('/api/productivity/quality/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'approve',items})});
+ toast('Approved '+d.approved+' item(s)');loadProductivity()}catch(e){alert(e.message)}};
+$('qualityRerun').onclick=async()=>{const items=selectedQuality();if(!items.length)return alert('Tick quality items first');
+ if(!confirm('Queue Resume for the selected books? Existing selective quality re-run regenerates flagged verses with the quality model; checkpoints are reused.'))return;
+ try{const d=await enhJson('/api/productivity/quality/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'rerun',items})});
+ toast('Queued '+(d.queued||[]).length+' book(s) for quality re-run')}catch(e){alert(e.message)}};
+async function loadReading(jumpId){const id=$('readBook').value;if(!id)return;
+ try{readingData=await enhJson(`/api/jobs/${id}/reading`)}catch(e){$('readingUnits').innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ const ch=$('readChapter');const cur=ch.value;
+ ch.innerHTML='<option value="">All chapters</option>'+(readingData.chapters||[]).map(c=>`<option value="${c.index}">Chapter ${c.index} ${esc(c.title||'')}</option>`).join('');
+ ch.value=cur;renderReading(jumpId)}
+function readingState(id){try{return JSON.parse(localStorage.getItem('teluguBookReading-'+id)||'{}')}catch(e){return{}}}
+function saveReadingState(id,st){localStorage.setItem('teluguBookReading-'+id,JSON.stringify(st))}
+function renderReading(jumpId){if(!readingData)return;const id=readingData.id;
+ const st=readingState(id);const read=new Set(st.read||[]);
+ const chapter=$('readChapter').value;
+ const units=(readingData.units||[]).filter(u=>!chapter||String(u.chapter_index)===chapter);
+ $('readingUnits').style.fontSize=($('readFont').value||18)+'px';
+ $('readingUnits').innerHTML=(readingData.introduction?`<div class="read-unit"><h3>Introduction</h3><p>${esc(readingData.introduction)}</p></div>`:'')+
+  (units.length?units.map(u=>{const prat=Array.isArray(u.pratipadartha)?u.pratipadartha.map(x=>esc(x.word)+' = '+esc(x.meaning)).join('; '):esc(u.pratipadartha||'');
+   return `<article class="read-unit ${st.current===u.id?'current':''}" id="read-${esc(u.id)}">
+   <b>${esc(u.label)}</b> <span class="muted">${u.source_page?'page '+u.source_page:''} ${esc(u.timestamp_label||'')}</span>
+   ${u.devanagari?`<p>${esc(u.devanagari)}</p>`:''}${u.telugu?`<p>${esc(u.telugu)}</p>`:''}
+   ${u.source_text&&u.source_text!==u.devanagari?`<p>${esc(u.source_text)}</p>`:''}
+   ${u.translation?`<p>${esc(u.translation)}</p>`:''}
+   ${prat?`<p><b>Pratipadartha:</b> ${prat}</p>`:''}
+   ${u.tatparyam?`<p><b>Tatparyam:</b> ${esc(u.tatparyam)}</p>`:''}
+   ${u.summary?`<p><b>Vivaranam:</b> ${esc(u.summary)}</p>`:''}
+   ${u.bhavam?`<p><b>Bhavam:</b> ${esc(u.bhavam)}</p>`:''}
+   <div class="lib-actions"><button type="button" class="secondary" onclick="markRead('${esc(u.id)}')">${read.has(u.id)?'✓ Read':'Mark read'}</button>
+   <button type="button" class="secondary" onclick="copyCitation('${esc(u.id)}')">Copy citation</button></div></article>`}).join('')
+  :'<div class="empty">No verses/paragraphs in this chapter yet.</div>');
+ updateReadProgress();
+ const target=jumpId||st.current;
+ if(target){const el=document.getElementById('read-'+target);if(el)el.scrollIntoView({block:'center'})}}
+function updateReadProgress(){if(!readingData)return;const st=readingState(readingData.id);
+ const total=readingData.total||0,done=(st.read||[]).length;
+ const pct=total?Math.round(done/total*100):0;
+ $('readProgressFill').style.width=pct+'%';
+ const today=new Date().toISOString().slice(0,10);
+ const goal=+$('readGoal').value||10;const todayCount=(st.activity||{})[today]||0;
+ let streak=0;const day=new Date();for(;;){const k=day.toISOString().slice(0,10);
+  if(((st.activity||{})[k]||0)>=1)streak++;else if(k!==today)break;day.setDate(day.getDate()-1);if(streak>365)break}
+ $('readProgress').textContent=`${done}/${total} read (${pct}%) · today ${todayCount}/${goal} · streak ${streak} day(s) · position saved on this device`}
+window.markRead=uid=>{if(!readingData)return;const st=readingState(readingData.id);
+ st.read=st.read||[];st.activity=st.activity||{};st.current=uid;
+ if(!st.read.includes(uid)){st.read.push(uid);const t=new Date().toISOString().slice(0,10);st.activity[t]=(st.activity[t]||0)+1}
+ saveReadingState(readingData.id,st);renderReading(uid)};
+window.copyCitation=async uid=>{const u=(readingData.units||[]).find(x=>x.id===uid);if(!u)return;
+ try{await navigator.clipboard.writeText(u.citation||'');toast('Citation copied')}catch(e){prompt('Copy citation:',u.citation||'')}};
+$('readBook').onchange=()=>{readingData=null;$('readChapter').value='';loadReading()};
+$('readChapter').onchange=()=>renderReading();
+$('readFont').oninput=()=>renderReading();
+$('readGoal').onchange=()=>updateReadProgress();
+$('readContinue').onclick=()=>{if(!readingData){loadReading();return}
+ const st=readingState(readingData.id);renderReading(st.current)};
+$('crossSearchBtn').onclick=async()=>{const q=$('crossSearchQ').value.trim();if(!q)return;
+ const kind=$('crossSearchKind').value;
+ try{const d=await enhJson('/api/productivity/search?q='+encodeURIComponent(q)+(kind?'&kinds='+kind:''));
+  $('crossSearchResults').innerHTML=(d.results||[]).length?d.results.map(r=>
+   `<div class="prod-result"><button type="button" class="secondary" onclick="openReading('${r.book_id}','${esc(r.verse_id||r.unit_id||'')}')">${esc(r.book_title)} · ${esc(r.label||'')}</button>
+    <span class="muted">${r.source_page?'page '+r.source_page:''} · ${esc(r.field_label||r.field||'')}</span><div>${esc(r.snippet||'')}</div></div>`).join('')
+   :'No matches in processed books.'}catch(e){alert(e.message)}};
+window.openReading=async(bookId,unitId)=>{showView('productivity');
+ document.querySelector('[data-prod-tab="read"]').click();
+ $('readBook').value=bookId;readingData=null;await loadReading(unitId)};
+function renderStudyLinks(){const id=$('studyBook').value;
+ $('studyLinks').innerHTML=id?[
+  ['Flashcards (Anki CSV)',`/api/jobs/${id}/export/flashcards.csv`],
+  ['Annotations MD',`/api/jobs/${id}/export/annotations.md`],
+  ['Annotations TXT',`/api/jobs/${id}/export/annotations.txt`],
+  ['Chat Q&A MD',`/api/jobs/${id}/export/chat.md`],
+  ['Study notes MD',`/api/jobs/${id}/export/study.md`],
+  ['Study notes TXT',`/api/jobs/${id}/export/study.txt`]]
+  .map(([label,href])=>`<a class="btn secondary" href="${href}">↓ ${label}</a>`).join(''):'Choose a book.'}
+$('studyBook').onchange=renderStudyLinks;
+function renderMetaBooks(){$('metaBooks').innerHTML=jobs.length?jobs.map(j=>
+ `<label class="check" style="display:block"><input type="checkbox" data-meta-book="${j.id}"> ${esc(j.title)} <span class="muted">${esc(j.status)}</span></label>`).join(''):'No books yet.'}
+$('metaSave').onclick=async()=>{const ids=[...document.querySelectorAll('[data-meta-book]:checked')].map(c=>c.dataset.metaBook);
+ if(!ids.length)return alert('Tick at least one book');
+ const payload={ids};const title=$('metaTitle').value.trim(),author=$('metaAuthor').value.trim(),
+  tags=$('metaTags').value.trim(),collection=$('metaCollection').value.trim();
+ if(title)payload.title=title;if(author)payload.author=author;
+ if(tags)payload.tags=tags;if(collection)payload.collection=collection;
+ try{await enhJson('/api/productivity/metadata',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ toast('Metadata saved');loadJobs();loadProductivity()}catch(e){alert(e.message)}};
+async function queueAction(payload){try{const d=await enhJson('/api/productivity/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ toast('Queue updated');loadProductivity()}catch(e){alert(e.message)}}
+$('queuePause').onclick=()=>queueAction({action:'pause'});
+$('queueResume').onclick=()=>queueAction({action:'resume'});
+$('schedSave').onclick=()=>queueAction({action:'schedule',enabled:$('schedEnabled').checked,start:$('schedStart').value,end:$('schedEnd').value});
+$('inboxScan').onclick=async()=>{try{const d=await enhJson('/api/productivity/inbox/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+ toast('Queued '+(d.created||[]).length+' inbox PDF(s)');loadJobs();loadProductivity()}catch(e){alert(e.message)}};
+$('inboxUpload').onclick=async()=>{const files=$('inboxFiles').files;if(!files.length)return alert('Choose PDF file(s) first');
+ const fd=new FormData();[...files].forEach((f,i)=>fd.append('file'+i,f));
+ try{const d=await enhJson('/api/productivity/inbox/upload',{method:'POST',body:fd});
+ toast('Saved '+(d.saved||[]).length+', queued '+(d.created||[]).length);loadJobs();loadProductivity()}catch(e){alert(e.message)}};
+$('resourceRefresh').onclick=async()=>{try{renderResources(await enhJson('/api/productivity/resources'))}catch(e){alert(e.message)}};
+async function autobackup(runNow){try{const d=await enhJson('/api/productivity/autobackup',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({enabled:$('abEnabled').checked,interval_hours:+$('abHours').value,keep:+$('abKeep').value,run_now:!!runNow})});
+ toast(d.created?'Backup created: '+d.created:'Auto-backup saved');loadProductivity()}catch(e){alert(e.message)}}
+$('abSave').onclick=()=>autobackup(false);$('abRun').onclick=()=>autobackup(true);
+$('compareBtn').onclick=async()=>{try{const d=await enhJson('/api/productivity/compare',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({left:$('compareA').value,right:$('compareB').value})});
+  $('compareResult').innerHTML=`<p><b>Similarity ${Math.round((d.similarity||0)*100)}%</b> · changed ${d.changed_units??0} · only A ${d.only_left??0} · only B ${d.only_right??0} · unchanged ${d.unchanged_units??0}</p>`+
+   ((d.changes||[]).slice(0,50).map(c=>`<div class="prod-result"><b>${esc(c.label||c.key||'')}</b> <span class="muted">${esc((c.fields_changed||[]).join(', '))}</span>
+    ${Object.entries(c.field_diffs||{}).map(([f,v])=>`<div><b>${esc(f)} A:</b> ${esc(String(v.left||'').slice(0,300))}<br><b>${esc(f)} B:</b> ${esc(String(v.right||'').slice(0,300))}</div>`).join('')}</div>`).join('')||'<p>No differences.</p>');
+ }catch(e){alert(e.message)}};
 
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();
