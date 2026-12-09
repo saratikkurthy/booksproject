@@ -672,10 +672,12 @@ For scanned image PDFs that are already in Telugu and only need to
 become text (no translation/pratipadartha/images):
 
 1. Open the separate **Scanned PDF → Text PDF** menu (not New Book).
-2. Choose the scanned PDF file or paste a PDF link, and the output
-   quality/size: **Balanced** (recommended; same look, aims smaller
-   than the source), **Smaller file**, or **Best quality**. Plain
-   Telugu OCR only, no translation/model/images/correction.
+2. Drag/drop or choose the scanned PDF file (file name/size/pages
+   shown), or paste a PDF link. Pick the OCR language (Telugu
+   default; Telugu+English, English, Hindi, Sanskrit), output
+   quality/size (**Balanced** recommended; **Smaller file**; **Best
+   quality**), and outputs. Optional local-LLM OCR correction is
+   off by default. Plain OCR only, no translation/images.
 3. Sample first (Pages 1-5), then **Start conversion**. Progress,
    log and downloads are shown; Stop/Resume reuse finished page
    checkpoints. Source → searchable-PDF file sizes are shown in the log,
@@ -686,14 +688,18 @@ become text (no translation/pratipadartha/images):
    Resume the same job.
 
 Downloads show ONE primary button: **Download searchable PDF
-(same look, smaller)**, with source → output sizes — page images
+(same look, smaller)** (always generated), with source → output
+sizes, per-page status, a first-page text preview and recent
+conversions on the Scanned page — page images
 re-encoded compressed (grayscale when the scan is near-grayscale;
 Balanced steps compression down automatically until smaller than
 the source share, unless the source is already highly compressed)
 with an invisible Telugu text layer on the printed lines (Tesseract
 TSV line boxes), so text selects/copies in reading order. A small
-TXT is the only secondary download; there is no secondary plain
-PDF and no Word file. If the searchable PDF is missing/failed, the
+TXT is on by default; Word (DOCX), EPUB, plain-text PDF (reflowed
+text, not same look) and page-images ZIP are optional checkboxes,
+off by default, generated only when selected. If the searchable
+PDF is missing/failed, the
 page shows an error with a Resume button to regenerate it (finished
 OCR checkpoints are reused) instead of offering a plain PDF.
 Resume of an older job reuses OCR text checkpoints and re-OCRs pages

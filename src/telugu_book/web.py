@@ -47,7 +47,8 @@ from pathlib import Path
 
 from . import APP_BUILD
 from .config import (
-    DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE, Config,
+    DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE,
+    SCANNED_OCR_LANGUAGES, Config, normalize_scanned_outputs,
     normalize_source_language)
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
@@ -526,6 +527,8 @@ def _default_web_options() -> dict:
         "source_language": cfg.source_language,
         "conversion_mode": cfg.conversion_mode,
         "scanned_pdf_quality": cfg.scanned_pdf_quality,
+        "scanned_ocr_language": cfg.scanned_ocr_language,
+        "scanned_outputs": list(cfg.scanned_outputs),
         "model": None,  # filled from installed Ollama models
         "correction_model": None,
         "review_model": None,
@@ -669,6 +672,11 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "scanned_pdf_quality": _choice_from(
             merged.get("scanned_pdf_quality") or "balanced",
             "Scanned PDF quality", {"balanced", "smaller", "best"}),
+        "scanned_ocr_language": _choice_from(
+            merged.get("scanned_ocr_language") or "telugu",
+            "Scanned OCR language", set(SCANNED_OCR_LANGUAGES)),
+        "scanned_outputs": list(normalize_scanned_outputs(
+            merged.get("scanned_outputs"))),
         "model": _model_from(merged["model"], "Local model")
                  or default_model(),
         "correction_model": _model_from(
@@ -761,8 +769,10 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             "YouTube sample minutes", 1, 180),
     }
     if options["conversion_mode"] == "telugu-text":
-        # Plain Telugu OCR conversion, distinct from Telugu verse mode.
+        # Plain scanned OCR conversion, distinct from verse mode.
         options["source_language"] = "telugu"
+        options["ocr_langs"] = SCANNED_OCR_LANGUAGES[
+            options["scanned_ocr_language"]]
         options["images"] = False
         options["include_glossary"] = False
         options["quality_model"] = None
@@ -799,6 +809,8 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
                          else options["source_language"]),
         conversion_mode=options["conversion_mode"],
         scanned_pdf_quality=options["scanned_pdf_quality"],
+        scanned_ocr_language=options["scanned_ocr_language"],
+        scanned_outputs=tuple(options["scanned_outputs"]),
         ocr_langs=options["ocr_langs"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
@@ -866,6 +878,8 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         source_language=options["source_language"],
         conversion_mode=options["conversion_mode"],
         scanned_pdf_quality=options["scanned_pdf_quality"],
+        scanned_ocr_language=options["scanned_ocr_language"],
+        scanned_outputs=tuple(options["scanned_outputs"]),
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
@@ -992,12 +1006,37 @@ class JobManager:
         out["queued"] = job["id"] in self.job_queue.queued_ids()
         return out
 
+    @staticmethod
+    def _searchable_is_stale(job: dict) -> bool:
+        """True when a scanned job's searchable PDF predates the
+        compressed same-look fix (build 2026-12-08.6).
+
+        Such a file can be larger than the source with scrambled
+        selectable text, so it must never be offered as the
+        "same look, smaller" download; Resume regenerates it from
+        the finished OCR checkpoints.  Outputs from .6 onward are
+        current and are not forced to regenerate on later builds.
+        """
+        if (job.get("options") or {}).get(
+                "conversion_mode") != "telugu-text":
+            return False
+        build = str((job.get("report") or {}).get("build") or "")
+        match = re.match(r"(\d{4}-\d{2}-\d{2})\.(\d+)", build)
+        if not match:
+            return True
+        return (match.group(1), int(match.group(2))) < (
+            "2026-12-08", 6)
+
     def _file_sizes(self, job: dict) -> dict:
         """Input vs searchable-PDF sizes for scanned jobs.
 
         The comparison refers to the searchable same-look PDF only.
         There is no secondary plain-text PDF for scanned jobs, so a
-        stale plain PDF from an older build is never used here.
+        stale plain PDF from an older build is never used here.  For
+        a sample/partial-pages job the comparison base is the
+        processed share of the source, never the whole source --
+        comparing 5 sample pages with the full book would claim a
+        meaningless ~98% reduction.
         """
         job_dir = self.job_dir(job["id"])
         name = (job.get("options") or {}).get("output_name") or "telugu-book"
@@ -1015,17 +1054,68 @@ class JobManager:
         sizes = {key: (path.stat().st_size if path.is_file() else None)
                  for key, path in paths.items()}
         if telugu_text:
-            sizes["text_pdf_bytes"] = None
-            sizes["docx_bytes"] = None
+            # Optional outputs are reported for the size cards, but
+            # the reduction comparison below uses searchable only.
+            try:
+                selected = normalize_scanned_outputs(
+                    (job.get("options") or {}).get("scanned_outputs"))
+            except ValueError:
+                selected = normalize_scanned_outputs(None)
+            for key, output_key, filename in (
+                    ("text_pdf_bytes", "plain_pdf",
+                     f"{name}-plain-text.pdf"),
+                    ("docx_bytes", "docx", f"{name}.docx"),
+                    ("epub_bytes", "epub", f"{name}.epub"),
+                    ("page_images_bytes", "page_images",
+                     f"{name}-page-images.zip")):
+                path = job_dir / "output" / filename
+                sizes[key] = (path.stat().st_size
+                              if output_key in selected
+                              and path.is_file() else None)
         source = sizes["input_pdf_bytes"]
         searchable = sizes["searchable_scan_pdf_bytes"]
+        stale = bool(telugu_text and searchable is not None
+                     and self._searchable_is_stale(job))
+        sizes["searchable_stale"] = stale
+        report = job.get("report") or {}
+        processed = report.get("processed_page_count")
+        if not isinstance(processed, int):
+            pages_done = report.get("pages_processed")
+            processed = (len(pages_done)
+                         if isinstance(pages_done, list) else None)
+        total = report.get("total_pages")
+        if not isinstance(total, int):
+            total = None
+        options = job.get("options") or {}
+        partial = bool(
+            telugu_text
+            and not (processed and total and processed >= total)
+            and ((processed and total and processed < total)
+                 or options.get("sample")
+                 or str(options.get("pages") or "").strip()))
+        comparison = source
+        if partial:
+            comparison = (
+                round(source * processed / total)
+                if source and processed and total
+                and processed < total else None)
+        sizes["comparison_input_bytes"] = comparison
+        sizes["processed_pages"] = processed
+        sizes["total_pages"] = total
+        sizes["is_partial"] = partial
+        if stale:
+            # The on-disk file is the pre-fix output; do not present
+            # its size as the reduced-size result.
+            sizes["searchable_scan_pdf_bytes"] = None
+            searchable = None
         reduction = (
-            round((source - searchable) / source * 100, 1)
-            if source and searchable is not None else None)
+            round((comparison - searchable) / comparison * 100, 1)
+            if comparison and searchable is not None else None)
         sizes["searchable_size_reduction_percent"] = reduction
         sizes["saved_bytes"] = (
-            source - searchable
-            if source is not None and searchable is not None else None)
+            comparison - searchable
+            if comparison is not None and searchable is not None
+            else None)
         sizes["size_reduction_percent"] = reduction
         return sizes
 
@@ -1038,11 +1128,34 @@ class JobManager:
             # ONE primary download only, plus a small TXT.  No plain
             # text PDF (removed entirely), no Word, no duplicate
             # searchable-scan label, no report/source clutter.
-            candidates = [
-                ("Download searchable PDF (same look, smaller)",
-                 f"{name}-searchable-scan.pdf", True),
-                ("Telugu plain text (TXT)", f"{name}.txt", False),
-            ]
+            # A pre-fix searchable PDF (larger than source, scrambled
+            # text) is hidden until Resume regenerates it, so the
+            # primary button never downloads the old defective file.
+            # Selected outputs only (existing jobs default to
+            # searchable + TXT).  Plain-text PDF appears only when
+            # explicitly selected, clearly labelled optional.
+            try:
+                selected = normalize_scanned_outputs(
+                    (job.get("options") or {}).get("scanned_outputs"))
+            except ValueError:
+                selected = normalize_scanned_outputs(None)
+            all_candidates = {
+                "searchable": (
+                    "Download searchable PDF (same look, smaller)",
+                    f"{name}-searchable-scan.pdf", True),
+                "txt": ("Plain text (TXT)", f"{name}.txt", False),
+                "docx": ("Word document (DOCX, optional)",
+                         f"{name}.docx", False),
+                "epub": ("EPUB (optional)", f"{name}.epub", False),
+                "plain_pdf": (
+                    "Plain-text PDF (optional — reflowed text, "
+                    "not same look)", f"{name}-plain-text.pdf", False),
+                "page_images": ("Page images (ZIP, optional)",
+                                f"{name}-page-images.zip", False),
+            }
+            candidates = [all_candidates[key] for key in selected]
+            if self._searchable_is_stale(job):
+                candidates = candidates[1:]
         else:
             candidates = [
                 ("Telugu book (PDF)", f"{name}.pdf", True),
@@ -3646,6 +3759,38 @@ background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);fo
 #downloads a.primary-download{grid-column:1/-1;padding:22px 20px;font-size:19px;font-weight:850;border:2px solid var(--gold);background:linear-gradient(145deg,#fff8e6,#fff)}
 #downloads a.primary-download .dlicon{width:48px;height:48px;font-size:22px}
 #downloads a.small-download{padding:9px 13px;font-size:13px;box-shadow:none}
+.scan-hero{background:linear-gradient(135deg,var(--navy),#27408b 55%,var(--violet));color:#fff;border-radius:19px;padding:24px 24px 20px;margin-bottom:18px}
+.scan-hero h2{color:#fff;margin:0 0 7px;font-size:25px}.scan-hero p{color:#dbe4fb;margin:0;line-height:1.6}
+.scan-hero .scan-badges{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.scan-hero .scan-badges span{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:99px;padding:4px 12px;font-size:12.5px;font-weight:700}
+.dropzone{border:2px dashed var(--line2);border-radius:17px;padding:26px 18px;text-align:center;background:#fbfcff;cursor:pointer;transition:border-color .15s,background .15s}
+.dropzone:hover,.dropzone.dragover{border-color:var(--gold);background:#fff8e6}
+.dropzone .dz-title{font-size:17px;font-weight:850;color:var(--navy)}
+.dropzone .dz-sub{color:var(--muted);font-size:13px;margin-top:5px}
+.fileinfo{display:none;margin-top:11px;background:#f4f7ff;border:1px solid var(--line);border-radius:13px;padding:11px 14px;font-size:13.5px}
+.fileinfo.show{display:block}
+.scan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:13px;margin-top:6px}
+.scan-card{border:1.5px solid var(--line);border-radius:16px;padding:15px 16px;background:#fff}
+.scan-card h3{margin:0 0 9px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--blue)}
+.quality-cards{display:grid;gap:9px}
+.quality-card{display:flex;gap:10px;align-items:flex-start;border:1.5px solid var(--line);border-radius:13px;padding:11px 13px;cursor:pointer;background:#fff}
+.quality-card:has(input:checked){border-color:var(--gold);background:#fff8e6}
+.quality-card b{display:block;color:var(--navy)}.quality-card small{color:var(--muted);line-height:1.45}
+.output-list{display:grid;gap:8px}.output-list label.check{margin:0}
+.scan-progress{height:13px;background:#e8edf8;border-radius:99px;overflow:hidden;margin:10px 0 6px}
+.scan-progress i{display:block;height:100%;background:linear-gradient(90deg,var(--blue),var(--violet));border-radius:99px;transition:width .3s}
+.pagechips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;max-height:132px;overflow:auto}
+.pagechip{font-size:11.5px;font-weight:750;border-radius:99px;padding:3px 10px;background:#e2f4e9;color:var(--ok)}
+.pagechip.unreadable{background:#fde8e6;color:var(--bad)}
+.sizecards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:11px;margin-top:12px}
+.sizecard{border:1px solid var(--line);border-radius:14px;padding:12px 14px;background:#fbfcff}
+.sizecard b{display:block;font-size:19px;color:var(--navy)}.sizecard small{color:var(--muted)}
+.sizebar{height:9px;background:#e8edf8;border-radius:99px;margin-top:8px;overflow:hidden}
+.sizebar i{display:block;height:100%;background:linear-gradient(90deg,var(--gold2),var(--gold))}
+.previewbox{margin-top:12px;background:#fffdf4;border:1px solid #eadfae;border-radius:14px;padding:13px 15px;white-space:pre-wrap;line-height:1.65;font-size:14px;max-height:190px;overflow:auto}
+.recent-scan{display:grid;gap:9px;margin-top:10px}
+.recent-scan .recent-row{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:13px;padding:10px 13px;background:#fff;flex-wrap:wrap}
+.recent-scan .recent-row b{color:var(--navy)}
 .scanned-download{margin-top:12px}
 .scanned-download a.primary-download{display:flex;align-items:center;gap:12px;padding:18px;font-size:18px;font-weight:850;color:var(--navy);text-decoration:none;background:linear-gradient(145deg,#fff8e6,#fff);border:2px solid var(--gold);border-radius:15px}
 .scanned-download .dlsize{margin-left:auto;color:var(--muted);font-size:13px;font-weight:700;white-space:nowrap}
@@ -3845,23 +3990,68 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </section>
 <section class="view narrow" id="view-scanned" data-view="scanned" hidden>
  <div class="card">
-  <h2>Scanned PDF → Text PDF</h2>
-  <p class="muted">Convert a scanned Telugu PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with Telugu text you can select and copy in reading order. Plain OCR only — no translation, no model, no images, nothing else.</p>
+  <div class="scan-hero">
+   <h2>Scanned PDF → Text PDF</h2>
+   <p>Turn a scanned PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with text you can select and copy in reading order.</p>
+   <div class="scan-badges"><span>Same look</span><span>Smaller file</span><span>Selectable text</span><span>Plain OCR only — no translation</span></div>
+  </div>
   <div id="teluguOcrSetupHint" class="setupbanner" role="status">Checking Telugu OCR (tesseract tel)…</div>
-  <label>Scanned PDF from this computer</label>
-  <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf">
+  <div class="dropzone" id="scannedDropzone" role="button" tabindex="0" aria-label="Choose or drop a scanned PDF">
+   <div class="dz-title">Drop your scanned PDF here</div>
+   <div class="dz-sub">or click to choose a file from this computer · large books are fine</div>
+   <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf" hidden>
+  </div>
+  <div class="fileinfo" id="scannedFileInfo" role="status"></div>
   <label>Or PDF link</label>
   <input id="scannedPdfUrl" placeholder="Direct PDF link or archive.org book link">
   <p class="helptext">Choose a file <b>or</b> paste a link — not both.</p>
-  <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, or leave blank for the full PDF.</p><input id="scannedPages" placeholder="1-5 sample · blank = full PDF"></div></div>
-  <label class="check"><input id="scannedSample" type="checkbox"> <b>Sample first</b> — convert pages 1–5 and check the text before the full PDF.</label>
-  <label>Output quality / size</label>
-  <select id="scannedQuality"><option value="balanced" selected>Balanced (recommended) — same look, aims smaller than source</option><option value="smaller">Smaller file — stronger compression, slightly softer pages</option><option value="best">Best quality — sharpest pages, may not be smaller</option></select>
+  <div class="scan-grid">
+   <div class="scan-card"><h3>Pages</h3>
+    <label>Page range</label><input id="scannedPages" placeholder="1-5 sample · blank = full PDF">
+    <p class="helptext">Examples: <b>1-5</b>, <b>1-5,10-12</b>, or blank for the full PDF.</p>
+    <label class="check"><input id="scannedSample" type="checkbox"> <b>Sample first</b> — pages 1–5, check text, then run full.</label>
+   </div>
+   <div class="scan-card"><h3>OCR language</h3>
+    <label>Scanned text language</label>
+    <select id="scannedOcrLanguage">
+     <option value="telugu" selected>Telugu (default)</option>
+     <option value="telugu-english">Telugu + English</option>
+     <option value="english">English</option>
+     <option value="hindi">Hindi (Devanagari)</option>
+     <option value="sanskrit">Sanskrit (Devanagari)</option>
+    </select>
+    <label class="check"><input id="scannedCorrection" type="checkbox"> <b>Local-LLM OCR correction</b> (optional, slower)</label>
+    <div id="scannedCorrectionModelWrap" hidden>
+     <label>Correction model</label>
+     <select id="scannedCorrectionModel" data-model-role="correction_model" data-blank="Choose a model"></select>
+     <p class="helptext">Proofreads OCR only — no translation. Off = raw OCR, no model needed.</p>
+    </div>
+   </div>
+  </div>
+  <div class="scan-card" style="margin-top:13px"><h3>Output quality / size</h3>
+   <div class="quality-cards" role="radiogroup" aria-label="Output quality">
+    <label class="quality-card"><input type="radio" name="scannedQuality" value="smaller"><span><b>Smaller file</b><small>Strongest compression · slightly softer pages · best when size matters most</small></span></label>
+    <label class="quality-card"><input type="radio" name="scannedQuality" value="balanced" checked><span><b>Balanced (recommended)</b><small>Same look, aims smaller than source · clear readable pages</small></span></label>
+    <label class="quality-card"><input type="radio" name="scannedQuality" value="best"><span><b>Best quality</b><small>Sharpest pages · may not be smaller than source</small></span></label>
+   </div>
+  </div>
+  <div class="scan-card" style="margin-top:13px"><h3>Outputs</h3>
+   <div class="output-list">
+    <label class="check"><input type="checkbox" id="outSearchable" checked disabled> <b>Searchable PDF (same look, smaller)</b> — always included, the main download</label>
+    <label class="check"><input type="checkbox" id="outTxt" checked> Plain text (TXT)</label>
+    <label class="check"><input type="checkbox" id="outDocx"> Word document (DOCX, optional)</label>
+    <label class="check"><input type="checkbox" id="outEpub"> EPUB (optional)</label>
+    <label class="check"><input type="checkbox" id="outPlainPdf"> Plain-text PDF (optional — reflowed text, <b>not</b> same look)</label>
+    <label class="check"><input type="checkbox" id="outPageImages"> Page images (ZIP, optional)</label>
+   </div>
+  </div>
   <div class="field-error" id="scannedError" role="alert"></div>
-  <button id="startScanned" style="width:100%">▶ Start conversion</button>
+  <button id="startScanned" style="width:100%;margin-top:14px">▶ Start conversion</button>
   <div id="scannedUploadProgress" class="muted" style="margin-top:8px"></div>
   <div id="scannedStatus" class="summarybox" style="margin-top:14px">No conversion selected yet. Finished pages are checkpointed — you can stop and Resume from My Books.</div>
   <div class="row"><button type="button" class="secondary" onclick="showView('log')">View progress / log</button><button type="button" class="secondary" onclick="showView('downloads')">Downloads</button></div>
+  <h3 style="margin:20px 0 4px;color:var(--navy)">Recent conversions</h3>
+  <div class="recent-scan" id="scannedRecent"><span class="muted">No scanned conversions yet.</span></div>
  </div>
 </section>
 <section class="view" id="view-jobs" data-view="jobs" hidden>
@@ -4046,7 +4236,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
-  <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. Downloads give one primary <b>Download searchable PDF (same look, smaller)</b> (with source → output sizes), plus a small TXT. There is no secondary plain PDF or Word file. If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
+  <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
   <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
@@ -4092,13 +4282,13 @@ $('scrim').onclick=()=>document.body.classList.remove('nav-open');
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),3400)}
 function plainStatus(j){if(!j)return'No book selected';const p=Math.round(j.progress||0);
 if(['running','queued','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage||'processing'}`;
-if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?'Finished ✓ — searchable PDF is ready below':'Finished ✓ — your Telugu book is ready';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?((j.file_sizes||{}).searchable_stale?'Finished — Resume to regenerate the smaller searchable PDF':'Finished ✓ — searchable PDF is ready below'):'Finished ✓ — your Telugu book is ready';
 if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`;
 if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
 return `${j.status} · ${p}%`}
 function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
 if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
-if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?'<b>What next:</b> download the searchable PDF (same look, smaller).':'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?((j.file_sizes||{}).searchable_stale?'<b>What next:</b> tap Resume to regenerate the searchable PDF (same look, smaller); the old larger PDF is hidden.':'<b>What next:</b> download the searchable PDF (same look, smaller).'):'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
 if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
 if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
 return'<b>What next:</b> open My Books and tap Resume.'}
@@ -4149,7 +4339,7 @@ let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=nul
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -4282,13 +4472,20 @@ if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===s
 window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
 function isScannedJob(j){return !!j&&(j.options||{}).conversion_mode==='telugu-text'}
-function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';return `Scanned PDF ${fmtSize(fs.input_pdf_bytes)} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
+function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;if(pct==null)return `Searchable PDF (same look) ${fmtSize(primary)} — sample/partial pages, so no % against the full scanned PDF`;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';const base=fs.is_partial&&fs.comparison_input_bytes?`Scanned share for ${fs.processed_pages}/${fs.total_pages} pages ~${fmtSize(fs.comparison_input_bytes)}`:`Scanned PDF ${fmtSize(fs.input_pdf_bytes)}`;return `${base} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
 window.resumeScannedJob=async id=>{selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating the searchable PDF; finished OCR is reused');await selectJob(id);showView('scanned')};
-function scannedDownloadHtml(j){const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const txt=(j.downloads||[]).find(d=>/\.txt$/i.test(d.name));const txtHtml=txt?`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(txt.name)}">↓ Telugu plain text (TXT) (${fmtSize(txt.size)})</a>`:'';
-if(primary){const text=sizeCompareText(j);return `<div class="scanned-download"><a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download searchable PDF (same look, smaller)${text?`<br><small>${esc(text)} — text is selectable/copyable</small>`:''}</span><span class="dlsize">${fmtSize(primary.size)}</span></a>${txtHtml}</div>`}
-if(['running','queued','downloading'].includes(j.status))return `<div class="scanned-download"><span class="muted">Converting… the searchable PDF will appear here when ready.</span>${txtHtml?'<br>'+txtHtml:''}</div>`;
-return `<div class="download-error" role="alert"><b>Searchable PDF is missing.</b> It could not be built or has not been generated yet — there is no secondary plain PDF. Resume this job to regenerate the searchable PDF; finished OCR checkpoints are reused.<br><button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>${txtHtml?'<br>'+txtHtml:''}</div>`}
-function renderSizeCompare(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned){st.innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.status)} · ${Math.round(j.progress||0)}%<br>${esc(j.detail||'')}${scannedDownloadHtml(j)}`}}
+function scannedDownloadHtml(j){const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const others=(j.downloads||[]).filter(d=>d!==primary);const othersHtml=others.length?'<div>'+others.map(d=>`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">↓ ${esc(d.label)} (${fmtSize(d.size)})</a>`).join(' · ')+'</div>':'';
+if(primary){const text=sizeCompareText(j);return `<div class="scanned-download"><a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download searchable PDF (same look, smaller)${text?`<br><small>${esc(text)} — text is selectable/copyable</small>`:''}</span><span class="dlsize">${fmtSize(primary.size)}</span></a>${othersHtml}</div>`}
+if(['running','queued','downloading'].includes(j.status))return `<div class="scanned-download"><span class="muted">Converting… the searchable PDF will appear here when ready.</span>${othersHtml}</div>`;
+return `<div class="download-error" role="alert"><b>${(j.file_sizes||{}).searchable_stale?'Old searchable PDF hidden.':'Searchable PDF is missing.'}</b> ${(j.file_sizes||{}).searchable_stale?'It was built before the smaller same-look fix, so it is not offered for download.':'It could not be built or has not been generated yet.'} Resume this job to regenerate the searchable PDF; finished OCR checkpoints are reused.<br><button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>${othersHtml}</div>`}
+function scannedStatusHtml(j){const pct=Math.round(j.progress||0);const r=j.report||{};const fs=j.file_sizes||{};
+let html=`<b>${esc(j.title)}</b> · ${esc(j.status)} · ${pct}%<div class="scan-progress"><i style="width:${pct}%"></i></div>${esc(j.detail||'')}`;
+const pages=r.page_status||[];if(pages.length)html+=`<div class="pagechips">${pages.map(pg=>`<span class="pagechip ${pg.status==='unreadable'?'unreadable':''}">p${pg.page} ${pg.status==='unreadable'?'unreadable':'✓'}</span>`).join('')}</div>`;
+if(fs.input_pdf_bytes&&fs.searchable_scan_pdf_bytes){const base=fs.comparison_input_bytes||fs.input_pdf_bytes;const w=Math.max(3,Math.min(100,Math.round(fs.searchable_scan_pdf_bytes/base*100)));html+=`<div class="sizecards"><div class="sizecard"><small>Scanned PDF${fs.is_partial?' (processed share)':''}</small><b>${fmtSize(base)}</b><div class="sizebar"><i style="width:100%"></i></div></div><div class="sizecard"><small>Searchable PDF (same look)</small><b>${fmtSize(fs.searchable_scan_pdf_bytes)}</b><div class="sizebar"><i style="width:${w}%"></i></div><small>${esc(sizeCompareText(j))}</small></div></div>`}
+if(r.preview_text)html+=`<div class="previewbox"><b>First page text preview</b>\n${esc(r.preview_text)}</div>`;
+return html+scannedDownloadHtml(j)}
+function renderScannedRecent(){const box=$('scannedRecent');if(!box)return;const list=(jobs||[]).filter(isScannedJob).slice(0,6);box.innerHTML=list.length?list.map(j=>{const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));return `<div class="recent-row"><span><b>${esc(j.title)}</b><br><small class="muted">${esc(j.status)} · ${Math.round(j.progress||0)}%${sizeCompareText(j)?' · '+esc(sizeCompareText(j)):''}</small></span><span style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">${primary?`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}">↓ Searchable PDF</a>`:''}<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('scanned')">Open</button></span></div>`}).join(''):'<span class="muted">No scanned conversions yet.</span>'}
+function renderSizeCompare(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned)st.innerHTML=scannedStatusHtml(j);renderScannedRecent()}
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
@@ -4299,7 +4496,7 @@ const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?(r.source_type==='youtube'?`YouTube ${(r.youtube&&r.youtube.videos||[]).length} video(s) · transcript: ${esc(r.youtube?r.youtube.transcript_source||'audio':'audio')} · language ${esc(r.source_language||'')} · `:`Pages ${esc((r.pages_processed||[]).join(', '))} ·`)+` Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
 renderSizeCompare(j);
-const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'One download: the searchable PDF that looks like the original scan, compressed smaller, with selectable Telugu text.':'Telugu PDF, Word document, report and source files appear here when available.';
+const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'Main download: the searchable PDF that looks like the original scan, compressed smaller, with selectable text. Optional outputs you selected are below it.':'Telugu PDF, Word document, report and source files appear here when available.';
 $('downloads').innerHTML=scannedJob?scannedDownloadHtml(j):((j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>');
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
@@ -4365,16 +4562,28 @@ xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 xhr.onload=async()=>{const d=JSON.parse(xhr.responseText);$('process').disabled=false;
 if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Upload complete.';
 await loadJobs(d.job.id);toast('Upload complete — book started');showView('log')};xhr.onerror=()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book';alert('Upload failed')};xhr.send(fd)};
+const scannedDz=$('scannedDropzone'),scannedFile=$('scannedPdfFile');
+async function scannedFileInfo(file){const box=$('scannedFileInfo');if(!file){box.className='fileinfo';box.innerHTML='';return}let pages='';try{const buf=await file.slice(0,Math.min(file.size,8000000)).arrayBuffer();const txt=new TextDecoder('latin1').decode(buf);const counts=[...txt.matchAll(/\/Count\s+(\d+)/g)].map(m=>+m[1]);if(counts.length)pages=' · ~'+Math.max(...counts)+' pages'}catch(e){}box.className='fileinfo show';box.innerHTML=`<b>${esc(file.name)}</b> · ${fmtSize(file.size)}${pages}`}
+scannedDz.onclick=()=>scannedFile.click();scannedDz.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();scannedFile.click()}};
+scannedFile.onchange=()=>scannedFileInfo(scannedFile.files[0]);
+['dragenter','dragover'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.add('dragover')}));
+['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));
+scannedDz.addEventListener('drop',e=>{const file=e.dataTransfer.files&&e.dataTransfer.files[0];if(!file)return;if(!/\.pdf$/i.test(file.name)&&file.type!=='application/pdf'){alert('Please drop a PDF file.');return}try{const dt=new DataTransfer();dt.items.add(file);scannedFile.files=dt.files}catch(err){}scannedFileInfo(file)});
+$('scannedCorrection').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!$('scannedCorrection').checked};
 $('startScanned').onclick=()=>{const file=$('scannedPdfFile').files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
 const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
 if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
 if(!file&&!url)return fail('Choose a scanned PDF file, or paste a PDF link.');
 if(pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(pages))return fail('Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full PDF.');
-const options={conversion_mode:'telugu-text',scanned_pdf_quality:$('scannedQuality').value,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:false,images:false,include_glossary:false,model:'',quality_model:'',review_model:'',vision_model:'',correction_model:''};
+const correction=$('scannedCorrection').checked;const correctionModel=correction?$('scannedCorrectionModel').value:'';
+if(correction&&!correctionModel)return fail('Choose a correction model, or untick Local-LLM OCR correction.');
+const outputs=['searchable'];if($('outTxt').checked)outputs.push('txt');if($('outDocx').checked)outputs.push('docx');if($('outEpub').checked)outputs.push('epub');if($('outPlainPdf').checked)outputs.push('plain_pdf');if($('outPageImages').checked)outputs.push('page_images');
+const quality=document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced';
+const options={conversion_mode:'telugu-text',scanned_pdf_quality:quality,scanned_ocr_language:$('scannedOcrLanguage').value,scanned_outputs:outputs,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:correction,images:false,include_glossary:false,model:correctionModel,quality_model:'',review_model:'',vision_model:'',correction_model:correctionModel};
 const btn=$('startScanned');btn.disabled=true;btn.textContent='Starting…';
 const done=async job=>{await loadJobs(job.id);toast('Conversion started — watch progress here');showView('scanned')};
 if(url){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,source_type:'url',url})}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error);await done(d.job)}).catch(e=>alert(e.message)).finally(()=>{btn.disabled=false;btn.textContent='▶ Start conversion'});return}
-const fd=new FormData();fd.append('pdf',file);Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
+const fd=new FormData();fd.append('pdf',file);Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':Array.isArray(v)?v.join(','):v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('scannedUploadProgress').textContent=`Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
 xhr.onload=async()=>{btn.disabled=false;btn.textContent='▶ Start conversion';let d;try{d=JSON.parse(xhr.responseText)}catch(e){alert('Upload failed');return}if(xhr.status>=300){alert(d.error);return}$('scannedUploadProgress').textContent='Upload complete.';await done(d.job)};

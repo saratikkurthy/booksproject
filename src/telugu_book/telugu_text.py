@@ -32,6 +32,22 @@ def telugu_letter_count(text: str) -> int:
     return len(_TELUGU_RE.findall(text or ""))
 
 
+_SCRIPT_RES = {
+    "telugu": _TELUGU_RE,
+    "telugu-english": re.compile(r"[\u0c00-\u0c7fA-Za-z]"),
+    "english": re.compile(r"[A-Za-z]"),
+    "hindi": re.compile(r"[\u0900-\u097f]"),
+    "sanskrit": re.compile(r"[\u0900-\u097f]"),
+}
+
+
+def script_letter_count(text: str, language: str = "telugu") -> int:
+    """Letters in the OCR language's script (readability gate)."""
+    pattern = _SCRIPT_RES.get((language or "telugu").strip().lower(),
+                              _TELUGU_RE)
+    return len(pattern.findall(text or ""))
+
+
 def clean_ocr_text(text: str) -> str:
     """Deterministic cleanup only: no rewriting, no invented words."""
     text = (text or "").replace("\ufffd", "").replace("\x00", "")
@@ -72,7 +88,7 @@ def _is_heading(line: str) -> bool:
     return letters >= 3 and len(text) <= 45
 
 
-def split_blocks(page_text: str) -> list[dict]:
+def split_blocks(page_text: str, language: str = "telugu") -> list[dict]:
     """OCR page text -> [{kind: heading|paragraph|unreadable, text}].
 
     Blank lines separate paragraphs.  Wrapped prose lines are joined;
@@ -80,7 +96,7 @@ def split_blocks(page_text: str) -> list[dict]:
     line breaks.  A short first line of a block is kept as a heading.
     """
     text = clean_ocr_text(page_text)
-    if not text or telugu_letter_count(text) < 3:
+    if not text or script_letter_count(text, language) < 3:
         return [{"kind": "unreadable", "text": UNREADABLE_PAGE}]
     blocks: list[dict] = []
     for chunk in re.split(r"\n\s*\n", text):
@@ -105,11 +121,12 @@ def split_blocks(page_text: str) -> list[dict]:
     return blocks or [{"kind": "unreadable", "text": UNREADABLE_PAGE}]
 
 
-def plain_text(pages: list[tuple[int, str]]) -> str:
+def plain_text(pages: list[tuple[int, str]],
+               language: str = "telugu") -> str:
     """TXT download: page markers + blocks in source page order."""
     parts = []
     for page_no, text in pages:
-        blocks = split_blocks(text)
+        blocks = split_blocks(text, language)
         body = "\n\n".join(block["text"] for block in blocks)
         parts.append(f"--- page {page_no} ---\n{body}")
     return "\n\n".join(parts) + "\n"
@@ -118,7 +135,8 @@ def plain_text(pages: list[tuple[int, str]]) -> str:
 def build_text_docx(pages: list[tuple[int, str]], output_path: Path,
                     title: str, subtitle: str = "",
                     source_note: str = "",
-                    telugu_font: str = "Noto Serif Telugu") -> Path:
+                    telugu_font: str = "Noto Serif Telugu",
+                    language: str = "telugu") -> Path:
     """A4 DOCX with selectable Telugu text, one source page per page.
 
     DOCX-first (then LibreOffice -> PDF) so Telugu conjunct shaping is
@@ -189,7 +207,7 @@ def build_text_docx(pages: list[tuple[int, str]], output_path: Path,
         heading.paragraph_format.space_after = Pt(10)
         _set_run(heading.add_run(f"పేజీ {telugu_number(page_no)}"),
                  telugu_font, 13, bold=True, color="6B3410")
-        for block in split_blocks(text):
+        for block in split_blocks(text, language):
             if block["kind"] == "heading":
                 h = doc.add_heading(level=1)
                 _set_run(h.add_run(block["text"]), telugu_font, 16,
@@ -246,7 +264,7 @@ def _fallback_lines(text: str, width: float, height: float) -> list[dict]:
     """
     raw = [line.strip() for line in clean_ocr_text(text).splitlines()
            if line.strip()]
-    if not raw or telugu_letter_count(text) < 3:
+    if not raw or len(re.findall(r"[^\W\d_]", text, re.UNICODE)) < 3:
         return []
     margin_x, top, bottom = width * 0.08, height * 0.06, height * 0.94
     slot = (bottom - top) / max(1, len(raw))

@@ -23,6 +23,45 @@ DEFAULT_OCR_LANGS = {
     "english": "eng",
 }
 
+# Scanned PDF -> Text PDF page: OCR language choices (label -> the
+# Tesseract language pack string).  Telugu is the default.
+SCANNED_OCR_LANGUAGES = {
+    "telugu": "tel",
+    "english": "eng",
+    "hindi": "hin",
+    "sanskrit": "san+hin",
+    "telugu-english": "tel+eng",
+}
+# Selectable scanned-conversion outputs.  "searchable" (same look,
+# smaller) is always generated and is the one primary download; the
+# rest are opt-in.  Plain-text PDF is deliberately NOT a default: it
+# reflows the text and loses the original look.
+SCANNED_OUTPUTS = ("searchable", "txt", "docx", "epub", "plain_pdf",
+                   "page_images")
+DEFAULT_SCANNED_OUTPUTS = ("searchable", "txt")
+
+
+def normalize_scanned_outputs(value) -> tuple[str, ...]:
+    """Normalise scanned output selection (list/tuple/comma string).
+
+    Searchable PDF is always included first; unknown names raise.
+    """
+    if value is None:
+        items = list(DEFAULT_SCANNED_OUTPUTS)
+    elif isinstance(value, str):
+        items = [part.strip().lower() for part in value.split(",")
+                 if part.strip()]
+    else:
+        items = [str(part).strip().lower() for part in value
+                 if str(part).strip()]
+    unknown = [item for item in items if item not in SCANNED_OUTPUTS]
+    if unknown:
+        raise ValueError(
+            "Scanned outputs must be chosen from: "
+            + ", ".join(SCANNED_OUTPUTS))
+    chosen = {"searchable", *items}
+    return tuple(name for name in SCANNED_OUTPUTS if name in chosen)
+
 # Image presets shown in the Web UI.  The model id is stored in the
 # existing image_model job option; a custom Hugging Face/local model id
 # can still be entered in the UI.  Download sizes are first-use,
@@ -129,6 +168,12 @@ class Config:
     # Searchable (same-look) PDF image quality for telugu-text mode:
     # balanced (default, aims smaller than source) | smaller | best.
     scanned_pdf_quality: str = "balanced"
+    # OCR language for the scanned conversion page (see
+    # SCANNED_OCR_LANGUAGES); drives ocr_langs in telugu-text mode.
+    scanned_ocr_language: str = "telugu"
+    # Outputs to generate for a scanned conversion; searchable is
+    # always included (see normalize_scanned_outputs).
+    scanned_outputs: tuple[str, ...] = DEFAULT_SCANNED_OUTPUTS
 
     ocr: bool = True
     # Ignore a digital text layer and OCR the rendered page instead.
@@ -227,10 +272,20 @@ class Config:
     def __post_init__(self) -> None:
         self.conversion_mode = (self.conversion_mode or "book").strip().lower()
         if self.conversion_mode == "telugu-text":
-            # Plain Telugu OCR conversion: never verse/translation mode.
+            # Plain scanned OCR conversion: never verse/translation.
             self.source_language = "telugu"
             self.images = False
             self.include_glossary = False
+            self.scanned_ocr_language = (
+                self.scanned_ocr_language or "telugu").strip().lower()
+            if self.scanned_ocr_language in SCANNED_OCR_LANGUAGES:
+                self.ocr_langs = SCANNED_OCR_LANGUAGES[
+                    self.scanned_ocr_language]
+            try:
+                self.scanned_outputs = normalize_scanned_outputs(
+                    self.scanned_outputs)
+            except ValueError:
+                pass  # validate() reports it with a clear message
         self.generation_mode = (self.generation_mode or "single").strip().lower()
         self.review_mode = (self.review_mode or "flagged").strip().lower()
         if not self.quality_review:
@@ -299,6 +354,14 @@ class Config:
         if self.scanned_pdf_quality not in {"balanced", "smaller", "best"}:
             raise ValueError(
                 "Scanned PDF quality must be balanced, smaller or best")
+        self.scanned_ocr_language = (
+            self.scanned_ocr_language or "telugu").strip().lower()
+        if self.scanned_ocr_language not in SCANNED_OCR_LANGUAGES:
+            raise ValueError(
+                "Scanned OCR language must be one of: "
+                + ", ".join(SCANNED_OCR_LANGUAGES))
+        self.scanned_outputs = normalize_scanned_outputs(
+            self.scanned_outputs)
         if self.is_telugu_text:
             if self.is_website or self.is_youtube:
                 raise ValueError(
@@ -307,6 +370,8 @@ class Config:
             self.source_language = "telugu"
             self.images = False
             self.include_glossary = False
+            self.ocr_langs = SCANNED_OCR_LANGUAGES[
+                self.scanned_ocr_language]
         # Re-normalize in case a caller mutated the field after creation.
         self.generation_mode = (self.generation_mode or "single").strip().lower()
         self.review_mode = (self.review_mode or "flagged").strip().lower()
