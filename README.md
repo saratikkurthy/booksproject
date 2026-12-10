@@ -855,3 +855,88 @@ print options, not a press-ready CMYK conversion.
   replace cover/scene with your own PNG/JPEG/WebP image.
 
 Viewer can read/proof/analyse/export; edits need editor code.
+
+### Book Studio pack 3 — analysis, separation & study aids
+
+Book Studio gains ten further tabs for a processed book. They work over
+the book's existing checkpoints/fields, fully locally, and are
+**read-only reports/plans** — with one exception: the separation
+override editor (below) is a mutating action and needs the editor
+code. A viewer can open and read every pack-3 tab but cannot save a
+separation override; this Mac (localhost) is admin, as elsewhere.
+Nothing in pack 3 silently rewrites, regenerates, deletes or
+reclassifies book content: repairs, rebuilds and regeneration still go
+through the existing Review / Resume / quality re-run / Regenerate
+flows, where checkpoints are reused as documented above.
+
+- **Confidence & repair** — a per-field confidence view (source verse,
+  pratipadartha, tatparyam, vivaranam, bhavam; original/translation for
+  prose) built from mechanical signals such as completeness,
+  placeholders, script checks, length ratios, existing quality flags
+  and OCR confidence where the engine recorded it, plus an
+  **auto-repair plan**: the suggested fixes in order (for example
+  re-OCR or correct a damaged source, regenerate one flagged field,
+  send a verse to human review). The plan is advice only; it does not
+  run repairs by itself.
+- **OCR compare** — compares the OCR/text outputs available for the
+  book (for example raw OCR, corrected text, a digital text layer, or
+  vision OCR where present): agreement/differences, script and
+  character counts, and confidence where an engine provides it, so a
+  weak engine or page stands out before a long run.
+- **Separation** — shows how blocks were separated into
+  verse/prose versus **commentary, footnotes and speaker headings**,
+  so commentary is not mistaken for a verse and a speaker line is not
+  counted as one. The **separation override editor** lets an editor
+  correct a block's class; viewer access stays read-only.
+- **Summaries & quiz** — summaries at more than one level (shorter and
+  fuller condensations drawn from the existing tatparyam / vivaranam /
+  bhavam or prose translation) and a **study quiz** generated from the
+  book's own fields for revision.
+- **Transliteration** — **IAST** transliteration of the
+  Devanagari/Telugu-lipi verse with a plain **pronunciation** reading
+  aid, for readers who do not read either script.
+- **Concordance** — word/term occurrences across the book's fields
+  with verse/paragraph references and counts, to find every place a
+  name or term appears.
+- **Duplicates** — exact and near-duplicate verses/paragraphs grouped
+  together, which can reveal double-scanned pages or repeated
+  segmentation — or a genuine refrain.
+- **Readability** — a readability report (sentence/word length, long
+  sentences, script mixing) per chapter/book, to spot passages that
+  read unusually hard.
+- **Tables & figures** — a report of detected tables, figures,
+  captions and image placements, including items that look like they
+  are missing a caption or were not carried into the book.
+- **Audio sync** — an **audio sync manifest** mapping
+  chapters/verses/paragraphs to narration audio with timings, plus a
+  **pronunciation glossary** (term, IAST, pronunciation) to help a
+  narrator or local text-to-speech say names and terms consistently.
+
+**Honest limits — heuristics and estimates, not proof.** Field
+confidence is a heuristic score, not a probability that a meaning is
+correct: a fluent, well-formed but wrong tatparyam can score well, and
+only the sample-first check and human review judge meaning. The
+auto-repair plan suggests; it does not verify that a repair worked.
+OCR agreement does not prove either engine read the page correctly,
+and some engines (vision OCR, a digital text layer) provide no word
+confidence to compare. Separation is pattern-based (numbering, speaker
+and footnote markers, position), so commentary quoting a verse, an
+unmarked footnote or an unusual speaker heading can be misclassified —
+that is what the override editor is for. Summary levels condense
+existing fields, so an error in tatparyam/vivaranam/bhavam carries
+into the summary and into quiz questions/answers; treat the quiz as a
+study aid and check answers against the verse. IAST is table-based and
+pronunciation is approximate: sandhi, stress, anusvara realisation and
+regional variation are not fully captured. The concordance tokenises
+heuristically, so sandhi, compounds and inflected forms appear as
+separate entries while identical spellings with different meanings
+merge into one. Duplicate detection uses a similarity threshold —
+repeated refrains and parallel verses in scripture are legitimately
+similar, so nothing is deleted automatically. Readability figures are
+relative estimates, not a validated Telugu reading-grade level.
+Table/figure detection is heuristic: a scanned table can be missed
+and formatted prose can be mistaken for one; the report is not a
+guarantee that table contents were extracted. Audio-sync timings are
+estimates unless real narration timestamps exist, the manifest does
+not itself create or word-align audio, and glossary pronunciations
+inherit the transliteration limits above.

@@ -58,7 +58,7 @@ class BookStudioUiTests(unittest.TestCase):
                          "payload": payload or {}}, role=role)
 
     def test_build_and_ui(self):
-        self.assertEqual(APP_BUILD, "2026-12-09.6-book-studio-2")
+        self.assertEqual(APP_BUILD, "2026-12-09.7-book-studio-3")
         for text in ('data-nav="studio"', 'id="view-studio"',
                      "Book Studio — creation", "Preflight &amp; sample",
                      "Segmentation editor", "OCR correction", "Model A/B",

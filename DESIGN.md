@@ -250,3 +250,90 @@ pratipadartha, introduction or images; unreadable pages marked.
 
 
 Scanned-book selection: the Scanned PDF page starts with an **Already scanned books** library — searchable/filterable/sortable cards with first-page thumbnails, date/pages/size/status, one-click Select/Open, Download searchable PDF, Resume and Edit text; the last selected scanned book is remembered.
+
+## Book Studio pack 3 — analysis, separation & study aids
+
+Pack 3 adds ten Book Studio tabs — **Confidence & repair**,
+**OCR compare**, **Separation**, **Summaries & quiz**,
+**Transliteration**, **Concordance**, **Duplicates**, **Readability**,
+**Tables & figures** and **Audio sync** — implemented in `studio3.py`
+and dispatched from `web.py` through the studio action endpoint
+(`confidence`, `repair_plan`, `ocr_compare`, `separation`,
+`separation_override`, `summaries`, `study_questions`,
+`transliteration`, `concordance`, `duplicates`, `readability`,
+`tables_figures`, `audio_manifest`, `pronunciation_glossary`).
+
+Design rules, consistent with the rest of Book Studio:
+
+- **Read-only over checkpoints.** Pack-3 reports are computed from the
+  job's existing checkpoints/fields (raw and corrected OCR, segmented
+  units, generated fields, quality flags, images/audio metadata).
+  They never rewrite a checkpoint, regenerate a field, delete a
+  duplicate or reclassify a block as a side effect of being viewed.
+  Acting on a report uses the existing flows: Review edits, Resume /
+  Process more pages, the selective quality re-run, Regenerate
+  bhavam/images, and the segmentation editor — so fingerprint/resume
+  semantics are unchanged.
+- **One mutating action.** The separation override editor
+  (`separation_override`, correcting a block's
+  verse/prose/commentary/footnote/speaker class) is the only pack-3
+  write; it is saved as a studio override rather than overwriting
+  source checkpoints. Roles are enforced server-side: the viewer role
+  is read-only across all pack-3 tabs and cannot save an override,
+  the editor code can, and localhost is admin.
+- **Fully local, no new dependency on a model call.** Confidence,
+  OCR comparison, separation, summary levels, study questions, IAST
+  transliteration/pronunciation, concordance, duplicate grouping,
+  readability, table/figure reporting, the audio sync manifest and
+  the pronunciation glossary are derived locally from data already in
+  the job; no cloud service and no API key is involved, and viewing a
+  tab does not start a heavy job.
+
+What each piece is — and is not:
+
+- **Field confidence / auto-repair plan:** a heuristic score per field
+  from mechanical signals (completeness, placeholders, script and
+  length checks, quality flags, recorded OCR confidence) and an
+  ordered list of suggested repairs. It is an estimate for triage,
+  not a probability of correctness: well-formed wrong meanings score
+  well, and the plan neither executes nor verifies a repair.
+- **OCR engine compare:** agreement/difference, script/character
+  counts and confidence across the text outputs a job actually has
+  (raw OCR, corrected text, digital layer, vision OCR where present).
+  Agreement is not correctness, and engines without word confidence
+  (vision OCR, digital text) cannot be confidence-compared.
+- **Commentary/footnote/speaker separation:** pattern-based
+  classification (verse numbering, speaker/footnote markers, block
+  position/shape). Commentary quoting a verse, unmarked footnotes and
+  unusual headings can be misclassified; the editor override exists
+  precisely because the heuristic is fallible, and an override does
+  not silently rewrite the underlying checkpoints.
+- **Summary levels / study quiz:** condensations and questions derived
+  from existing tatparyam/vivaranam/bhavam or prose fields, not a new
+  authoritative translation. Errors in those fields propagate, and
+  quiz items can be trivial or repetitive; they are a study aid.
+- **Transliteration (IAST/pronunciation):** deterministic table-based
+  IAST with an approximate pronunciation aid. Sandhi, stress,
+  anusvara realisation and regional variation are not modelled, so
+  pronunciation is a reading hint, not a phonetic transcription.
+- **Concordance:** heuristic tokenisation with verse/paragraph
+  references. Sandhi, compounds and inflections split into separate
+  entries; homographs merge. Counts are occurrence counts of surface
+  forms, not of lemmas or senses.
+- **Duplicate verses:** exact/near-duplicate grouping by text
+  similarity above a threshold. Legitimate refrains and parallel
+  verses look like duplicates; grouping is a report, never an
+  automatic deletion or merge.
+- **Readability:** sentence/word-length and script-mixing statistics.
+  There is no validated Telugu grade-level model behind it, so values
+  are relative estimates for comparing passages, not reading levels.
+- **Table/figure report:** heuristic detection from layout/text
+  markers and image/caption checkpoints. Scanned tables can be missed
+  and formatted prose mistaken for a table; detection does not imply
+  the table's contents were extracted into the book.
+- **Audio sync manifest / pronunciation glossary:** a mapping from
+  chapters/units to narration audio with timings, plus term/IAST/
+  pronunciation entries. Timings are estimates unless real narration
+  timestamps were recorded; the manifest creates no audio and does
+  not word-align it, and glossary pronunciations inherit the
+  transliteration limits above.
