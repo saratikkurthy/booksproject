@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedMenuTests(unittest.TestCase):
     def test_build_marker_bumped(self):
-        self.assertEqual(APP_BUILD, "2026-12-08.7-scanned-downloads")
+        self.assertEqual(APP_BUILD, "2026-12-09.6-book-studio-2")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_separate_sidebar_and_mobile_menu(self):
@@ -37,7 +37,7 @@ class ScannedMenuTests(unittest.TestCase):
         for text in ("scannedPdfFile", "scannedPdfUrl", "scannedPages",
                      "scannedSample", "startScanned", "Start conversion",
                      "scannedStatus", "teluguOcrSetupHint",
-                     "no translation, no model, no images"):
+                     "Plain OCR only — no translation"):
             self.assertIn(text, page)
         for absent in ("pratipadartha", "Local model", "sourceLanguage",
                        "conversionMode", "tatparyam", "vivaranam"):
@@ -46,9 +46,9 @@ class ScannedMenuTests(unittest.TestCase):
     def test_dedicated_create_flow_fixed_settings(self):
         # The page always sends fixed plain-OCR options.
         self.assertIn("conversion_mode:'telugu-text'", INDEX_HTML)
-        self.assertIn("ocr_correction:false", INDEX_HTML)
+        self.assertIn("ocr_correction:correction", INDEX_HTML)
         self.assertIn("images:false", INDEX_HTML)
-        self.assertIn("model:''", INDEX_HTML)
+        self.assertIn("scanned_outputs:outputs", INDEX_HTML)
         with tempfile.TemporaryDirectory() as tmp:
             manager = JobManager(Path(tmp), auto_start_queue=False)
             job = manager.create_job(
@@ -84,6 +84,7 @@ class ScannedMenuTests(unittest.TestCase):
             # Stale secondary outputs from older builds: never listed.
             (output / "telugu-book.docx").write_bytes(b"w" * 50_000)
             (output / "telugu-book.report.json").write_text("{}")
+            job["report"] = {"build": APP_BUILD}
             public = manager.public(job)
             sizes = public["file_sizes"]
             self.assertEqual(sizes["input_pdf_bytes"], 1_000_000)
@@ -98,7 +99,7 @@ class ScannedMenuTests(unittest.TestCase):
             labels = [d["label"] for d in public["downloads"]]
             self.assertEqual(labels, [
                 "Download searchable PDF (same look, smaller)",
-                "Telugu plain text (TXT)"])
+                "Plain text (TXT)"])
             self.assertTrue(public["downloads"][0]["primary"])
             self.assertFalse(public["downloads"][1]["primary"])
             self.assertNotIn("Plain text PDF (secondary)", INDEX_HTML)
@@ -108,6 +109,66 @@ class ScannedMenuTests(unittest.TestCase):
             self.assertIn("primary-download", INDEX_HTML)
             self.assertIn("scannedDownloadHtml", INDEX_HTML)
             self.assertIn("smaller", INDEX_HTML)
+
+    def test_stale_searchable_hidden_until_resume(self):
+        # A searchable PDF built before the .6 compressed same-look
+        # fix (larger than source, scrambled text) must not be
+        # offered as the primary download after installing .8.
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = JobManager(Path(tmp), auto_start_queue=False)
+            job = manager.create_job(
+                {"conversion_mode": "telugu-text", "ocr_correction": False},
+                {"type": "upload", "name": "scan.pdf", "title": "Scan"})
+            job_dir = manager.job_dir(job["id"])
+            (job_dir / "input.pdf").write_bytes(b"x" * 1_000_000)
+            output = job_dir / "output"
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "telugu-book-searchable-scan.pdf").write_bytes(
+                b"z" * 1_100_000)
+            (output / "telugu-book.txt").write_text("text", encoding="utf-8")
+            job["status"] = "done"
+            job["report"] = {"build": "2026-12-08.5-scanned-menu"}
+            public = manager.public(job)
+            self.assertEqual(
+                [d["label"] for d in public["downloads"]],
+                ["Plain text (TXT)"])
+            sizes = public["file_sizes"]
+            self.assertTrue(sizes["searchable_stale"])
+            self.assertIsNone(sizes["searchable_scan_pdf_bytes"])
+            self.assertIsNone(sizes["size_reduction_percent"])
+            self.assertIn("Old searchable PDF hidden", INDEX_HTML)
+            # A .6-or-later output is current: offered, not stale.
+            job["report"] = {"build": "2026-12-08.6-searchable-pdf"}
+            public = manager.public(job)
+            self.assertFalse(public["file_sizes"]["searchable_stale"])
+            self.assertEqual(public["downloads"][0]["label"],
+                             "Download searchable PDF (same look, smaller)")
+
+    def test_sample_size_not_compared_with_full_source(self):
+        # 5 sample pages vs the whole book must not claim ~98%.
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = JobManager(Path(tmp), auto_start_queue=False)
+            job = manager.create_job(
+                {"conversion_mode": "telugu-text", "ocr_correction": False,
+                 "pages": "1-5", "sample": True},
+                {"type": "upload", "name": "scan.pdf", "title": "Scan"})
+            job_dir = manager.job_dir(job["id"])
+            (job_dir / "input.pdf").write_bytes(b"x" * 1_000_000)
+            output = job_dir / "output"
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "telugu-book-sample-searchable-scan.pdf").write_bytes(
+                b"z" * 20_000)
+            job["report"] = {"build": APP_BUILD,
+                             "processed_page_count": 5,
+                             "total_pages": 250}
+            sizes = manager.public(job)["file_sizes"]
+            self.assertTrue(sizes["is_partial"])
+            self.assertEqual(sizes["comparison_input_bytes"], 20_000)
+            self.assertEqual(sizes["size_reduction_percent"], 0.0)
+            # Without page counts, no percentage is shown at all.
+            job["report"] = {"build": APP_BUILD}
+            sizes = manager.public(job)["file_sizes"]
+            self.assertIsNone(sizes["size_reduction_percent"])
 
     def test_missing_searchable_never_falls_back_to_plain_pdf(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,7 +186,7 @@ class ScannedMenuTests(unittest.TestCase):
             public = manager.public(job)
             self.assertEqual(
                 [d["label"] for d in public["downloads"]],
-                ["Telugu plain text (TXT)"])
+                ["Plain text (TXT)"])
             sizes = public["file_sizes"]
             self.assertIsNone(sizes["searchable_scan_pdf_bytes"])
             self.assertIsNone(sizes["size_reduction_percent"])

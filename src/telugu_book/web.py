@@ -47,7 +47,8 @@ from pathlib import Path
 
 from . import APP_BUILD
 from .config import (
-    DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE, Config,
+    DEFAULT_IMAGE_STYLE, IMAGE_MODEL_PRESETS, LEGACY_IMAGE_STYLE,
+    SCANNED_OCR_LANGUAGES, Config, normalize_scanned_outputs,
     normalize_source_language)
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
@@ -69,6 +70,15 @@ from .youtube import (TRANSCRIPTION_MODELS, YouTubeCancelled,
 from .youtube_setup import YouTubeToolsInstaller
 from .ocr_setup import TeluguOcrInstaller
 from .pdf_pages import telugu_ocr_status
+from . import productive as _prod
+from . import productive_ops as _pops
+from . import book_studio as _studio
+from . import book_processing as _bproc
+from . import book_design as _bdesign
+from . import book_analysis as _banalysis
+from . import editorial as _editorial
+from .source_importers import parse_source_import, import_summary
+import base64 as _b64
 
 MAX_UPLOAD_BYTES = 2 * 1024 ** 3
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
@@ -526,6 +536,18 @@ def _default_web_options() -> dict:
         "source_language": cfg.source_language,
         "conversion_mode": cfg.conversion_mode,
         "scanned_pdf_quality": cfg.scanned_pdf_quality,
+        "scanned_ocr_language": cfg.scanned_ocr_language,
+        "scanned_outputs": list(cfg.scanned_outputs),
+        "scanned_cleanup": cfg.scanned_cleanup,
+        "scanned_remove_blank": cfg.scanned_remove_blank,
+        "scanned_remove_duplicates": cfg.scanned_remove_duplicates,
+        "scanned_crop_margins": cfg.scanned_crop_margins,
+        "scanned_deskew": cfg.scanned_deskew,
+        "scanned_remove_header_footer": cfg.scanned_remove_header_footer,
+        "scanned_spellcheck": cfg.scanned_spellcheck,
+        "scanned_preserve_tables": cfg.scanned_preserve_tables,
+        "scanned_rename_by_title": cfg.scanned_rename_by_title,
+        "scanned_bookmarks": cfg.scanned_bookmarks,
         "model": None,  # filled from installed Ollama models
         "correction_model": None,
         "review_model": None,
@@ -669,6 +691,23 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "scanned_pdf_quality": _choice_from(
             merged.get("scanned_pdf_quality") or "balanced",
             "Scanned PDF quality", {"balanced", "smaller", "best"}),
+        "scanned_ocr_language": _choice_from(
+            merged.get("scanned_ocr_language") or "telugu",
+            "Scanned OCR language", set(SCANNED_OCR_LANGUAGES)),
+        "scanned_outputs": list(normalize_scanned_outputs(
+            merged.get("scanned_outputs"))),
+        "scanned_cleanup": _choice_from(
+            merged.get("scanned_cleanup") or "none",
+            "Scanned cleanup", {"none", "enhance", "bw"}),
+        "scanned_remove_blank": _bool_from(merged.get("scanned_remove_blank", False), "scanned_remove_blank"),
+        "scanned_remove_duplicates": _bool_from(merged.get("scanned_remove_duplicates", False), "scanned_remove_duplicates"),
+        "scanned_crop_margins": _bool_from(merged.get("scanned_crop_margins", False), "scanned_crop_margins"),
+        "scanned_deskew": _bool_from(merged.get("scanned_deskew", False), "scanned_deskew"),
+        "scanned_remove_header_footer": _bool_from(merged.get("scanned_remove_header_footer", False), "scanned_remove_header_footer"),
+        "scanned_spellcheck": _bool_from(merged.get("scanned_spellcheck", False), "scanned_spellcheck"),
+        "scanned_preserve_tables": _bool_from(merged.get("scanned_preserve_tables", False), "scanned_preserve_tables"),
+        "scanned_rename_by_title": _bool_from(merged.get("scanned_rename_by_title", False), "scanned_rename_by_title"),
+        "scanned_bookmarks": _bool_from(merged.get("scanned_bookmarks", False), "scanned_bookmarks"),
         "model": _model_from(merged["model"], "Local model")
                  or default_model(),
         "correction_model": _model_from(
@@ -761,8 +800,10 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             "YouTube sample minutes", 1, 180),
     }
     if options["conversion_mode"] == "telugu-text":
-        # Plain Telugu OCR conversion, distinct from Telugu verse mode.
+        # Plain scanned OCR conversion, distinct from verse mode.
         options["source_language"] = "telugu"
+        options["ocr_langs"] = SCANNED_OCR_LANGUAGES[
+            options["scanned_ocr_language"]]
         options["images"] = False
         options["include_glossary"] = False
         options["quality_model"] = None
@@ -799,6 +840,18 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
                          else options["source_language"]),
         conversion_mode=options["conversion_mode"],
         scanned_pdf_quality=options["scanned_pdf_quality"],
+        scanned_ocr_language=options["scanned_ocr_language"],
+        scanned_outputs=tuple(options["scanned_outputs"]),
+        scanned_cleanup=options["scanned_cleanup"],
+        scanned_remove_blank=options["scanned_remove_blank"],
+        scanned_remove_duplicates=options["scanned_remove_duplicates"],
+        scanned_crop_margins=options["scanned_crop_margins"],
+        scanned_deskew=options["scanned_deskew"],
+        scanned_remove_header_footer=options["scanned_remove_header_footer"],
+        scanned_spellcheck=options["scanned_spellcheck"],
+        scanned_preserve_tables=options["scanned_preserve_tables"],
+        scanned_rename_by_title=options["scanned_rename_by_title"],
+        scanned_bookmarks=options["scanned_bookmarks"],
         ocr_langs=options["ocr_langs"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
@@ -836,13 +889,13 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
 def _config_from_options(job: dict, job_dir: Path) -> Config:
     """Build the pipeline Config from a job's stored web options."""
     options = _options_from({}, existing=job.get("options") or {})
-    is_website = job.get("source_type") == "website"
+    is_website = job.get("source_type") in {"website", "import"}
     is_youtube = job.get("source_type") == "youtube"
     return Config(
         input_pdf=None if (is_website or is_youtube)
         else job_dir / "input.pdf",
         input_website=(job_dir / "website.json") if is_website else None,
-        website_url=job.get("source_url") if is_website else None,
+        website_url=(job.get("source_url") if job.get("source_type") == "website" else None),
         youtube_url=job.get("source_url") if is_youtube else None,
         youtube_use_captions=options["youtube_use_captions"],
         youtube_transcription_engine=options[
@@ -866,6 +919,18 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         source_language=options["source_language"],
         conversion_mode=options["conversion_mode"],
         scanned_pdf_quality=options["scanned_pdf_quality"],
+        scanned_ocr_language=options["scanned_ocr_language"],
+        scanned_outputs=tuple(options["scanned_outputs"]),
+        scanned_cleanup=options["scanned_cleanup"],
+        scanned_remove_blank=options["scanned_remove_blank"],
+        scanned_remove_duplicates=options["scanned_remove_duplicates"],
+        scanned_crop_margins=options["scanned_crop_margins"],
+        scanned_deskew=options["scanned_deskew"],
+        scanned_remove_header_footer=options["scanned_remove_header_footer"],
+        scanned_spellcheck=options["scanned_spellcheck"],
+        scanned_preserve_tables=options["scanned_preserve_tables"],
+        scanned_rename_by_title=options["scanned_rename_by_title"],
+        scanned_bookmarks=options["scanned_bookmarks"],
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
@@ -988,16 +1053,47 @@ class JobManager:
         out["chat_messages"] = len(job.get("chat", []))
         out["downloads"] = self._downloads(job)
         out["file_sizes"] = self._file_sizes(job)
+        out["scanned_thumbnail_url"] = (
+            f"/api/jobs/{job['id']}/scanned-thumbnail"
+            if (job.get("options") or {}).get("conversion_mode")
+            == "telugu-text"
+            and (self.job_dir(job["id"]) / "input.pdf").is_file()
+            else "")
         out["queue_position"] = self.job_queue.position(job["id"])
         out["queued"] = job["id"] in self.job_queue.queued_ids()
         return out
+
+    @staticmethod
+    def _searchable_is_stale(job: dict) -> bool:
+        """True when a scanned job's searchable PDF predates the
+        compressed same-look fix (build 2026-12-08.6).
+
+        Such a file can be larger than the source with scrambled
+        selectable text, so it must never be offered as the
+        "same look, smaller" download; Resume regenerates it from
+        the finished OCR checkpoints.  Outputs from .6 onward are
+        current and are not forced to regenerate on later builds.
+        """
+        if (job.get("options") or {}).get(
+                "conversion_mode") != "telugu-text":
+            return False
+        build = str((job.get("report") or {}).get("build") or "")
+        match = re.match(r"(\d{4}-\d{2}-\d{2})\.(\d+)", build)
+        if not match:
+            return True
+        return (match.group(1), int(match.group(2))) < (
+            "2026-12-08", 6)
 
     def _file_sizes(self, job: dict) -> dict:
         """Input vs searchable-PDF sizes for scanned jobs.
 
         The comparison refers to the searchable same-look PDF only.
         There is no secondary plain-text PDF for scanned jobs, so a
-        stale plain PDF from an older build is never used here.
+        stale plain PDF from an older build is never used here.  For
+        a sample/partial-pages job the comparison base is the
+        processed share of the source, never the whole source --
+        comparing 5 sample pages with the full book would claim a
+        meaningless ~98% reduction.
         """
         job_dir = self.job_dir(job["id"])
         name = (job.get("options") or {}).get("output_name") or "telugu-book"
@@ -1015,17 +1111,68 @@ class JobManager:
         sizes = {key: (path.stat().st_size if path.is_file() else None)
                  for key, path in paths.items()}
         if telugu_text:
-            sizes["text_pdf_bytes"] = None
-            sizes["docx_bytes"] = None
+            # Optional outputs are reported for the size cards, but
+            # the reduction comparison below uses searchable only.
+            try:
+                selected = normalize_scanned_outputs(
+                    (job.get("options") or {}).get("scanned_outputs"))
+            except ValueError:
+                selected = normalize_scanned_outputs(None)
+            for key, output_key, filename in (
+                    ("text_pdf_bytes", "plain_pdf",
+                     f"{name}-plain-text.pdf"),
+                    ("docx_bytes", "docx", f"{name}.docx"),
+                    ("epub_bytes", "epub", f"{name}.epub"),
+                    ("page_images_bytes", "page_images",
+                     f"{name}-page-images.zip")):
+                path = job_dir / "output" / filename
+                sizes[key] = (path.stat().st_size
+                              if output_key in selected
+                              and path.is_file() else None)
         source = sizes["input_pdf_bytes"]
         searchable = sizes["searchable_scan_pdf_bytes"]
+        stale = bool(telugu_text and searchable is not None
+                     and self._searchable_is_stale(job))
+        sizes["searchable_stale"] = stale
+        report = job.get("report") or {}
+        processed = report.get("processed_page_count")
+        if not isinstance(processed, int):
+            pages_done = report.get("pages_processed")
+            processed = (len(pages_done)
+                         if isinstance(pages_done, list) else None)
+        total = report.get("total_pages")
+        if not isinstance(total, int):
+            total = None
+        options = job.get("options") or {}
+        partial = bool(
+            telugu_text
+            and not (processed and total and processed >= total)
+            and ((processed and total and processed < total)
+                 or options.get("sample")
+                 or str(options.get("pages") or "").strip()))
+        comparison = source
+        if partial:
+            comparison = (
+                round(source * processed / total)
+                if source and processed and total
+                and processed < total else None)
+        sizes["comparison_input_bytes"] = comparison
+        sizes["processed_pages"] = processed
+        sizes["total_pages"] = total
+        sizes["is_partial"] = partial
+        if stale:
+            # The on-disk file is the pre-fix output; do not present
+            # its size as the reduced-size result.
+            sizes["searchable_scan_pdf_bytes"] = None
+            searchable = None
         reduction = (
-            round((source - searchable) / source * 100, 1)
-            if source and searchable is not None else None)
+            round((comparison - searchable) / comparison * 100, 1)
+            if comparison and searchable is not None else None)
         sizes["searchable_size_reduction_percent"] = reduction
         sizes["saved_bytes"] = (
-            source - searchable
-            if source is not None and searchable is not None else None)
+            comparison - searchable
+            if comparison is not None and searchable is not None
+            else None)
         sizes["size_reduction_percent"] = reduction
         return sizes
 
@@ -1038,11 +1185,49 @@ class JobManager:
             # ONE primary download only, plus a small TXT.  No plain
             # text PDF (removed entirely), no Word, no duplicate
             # searchable-scan label, no report/source clutter.
-            candidates = [
-                ("Download searchable PDF (same look, smaller)",
-                 f"{name}-searchable-scan.pdf", True),
-                ("Telugu plain text (TXT)", f"{name}.txt", False),
-            ]
+            # A pre-fix searchable PDF (larger than source, scrambled
+            # text) is hidden until Resume regenerates it, so the
+            # primary button never downloads the old defective file.
+            # Selected outputs only (existing jobs default to
+            # searchable + TXT).  Plain-text PDF appears only when
+            # explicitly selected, clearly labelled optional.
+            try:
+                selected = normalize_scanned_outputs(
+                    (job.get("options") or {}).get("scanned_outputs"))
+            except ValueError:
+                selected = normalize_scanned_outputs(None)
+            all_candidates = {
+                "searchable": (
+                    "Download searchable PDF (same look, smaller)",
+                    f"{name}-searchable-scan.pdf", True),
+                "txt": ("Plain text (TXT)", f"{name}.txt", False),
+                "docx": ("Word document (DOCX, optional)",
+                         f"{name}.docx", False),
+                "epub": ("EPUB (optional)", f"{name}.epub", False),
+                "plain_pdf": (
+                    "Plain-text PDF (optional — reflowed text, "
+                    "not same look)", f"{name}-plain-text.pdf", False),
+                "page_images": ("Page images (ZIP, optional)",
+                                f"{name}-page-images.zip", False),
+                "markdown": ("Markdown (optional)", f"{name}.md", False),
+                "html": ("HTML (optional)", f"{name}.html", False),
+                "audio": ("Audio narration (ZIP, optional)",
+                          f"{name}-audio.zip", False),
+                "chapters": ("Chapter-wise files (ZIP, optional)",
+                             f"{name}-chapters.zip", False),
+            }
+            if (job.get("options") or {}).get(
+                    "scanned_rename_by_title") and output.is_dir():
+                renamed = sorted(
+                    output.glob("*-searchable-scan.pdf"),
+                    key=lambda x: x.stat().st_mtime, reverse=True)
+                if renamed:
+                    all_candidates["searchable"] = (
+                        all_candidates["searchable"][0],
+                        renamed[0].name, True)
+            candidates = [all_candidates[key] for key in selected]
+            if self._searchable_is_stale(job):
+                candidates = candidates[1:]
         else:
             candidates = [
                 ("Telugu book (PDF)", f"{name}.pdf", True),
@@ -1117,7 +1302,7 @@ class JobManager:
     # -- creation / processing ---------------------------------------------
     def create_job(self, options: dict, source: dict) -> dict:
         options = _options_from(options)
-        if source.get("type") in {"website", "youtube"}:
+        if source.get("type") in {"website", "youtube", "import"}:
             options["pages"] = None
         job_id = uuid.uuid4().hex[:12]
         job = {
@@ -1162,6 +1347,13 @@ class JobManager:
 
     def _queue_loop(self) -> None:
         while True:
+            # Productivity: pause-all / overnight window / very low disk
+            # hold queued work (running job is never interrupted).
+            while self.job_queue.next_queued():
+                gate = self.queue_gate()
+                if gate.get("can_run", True):
+                    break
+                time.sleep(20)
             job_id = self.job_queue.next_queued()
             if not job_id:
                 return
@@ -1248,6 +1440,807 @@ class JobManager:
             except (OSError, json.JSONDecodeError, AttributeError):
                 pass
         return chapters, verses, (str(cover) if cover.exists() else ""), introduction
+
+
+    # -- productivity pack: reading/search/quality/study/ops ----------
+    def _productive_state(self) -> dict:
+        path = self.data_dir / "productive-state.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                state = {}
+        except Exception:
+            state = {}
+        state.setdefault("queue", _pops.default_queue_state())
+        state.setdefault("autobackup", {"enabled": False,
+                                        "interval_hours": 24, "keep": 7,
+                                        "last_backup_at": None})
+        state.setdefault("inbox_known", [])
+        return state
+
+    def _save_productive_state(self, state: dict) -> dict:
+        path = self.data_dir / "productive-state.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+        return state
+
+    def queue_gate(self) -> dict:
+        state = self._productive_state()
+        gate = _pops.queue_can_run(state.get("queue"))
+        try:
+            free = shutil.disk_usage(self.data_dir).free
+        except OSError:
+            free = None
+        gate["disk_free_bytes"] = free
+        gate["low_disk_warning"] = _pops.low_disk_warning(
+            {"free_bytes": free} if free is not None else {})
+        if free is not None and free < 256 * 1024 * 1024:
+            gate["can_run"] = False
+            gate["reason"] = "Paused: less than 256 MB disk free"
+        return gate
+
+    def book_dict(self, job: dict) -> dict:
+        chapters, verses, _cover, intro = self.load_book(job)
+        return {"id": job["id"], "title": job.get("title") or "",
+                "author": job.get("author") or "",
+                "status": job.get("status"),
+                "source_type": job.get("source_type"),
+                "report": job.get("report") or {},
+                "introduction": intro,
+                "chapters": [c.to_dict() for c in chapters],
+                "verses": [v.to_dict() for v in verses],
+                "notes": NotesStore(
+                    self.job_dir(job["id"])).list_notes(),
+                "review_overrides": load_review_overrides(
+                    self.job_dir(job["id"])),
+                "chat": job.get("chat") or []}
+
+    def _book_dicts(self, ids=None):
+        out = []
+        for job in self.jobs.values():
+            if ids and job["id"] not in ids:
+                continue
+            try:
+                out.append(self.book_dict(job))
+            except Exception:
+                continue
+        return out
+
+    def reading_book(self, job: dict) -> dict:
+        book = self.book_dict(job)
+        units = []
+        for v in book["verses"]:
+            units.append({
+                "id": v.get("id"), "chapter_index": v.get("chapter_index"),
+                "number": v.get("number"),
+                "label": f"{v.get('chapter_index')}.{v.get('number')}",
+                "kind": v.get("kind"), "source_page": v.get("source_page"),
+                "timestamp_label": v.get("timestamp_label") or "",
+                "devanagari": v.get("devanagari") or "",
+                "telugu": v.get("telugu") or "",
+                "source_text": v.get("source_text") or "",
+                "translation": v.get("translation") or "",
+                "pratipadartha": v.get("pratipadartha") or [],
+                "tatparyam": v.get("tatparyam") or "",
+                "summary": v.get("summary") or "",
+                "bhavam": v.get("bhavam") or "",
+                "note": v.get("note") or "",
+                "quality_flags": v.get("quality_flags") or [],
+                "citation": _prod.format_citation(book, v)})
+        return {"id": book["id"], "title": book["title"],
+                "introduction": book["introduction"],
+                "chapters": [{"index": c.get("index"),
+                              "title": (c.get("title_telugu")
+                                        or c.get("title_translation")
+                                        or c.get("title_devanagari")
+                                        or c.get("title_source") or "")}
+                             for c in book["chapters"]],
+                "units": units, "total": len(units)}
+
+    def productivity_overview(self) -> dict:
+        jobs = [self.public(j) for j in self.jobs.values()]
+        try:
+            meta = _enh_call("load_library_meta", self.data_dir)
+        except Exception:
+            meta = {}
+        state = self._productive_state()
+        books = self._book_dicts()
+        inbox = self.inbox_status()
+        backups = self._backup_files()
+        ab = state.get("autobackup") or {}
+        plan = _pops.auto_backup_plan(
+            backups, last_backup_at=ab.get("last_backup_at"),
+            interval_hours=float(ab.get("interval_hours") or 24),
+            enabled=bool(ab.get("enabled")),
+            keep=int(ab.get("keep") or 7))
+        return {"smart_collections": _pops.smart_collections(jobs),
+                "quality": _prod.quality_summary(books),
+                "resources": self.resources(),
+                "queue_gate": self.queue_gate(),
+                "queue": self.queue_status(),
+                "inbox": inbox, "autobackup": {**ab, "plan": plan,
+                                               "backups": backups},
+                "library_meta": meta}
+
+    def resources(self) -> dict:
+        def ollama_ps():
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:11434/api/ps", timeout=2) as r:
+                return json.loads(r.read().decode("utf-8"))
+        return _pops.resource_snapshot(self.data_dir,
+                                       ollama_fetcher=ollama_ps)
+
+    def inbox_status(self) -> dict:
+        folder = self.data_dir / "inbox"
+        folder.mkdir(parents=True, exist_ok=True)
+        state = self._productive_state()
+        scan = _pops.scan_inbox_folder(
+            folder, known=state.get("inbox_known") or [])
+        scan["folder"] = str(folder)
+        return scan
+
+    def inbox_queue(self, options: dict | None = None) -> dict:
+        folder = self.data_dir / "inbox"
+        folder.mkdir(parents=True, exist_ok=True)
+        state = self._productive_state()
+        scan = _pops.scan_inbox_folder(
+            folder, known=state.get("inbox_known") or [])
+        created, known = [], list(state.get("inbox_known") or [])
+        for entry in scan.get("new_files") or scan.get("files") or []:
+            if entry.get("known") or entry.get("duplicate"):
+                continue
+            path = Path(entry.get("path") or "")
+            if not path.is_file() or path.suffix.lower() != ".pdf":
+                continue
+            opts = dict(options or {})
+            opts.setdefault("title", path.stem)
+            job = self.create_job(opts, {"type": "upload",
+                                         "name": path.name,
+                                         "title": path.stem})
+            self.start(job, path.read_bytes())
+            created.append({"id": job["id"], "title": job["title"],
+                            "file": path.name})
+            known.append({k: entry.get(k) for k in
+                          ("name", "size_bytes", "mtime")})
+        state["inbox_known"] = known[-500:]
+        self._save_productive_state(state)
+        return {"created": created, "scan": scan}
+
+    def _backup_files(self) -> list[dict]:
+        folder = self.data_dir / "backups"
+        if not folder.is_dir():
+            return []
+        return [{"name": f.name, "path": str(f),
+                 "size_bytes": f.stat().st_size,
+                 "modified_at": f.stat().st_mtime}
+                for f in sorted(folder.glob("*.zip")) if f.is_file()]
+
+    def run_autobackup(self, force: bool = False) -> dict:
+        state = self._productive_state()
+        ab = state.get("autobackup") or {}
+        plan = _pops.auto_backup_plan(
+            self._backup_files(),
+            last_backup_at=ab.get("last_backup_at"),
+            interval_hours=float(ab.get("interval_hours") or 24),
+            enabled=bool(ab.get("enabled")) or force,
+            keep=int(ab.get("keep") or 7))
+        due = force or plan.get("due") or plan.get("backup_due") or \
+            (plan.get("due_info") or {}).get("due")
+        if not due:
+            return {"created": None, "plan": plan,
+                    "message": "Auto-backup not due yet"}
+        folder = self.data_dir / "backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = _pops.backup_filename()
+        body = _zip_bytes(_enh_call("create_backup_zip", self.data_dir))
+        (folder / name).write_bytes(body)
+        ab["last_backup_at"] = time.time()
+        state["autobackup"] = ab
+        self._save_productive_state(state)
+        prune = _pops.backups_to_prune(
+            self._backup_files(), keep=int(ab.get("keep") or 7))
+        removed = []
+        for entry in prune.get("prune") or prune.get("files") or []:
+            name2 = Path(str(entry.get("name") or entry)).name
+            target = folder / name2
+            if target.is_file() and target.name != name:
+                target.unlink()
+                removed.append(name2)
+        return {"created": name, "removed": removed, "plan": plan}
+
+
+    # -- book creation & processing studio -------------------------------
+    def _studio_state(self, job):
+        path = self.job_dir(job["id"]) / "studio.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            return state if isinstance(state, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_studio_state(self, job, state):
+        path = self.job_dir(job["id"]) / "studio.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+        return state
+
+    def _tm(self):
+        path = self.data_dir / "translation-memory.json"
+        try:
+            return _bproc.tm_import(path.read_text(encoding="utf-8"))
+        except Exception:
+            return _bproc.tm_import({})
+
+    def _save_tm(self, tm):
+        path = self.data_dir / "translation-memory.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(_bproc.tm_export(tm), encoding="utf-8")
+        tmp.replace(path)
+
+    def studio_chapters(self, job):
+        """Chapters with verses nested; studio segmentation override wins."""
+        override = self._checkpoint_dir(job) / "studio-segmentation.json"
+        if override.exists():
+            try:
+                data = json.loads(override.read_text(encoding="utf-8"))
+                chapters = data.get("chapters") or []
+                if chapters and all(isinstance(c, dict) for c in chapters):
+                    return chapters
+            except Exception:
+                pass
+        chapters, verses, _c, _i = self.load_book(job)
+        out = []
+        for chapter in chapters:
+            item = chapter.to_dict()
+            item["verses"] = [v.to_dict() for v in verses
+                              if v.chapter_index == chapter.index]
+            out.append(item)
+        return out
+
+    def _save_segmentation_override(self, job, chapters):
+        checkpoint = self._checkpoint_dir(job)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        flat = []
+        for pos, chapter in enumerate(chapters, 1):
+            for verse in chapter.get("verses") or []:
+                verse = dict(verse)
+                verse.setdefault("chapter_index", chapter.get("index", pos))
+                flat.append(verse)
+        payload = {"chapters": [{k: v for k, v in c.items() if k != "verses"}
+                                for c in chapters],
+                   "verses": flat, "nested_chapters": chapters}
+        # Pipeline hook reads nested_chapters; keep flat too for tools.
+        (checkpoint / "studio-segmentation.json").write_text(
+            json.dumps({"chapters": chapters, **payload},
+                       ensure_ascii=False, indent=2), encoding="utf-8")
+        return payload
+
+    def _page_texts(self, job, suffix):
+        output = self.job_dir(job["id"]) / "output"
+        name = (job.get("options") or {}).get("output_name") or "telugu-book"
+        for candidate in (output / f"{name}.{suffix}",
+                          output / f"telugu-book.{suffix}"):
+            if candidate.exists():
+                raw = candidate.read_text(encoding="utf-8", errors="replace")
+                return {int(m.group(1)): m.group(2).strip() for m in
+                        re.finditer(r"--- page (\d+) ---\n(.*?)(?=\n--- page |\Z)",
+                                    raw, re.DOTALL)}
+        return {}
+
+    def _studio_snapshot_data(self, job, state, chapters=None):
+        if chapters is None:
+            try: chapters = self.studio_chapters(job)
+            except Exception: chapters = []
+        fields = {}
+        for c in chapters or []:
+            for v in c.get("verses") or []:
+                if v.get("id"):
+                    fields[v["id"]] = {k: v.get(k) for k in
+                        ("devanagari","telugu","source_text","translation","tatparyam","summary","vivaranam","bhavam","note") if v.get(k)}
+        return {"fields": fields, "design": state.get("design") or {},
+                "print": state.get("print") or {}, "author": state.get("author") or "",
+                "front_back": state.get("front_back") or {},
+                "metadata": {"title": job.get("title") or "",
+                             "subtitle": (job.get("options") or {}).get("subtitle") or "",
+                             "source_note": (job.get("options") or {}).get("source_note") or ""}}
+
+    def studio_overview(self, job):
+        state = self._studio_state(job)
+        try:
+            chapters = self.studio_chapters(job)
+        except Exception:
+            chapters = []
+        raw_pages = self._page_texts(job, "raw-ocr.txt")
+        corrected = self._page_texts(job, "corrected.txt")
+        pages = []
+        for page_no in sorted(set(raw_pages) | set(corrected))[:200]:
+            text = corrected.get(page_no) or raw_pages.get(page_no) or ""
+            pages.append({"page": page_no,
+                          "quality": _studio.ocr_page_quality(text),
+                          "raw_chars": len(raw_pages.get(page_no) or ""),
+                          "corrected_chars": len(corrected.get(page_no) or "")})
+        dictionary = state.get("dictionary") or []
+        design = _bdesign.validate_design(state.get("design") or {})
+        notes = []
+        try:
+            notes = NotesStore(self.job_dir(job["id"])).list_notes()
+        except Exception:
+            pass
+        images = []
+        try:
+            images = self.images(job)
+        except Exception:
+            pass
+        approvals = state.get("image_approvals") or {}
+        for image in images:
+            image["status"] = approvals.get(image.get("id"), "pending")
+            image.setdefault("path", f"images/{image.get('id')}.png")
+            image.setdefault("kind", "cover" if image.get("id") == "cover" else "scene")
+        tm = self._tm()
+        return {
+            "job": {"id": job["id"], "title": job.get("title"),
+                    "status": job.get("status"),
+                    "model": (job.get("options") or {}).get("model")},
+            "sample_gate": _studio.sample_gate_status(
+                {**job, **state}),
+            "preflight": {"pages": pages,
+                          "thumbnail_url": f"/api/jobs/{job['id']}/scanned-thumbnail",
+                          "segmentation": _studio.segmentation_preview(chapters)
+                          if chapters else None},
+            "chapters": [{"index": c.get("index"),
+                          "title": (c.get("title_telugu") or c.get("title_translation")
+                                    or c.get("title_devanagari") or c.get("title") or ""),
+                          "verses": [{"id": v.get("id"), "number": v.get("number"),
+                                      "text": (v.get("devanagari") or v.get("source_text") or "")[:160]}
+                                     for v in c.get("verses") or []]}
+                         for c in chapters],
+            "consistency": _studio.check_book(chapters, dictionary) if chapters else None,
+            "dictionary": dictionary,
+            "translation_memory": {"entries": len(tm.get("entries") or []),
+                                   "glossary_overrides": state.get("glossary_overrides") or {}},
+            "design": design, "templates": _bdesign.list_templates(),
+            "cover": _bdesign.cover_design(
+                job.get("title") or "", (job.get("options") or {}).get("subtitle") or "",
+                state.get("author") or "", design=design),
+            "images": _bdesign.image_gallery(images),
+            "index": _bproc.build_index(chapters, dictionary) if chapters else [],
+            "bibliography": _bproc.bibliography_entries(
+                (job.get("options") or {}).get("source_note") or "",
+                title=job.get("title") or "", author=state.get("author") or ""),
+            "footnotes": _bproc.footnotes_from_notes(notes),
+            "volumes": _bproc.multi_volume_split(chapters) if chapters else [],
+            "print": _bproc.print_options(state.get("print") or {}),
+            "pdf_metadata": _bproc.pdf_metadata(
+                job.get("title") or "", author=state.get("author") or ""),
+            "accessibility": _bproc.accessibility_check(chapters) if chapters else None,
+            "preferred_model": state.get("preferred_model") or "",
+            "editorial": {
+                "workflow": state.get("workflow") or _editorial.new_workflow(),
+                "summary": _editorial.workflow_summary(state.get("workflow") or _editorial.new_workflow()),
+                "versions": [{k: v.get(k) for k in ("id","label","actor","created_at","content_hash")} for v in state.get("versions") or []],
+                "annotations": state.get("annotations") or [],
+                "change_list": _editorial.change_summary(
+                    (state.get("last_build_snapshot") or {}).get("data"),
+                    self._studio_snapshot_data(job, state, chapters)),
+            },
+            "front_back": state.get("front_back") or _banalysis.normalize_front_back_matter({}),
+            "export_profiles": _banalysis.export_profiles(),
+            "export_profile": state.get("export_profile") or "",
+            "image_prompts": state.get("image_prompts") or {},
+            "image_prompt_consistency": _banalysis.check_image_prompt_consistency(
+                [{"prompt": (state.get("image_prompts") or {}).get(im.get("id")) or im.get("prompt") or "",
+                  "verse_id": im.get("id"), "label": im.get("label")} for im in images if ((state.get("image_prompts") or {}).get(im.get("id")) or im.get("prompt"))]),
+        }
+
+    def studio_action(self, job, action, payload):
+        payload = payload or {}
+        state = self._studio_state(job)
+        chapters = None
+        def need_chapters():
+            nonlocal chapters
+            if chapters is None:
+                chapters = self.studio_chapters(job)
+            return chapters
+        if action == "approve_sample":
+            state.update(_studio.approve_sample({**job, **state}))
+            # approve_sample may return full job; keep only gate fields.
+            state = {k: v for k, v in state.items()
+                     if k in {"sample_approved", "sample_approved_at",
+                              "sample_approved_by", "design", "dictionary",
+                              "glossary_overrides", "image_approvals",
+                              "print", "author", "preferred_model"}}
+            state["sample_approved"] = True
+            self._save_studio_state(job, state)
+            return {"sample_gate": _studio.sample_gate_status({**job, **state})}
+        if action in {"seg_merge", "seg_split", "seg_move", "seg_rename",
+                      "seg_renumber"}:
+            ch = need_chapters()
+            cp = int(payload.get("chapter_pos") or 0)
+            vp = int(payload.get("verse_pos") or 0)
+            if action == "seg_merge":
+                ch = _studio.merge_verses(ch, cp, [vp, vp + 1])
+            elif action == "seg_split":
+                ch = _studio.split_verse(ch, cp, vp,
+                                         marker=payload.get("marker") or None)
+            elif action == "seg_move":
+                ch = _studio.move_verse(ch, cp, vp,
+                                        int(payload.get("to_chapter_pos") or 0))
+            elif action == "seg_rename":
+                ch = _studio.rename_chapter(ch, cp, str(payload.get("title") or ""))
+            else:
+                ch = _studio.renumber_chapters(ch)
+            self._save_segmentation_override(job, ch)
+            return {"segmentation": _studio.segmentation_preview(ch),
+                    "message": "Segmentation edit saved. Resume the book to rebuild Word/PDF; changed/new verses regenerate, unchanged checkpoints are reused."}
+        if action == "ocr_diff":
+            page = int(payload.get("page") or 1)
+            raw = self._page_texts(job, "raw-ocr.txt").get(page, "")
+            corrected = self._page_texts(job, "corrected.txt").get(page, "")
+            return {"page": page, "raw": raw, "corrected": corrected,
+                    "edits": _studio.diff_edits(raw, corrected),
+                    "quality": _studio.ocr_page_quality(corrected or raw)}
+        if action == "ocr_accept":
+            page = int(payload.get("page") or 1)
+            raw = self._page_texts(job, "raw-ocr.txt").get(page, "")
+            corrected = self._page_texts(job, "corrected.txt").get(page, "")
+            edits = _studio.diff_edits(raw, corrected)
+            text = _studio.apply_accepted_edits(
+                raw, edits, payload.get("accepted_ids") or [])
+            accepted = state.setdefault("ocr_accepted", {})
+            accepted[str(page)] = text
+            self._save_studio_state(job, state)
+            return {"page": page, "text": text,
+                    "message": "Accepted OCR text saved in Book Studio. It does not silently rewrite checkpoints; use Review/Resume for book rebuild."}
+        if action == "dict_import":
+            entries = _studio.import_custom_dictionary(
+                str(payload.get("text") or ""))
+            if isinstance(entries, dict):
+                entries = entries.get("entries") or []
+            state["dictionary"] = entries
+            self._save_studio_state(job, state)
+            return {"dictionary": entries, "count": len(entries)}
+        if action == "dict_export":
+            return {"text": _studio.export_custom_dictionary(
+                state.get("dictionary") or [],
+                format=str(payload.get("format") or "csv"))}
+        if action == "terminology":
+            texts = []
+            for c in need_chapters():
+                for v in c.get("verses") or []:
+                    texts.append(v.get("tatparyam") or "")
+            return _studio.terminology_consistency(
+                texts, state.get("dictionary") or [])
+        if action == "compare_models":
+            other = self.jobs.get(str(payload.get("other_job_id") or ""))
+            if not other:
+                raise ValueError("Choose a second processed book/sample to compare")
+            a = [v for c in need_chapters() for v in c.get("verses") or []]
+            b = [v for c in self.studio_chapters(other)
+                 for v in c.get("verses") or []]
+            return _bproc.compare_model_samples(
+                {"model": (job.get("options") or {}).get("model") or "A",
+                 "verses": a},
+                {"model": (other.get("options") or {}).get("model") or "B",
+                 "verses": b})
+        if action == "choose_model":
+            model = str(payload.get("model") or "").strip()
+            if not model:
+                raise ValueError("Choose a model")
+            state["preferred_model"] = model
+            self._save_studio_state(job, state)
+            return {"preferred_model": model,
+                    "message": "Saved as preferred model for this book; select it on Resume/New Book to use it."}
+        if action == "tm_add":
+            tm = self._tm()
+            _bproc.tm_add(tm, str(payload.get("source") or ""),
+                          str(payload.get("target") or ""),
+                          kind=str(payload.get("kind") or "glossary"))
+            self._save_tm(tm)
+            return {"entries": len(tm.get("entries") or [])}
+        if action == "tm_extract":
+            tm = _bproc.approved_pratipadartha_to_tm(
+                need_chapters(), tm=self._tm())
+            self._save_tm(tm)
+            return {"entries": len(tm.get("entries") or []),
+                    "message": "Approved pratipadartha saved to translation memory for reuse across books."}
+        if action == "glossary_override":
+            overrides = dict(state.get("glossary_overrides") or {})
+            term = str(payload.get("term") or "").strip()
+            if term:
+                overrides[term] = str(payload.get("replacement") or "")
+            state["glossary_overrides"] = overrides
+            self._save_studio_state(job, state)
+            return {"glossary_overrides": overrides}
+        if action == "consistency":
+            return _studio.check_book(need_chapters(),
+                                      state.get("dictionary") or [])
+        if action == "design_save":
+            design = _bdesign.validate_design(payload.get("design") or {})
+            state["design"] = design
+            if payload.get("author") is not None:
+                state["author"] = str(payload.get("author") or "")
+            self._save_studio_state(job, state)
+            return {"design": design,
+                    "cover": _bdesign.cover_design(job.get("title") or "",
+                                                   design=design),
+                    "message": "Design saved. Resume/rebuild applies fonts/glossary/front-back choices stored for this book; cover preview updates here."}
+        if action in {"image_approve", "image_reject", "image_regenerate"}:
+            approvals = dict(state.get("image_approvals") or {})
+            status = {"image_approve": "approved", "image_reject": "rejected",
+                      "image_regenerate": "regenerate"}[action]
+            approvals[str(payload.get("image_id") or "")] = status
+            state["image_approvals"] = approvals
+            self._save_studio_state(job, state)
+            return {"image_approvals": approvals,
+                    "message": "Image decision saved. Use Downloads → Regenerate images for actual regeneration."}
+        if action == "incremental_plan":
+            return _bproc.plan_incremental(
+                need_chapters(), new_pages=payload.get("pages"),
+                chapter_range=payload.get("chapter_range"),
+                verse_range=payload.get("verse_range"))
+        if action == "reprocess_range":
+            if job.get("status") in {"queued", "running", "downloading"}:
+                raise ValueError("Book is already running")
+            selected = _bproc.select_verse_range(
+                need_chapters(), payload.get("chapter"),
+                payload.get("start"), payload.get("end"))
+            ids = [v.get("id") for v in selected if isinstance(v, dict)]
+            checkpoint = self._checkpoint_dir(job)
+            removed = 0
+            for verse_id in ids:
+                path = checkpoint / "verses" / f"{verse_id}.json"
+                if path.exists():
+                    path.unlink(); removed += 1
+            self.resume(job, options={})
+            return {"selected": ids, "checkpoints_cleared": removed,
+                    "message": "Resume queued; only selected verse checkpoints were cleared, others are reused."}
+        if action == "print_save":
+            _po=_bproc.print_options(payload.get("print") or {})
+            state["print"] = _po.get("options") or _po
+            self._save_studio_state(job, state)
+            return {"print": state["print"],
+                    "pdf_metadata": _bproc.pdf_metadata(job.get("title") or "")}
+        if action == "version_snapshot":
+            snap = _editorial.make_snapshot(str(payload.get("label") or "Snapshot"),
+                self._studio_snapshot_data(job, state, need_chapters()),
+                actor=str(payload.get("actor") or "editor"))
+            versions = list(state.get("versions") or []); versions.append(snap)
+            state["versions"] = versions[-50:]
+            if payload.get("mark_build"):
+                state["last_build_snapshot"] = snap
+            self._save_studio_state(job, state)
+            return {"version": {k: snap.get(k) for k in ("id","label","actor","created_at","content_hash")},
+                    "count": len(state["versions"])}
+        if action in {"version_diff", "version_restore"}:
+            versions = {v.get("id"): v for v in state.get("versions") or []}
+            snap = versions.get(str(payload.get("version_id") or ""))
+            if not snap: raise ValueError("Choose a saved version")
+            if action == "version_diff":
+                other = versions.get(str(payload.get("other_id") or ""))
+                current = other or _editorial.make_snapshot("current", self._studio_snapshot_data(job, state, need_chapters()))
+                return {"changes": _editorial.diff_snapshots(snap, current)[:300]}
+            data = _editorial.restore_snapshot(snap)
+            for key in ("design","print","author","front_back"):
+                if key in data: state[key] = data[key]
+            restored = 0
+            for verse_id, fields in (data.get("fields") or {}).items():
+                try:
+                    save_review_override(self.job_dir(job["id"]), verse_id,
+                        {**fields, "summary": fields.get("summary") or fields.get("vivaranam") or ""})
+                    restored += 1
+                except Exception: pass
+            self._save_studio_state(job, state)
+            return {"restored_fields": restored,
+                    "message": "Version restored into design/metadata/front-back matter and review overrides. Resume/rebuild to apply to Word/PDF."}
+        if action in {"workflow_transition","workflow_assign","comment_add","comment_resolve"}:
+            wf = state.get("workflow") or _editorial.new_workflow()
+            actor = str(payload.get("actor") or "editor")
+            if action == "workflow_transition":
+                wf = _editorial.transition(wf, str(payload.get("status") or ""), actor=actor,
+                    note=str(payload.get("note") or ""))
+            elif action == "workflow_assign":
+                wf = _editorial.assign(wf, str(payload.get("assignee") or ""), actor=actor)
+            elif action == "comment_add":
+                wf = _editorial.add_comment(wf, actor, str(payload.get("text") or ""),
+                    target=str(payload.get("target") or ""))
+            else:
+                wf = _editorial.resolve_comment(wf, str(payload.get("comment_id") or ""),
+                    resolved_by=actor, resolution=str(payload.get("resolution") or ""))
+            state["workflow"] = wf; self._save_studio_state(job, state)
+            return {"workflow": wf, "summary": _editorial.workflow_summary(wf)}
+        if action in {"annotations_export","annotations_import","change_list"}:
+            if action == "annotations_export":
+                return {"text": _editorial.export_annotations(state.get("annotations") or [],
+                        format=str(payload.get("format") or "json"))}
+            if action == "annotations_import":
+                anns = _editorial.import_annotations(str(payload.get("text") or ""))
+                state["annotations"] = anns; self._save_studio_state(job, state)
+                return {"annotations": anns, "count": len(anns)}
+            return _editorial.change_summary((state.get("last_build_snapshot") or {}).get("data"),
+                self._studio_snapshot_data(job, state, need_chapters()))
+        if action in {"proofread","sanskrit_analysis","parallel_export"}:
+            verses = [v for c in need_chapters() for v in c.get("verses") or []]
+            if action == "proofread":
+                dictionary = [e.get("meaning") or e.get("term") for e in state.get("dictionary") or [] if isinstance(e, dict)]
+                return _banalysis.proofread_telugu(verses, dictionary=dictionary or None)
+            if action == "sanskrit_analysis":
+                return _banalysis.analyze_sanskrit(verses)
+            fmt = str(payload.get("format") or "markdown").lower()
+            return {"format": fmt, "text": _banalysis.export_parallel(verses, fmt, title=job.get("title") or "")}
+        if action == "front_back_save":
+            fb = _banalysis.normalize_front_back_matter(payload.get("front_back") or {})
+            state["front_back"] = fb; self._save_studio_state(job, state)
+            return {"front_back": fb,
+                    "message": "Front/back matter saved. Resume/rebuild applies stored design choices; check ISBN errors if shown."}
+        if action == "export_profile_apply":
+            profile = _banalysis.get_export_profile(str(payload.get("profile") or ""))
+            state["export_profile"] = profile.get("id") or profile.get("name")
+            print_opts = dict(state.get("print") or {})
+            if profile.get("page_size"): print_opts["page_size"] = str(profile["page_size"]).upper()
+            if profile.get("margin_mm") is not None:
+                m = profile["margin_mm"]; print_opts["margins_mm"] = {"top":m,"bottom":m,"left":m,"right":m}
+            if profile.get("bleed_mm") is not None: print_opts["bleed_mm"] = profile["bleed_mm"]
+            state["print"] = print_opts; self._save_studio_state(job, state)
+            return {"profile": profile, "print": print_opts,
+                    "message": "Export profile saved to print/design settings. Resume/rebuild to apply; Phone/Kindle are reflowable EPUB guidance, A4 book layout remains the PDF base."}
+        if action in {"image_prompt_save","image_replace_upload"}:
+            image_id = str(payload.get("image_id") or "")
+            if not re.fullmatch(r"cover|[A-Za-z0-9][A-Za-z0-9_-]{0,79}", image_id):
+                raise ValueError("Choose an image")
+            if action == "image_prompt_save":
+                prompt = str(payload.get("prompt") or "")
+                check = _banalysis.validate_image_prompt(prompt)
+                if not check.get("valid"): raise ValueError("; ".join(check.get("errors") or ["Invalid prompt"]))
+                prompts = dict(state.get("image_prompts") or {}); prompts[image_id] = prompt
+                state["image_prompts"] = prompts; self._save_studio_state(job, state)
+                return {"image_prompts": prompts, "check": check,
+                        "message": "Scene prompt saved. Regenerate this image from Downloads to use a new image; prompt is kept here for consistency."}
+            raw = str(payload.get("data_base64") or "")
+            if "," in raw and raw[:30].lower().startswith("data:"): raw = raw.split(",",1)[1]
+            try: data = _b64.b64decode(raw, validate=True)
+            except Exception: raise ValueError("Uploaded image could not be read")
+            if len(data) > 25*1024*1024: raise ValueError("Image is larger than 25 MB")
+            if not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8\xff") or data[:4]==b"RIFF"):
+                raise ValueError("Upload a PNG, JPEG or WebP image")
+            checkpoint = self._checkpoint_dir(job); (checkpoint/"images").mkdir(parents=True, exist_ok=True)
+            target = checkpoint/"images"/f"{image_id}.png"
+            tmp = target.with_suffix(".tmp"); tmp.write_bytes(data); tmp.replace(target)
+            return {"message": "Your image replaced this scene/cover image. Resume/rebuild to rebuild Word/PDF with it."}
+        raise ValueError(f"Unknown Book Studio action: {action}")
+
+    # -- scanned features: history/search/editor/tools --------------------
+    def record_download(self, job, name, role):
+        try:
+            path = self.data_dir / "download-history.jsonl"
+            entry = {"time": _now(), "role": role or "viewer",
+                     "job_id": job.get("id"), "title": job.get("title"),
+                     "file": name}
+            with self._lock:
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def download_history(self, limit=100):
+        path = self.data_dir / "download-history.jsonl"
+        if not path.exists():
+            return []
+        out = []
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return list(reversed(out))
+
+    def scanned_search(self, query):
+        query = (query or "").strip()
+        if not query:
+            return []
+        results = []
+        for job in self.jobs.values():
+            if (job.get("options") or {}).get("conversion_mode") != "telugu-text":
+                continue
+            try:
+                chapters, verses, _c, _i = self.load_book(job)
+            except Exception:
+                continue
+            for verse in verses:
+                text = verse.translation or verse.source_text or ""
+                pos = text.lower().find(query.lower())
+                if pos >= 0:
+                    results.append({
+                        "job_id": job["id"], "title": job.get("title"),
+                        "page": verse.source_page,
+                        "snippet": text[max(0, pos-60):pos+120]})
+                    if len(results) >= 100:
+                        return results
+        return results
+
+    def scanned_thumbnail(self, job) -> bytes:
+        """Cached first-page JPEG thumbnail for scanned-book cards."""
+        job_dir = self.job_dir(job["id"])
+        source = job_dir / "input.pdf"
+        if not source.is_file():
+            raise ValueError("Scanned PDF is not available")
+        cache = job_dir / "scanned-thumbnail.jpg"
+        if cache.is_file() and cache.stat().st_mtime >= source.stat().st_mtime:
+            return cache.read_bytes()
+        import io
+        from .pdf_pages import render_page
+        image = render_page(source, 1, 72).convert("RGB")
+        image.thumbnail((240, 320))
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=72)
+        data = buf.getvalue()
+        try:
+            cache.write_bytes(data)
+        except OSError:
+            pass
+        return data
+
+    def scanned_page(self, job, page_no):
+        import base64, io
+        from .pdf_pages import render_page
+        job_dir = self.job_dir(job["id"])
+        checkpoint = self._checkpoint_dir(job)
+        lines = []
+        boxes = checkpoint / f"page-{page_no:04d}.boxes.json"
+        if boxes.exists():
+            try:
+                lines = json.loads(boxes.read_text(encoding="utf-8")).get("lines") or []
+            except Exception:
+                lines = []
+        text = ""
+        try:
+            _ch, verses, _c, _i = self.load_book(job)
+            text = "\n\n".join(v.translation or v.source_text for v in verses
+                               if v.source_page == page_no)
+        except Exception:
+            pass
+        if not lines and text:
+            lines = [{"text": line, "confidence": None,
+                      "words": [{"text": w, "confidence": None}
+                                for w in line.split()]}
+                     for line in text.splitlines() if line.strip()]
+        spell = []
+        try:
+            from .scanned_features import check_telugu_spelling
+            spell = check_telugu_spelling(text)
+        except Exception:
+            spell = []
+        image = render_page(job_dir / "input.pdf", page_no, 150).convert("RGB")
+        buf = io.BytesIO(); image.save(buf, format="JPEG", quality=80)
+        return {"page": page_no, "text": text, "lines": lines,
+                "spellcheck": spell,
+                "image": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}
+
+    def scanned_correct(self, job, page_no, old, new):
+        if not old or not new:
+            raise ValueError("Word correction needs old and new text")
+        _ch, verses, _c, _i = self.load_book(job)
+        changed = 0
+        for verse in verses:
+            if verse.source_page != page_no:
+                continue
+            text = verse.translation or verse.source_text or ""
+            if old in text:
+                edited = text.replace(old, new, 1)
+                overrides = load_review_overrides(self.job_dir(job["id"]))
+                prior = overrides.get(verse.id) or {}
+                save_review_override(self.job_dir(job["id"]), verse.id,
+                                     {**prior, "translation": edited,
+                                      "source_text": verse.source_text,
+                                      "reviewed": True})
+                changed += 1
+                break
+        if not changed:
+            raise ValueError("Word not found on that page")
+        return {"saved": True, "changed": changed}
 
     def search(self, job: dict, query: str) -> list[dict]:
         chapters, verses, _cover, _intro = self.load_book(job)
@@ -1338,6 +2331,8 @@ class JobManager:
                         source_language=(job.get("options") or {}).get(
                             "source_language") or "sanskrit",
                         prose=(job.get("source_type") == "youtube"
+                               or (job.get("options") or {}).get(
+                                   "conversion_mode") == "telugu-text"
                                or (job.get("options") or {}).get(
                                    "source_language")
                                in {"hindi", "english"}))
@@ -1822,6 +2817,12 @@ class JobManager:
                             f"Website fetched: {data['title']!r}, "
                             f"{len(data['blocks'])} readable block(s)",
                             stage="download", progress=9)
+                elif job.get("source_type") == "import":
+                    if not (job_dir / "website.json").exists():
+                        raise ValueError("Imported book text is missing; create the import job again")
+                    self.emit(job, "progress",
+                              "Imported EPUB/DOCX/TXT/MD/HTML text ready; starting processing",
+                              stage="download", progress=9)
                 elif uploaded_bytes is not None:
                     job["status"] = "running"
                     self.emit(job, "progress",
@@ -1858,6 +2859,8 @@ class JobManager:
                 self.emit(job, "progress",
                           "YouTube transcript ready; starting processing"
                           if job.get("source_type") == "youtube"
+                          else "Imported text ready; starting processing"
+                          if job.get("source_type") == "import"
                           else "Website text ready; starting processing"
                           if job.get("source_type") == "website"
                           else "PDF ready; starting processing",
@@ -2223,6 +3226,95 @@ Do not share this code publicly.</p>
 </div></body></html>"""
 
 
+# -- Overall enhancements (Library/analytics/storage/backup/presets/...) --
+# Backend lives in telugu_book.app_enhancements (separate module). Imported
+# lazily so the Web UI still loads if that module is absent/older; the
+# endpoints then answer 503 instead of breaking every other view.
+def _app_enhancements():
+    try:
+        import importlib
+        return importlib.import_module("telugu_book.app_enhancements")
+    except Exception:
+        return None
+
+
+def _enh_call(name, *args, **kwargs):
+    """Call app_enhancements.<name>, dropping kwargs it does not accept."""
+    import inspect
+    module = _app_enhancements()
+    fn = getattr(module, name, None) if module is not None else None
+    if fn is None:
+        raise RuntimeError(
+            "Overall-enhancements backend (app_enhancements) is not "
+            "available in this install; reinstall the full zip "
+            "(including src) preserving .venv and web-data.")
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if params and not any(
+            q.kind == inspect.Parameter.VAR_KEYWORD
+            for q in params.values()):
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **kwargs)
+
+
+def _enh_payload(result, list_key="items"):
+    """Normalise backend returns (list/dict/other) to a JSON dict."""
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, (list, tuple)):
+        return {list_key: list(result)}
+    if result is None:
+        return {}
+    return {"result": result}
+
+
+def _zip_bytes(result) -> bytes:
+    """Accept bytes / path / {'bytes'|'path'|'file'} from the backend."""
+    if isinstance(result, (bytes, bytearray)):
+        return bytes(result)
+    if isinstance(result, dict):
+        for key in ("bytes", "data", "content"):
+            if isinstance(result.get(key), (bytes, bytearray)):
+                return bytes(result[key])
+        for key in ("path", "file", "filename", "zip_path"):
+            if result.get(key):
+                return Path(str(result[key])).read_bytes()
+    if isinstance(result, (str, Path)):
+        return Path(result).read_bytes()
+    raise ValueError("Backend did not return a ZIP file")
+
+
+def _ollama_models_detailed(
+        base_url: str = "http://127.0.0.1:11434") -> list[dict]:
+    """Installed Ollama models with sizes (localhost only, like
+    available_models); [] when Ollama is not reachable."""
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+                "localhost", "127.0.0.1", "::1"}:
+            return []
+        with urllib.request.urlopen(
+                base_url.rstrip("/") + "/api/tags", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return []
+    out = []
+    for item in payload.get("models", []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if name:
+            out.append({"name": name, "model": name,
+                        "size": item.get("size"),
+                        "size_bytes": item.get("size"),
+                        "modified_at": item.get("modified_at"),
+                        "details": item.get("details") or {}})
+    return out
+
+
+
 class WebApp:
     def __init__(self, data_dir: Path = Path("web-data"),
                  youtube_installer=None, telugu_ocr_installer=None,
@@ -2463,6 +3555,28 @@ class WebApp:
                               "& Access)"}, 403)
                 return False
 
+            def require_editor(self, action="edit") -> bool:
+                """Editor/admin only (viewer is read-only). Localhost is
+                admin. Used for backup/restore/cleanup/bulk-delete/
+                preset-save/model-test/library edits."""
+                return self.require_role(action)
+
+            def send_bytes(self, body, filename, content_type):
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def enh_jobs(self):
+                jobs = sorted(manager.jobs.values(),
+                              key=lambda j: j.get("created_at") or 0,
+                              reverse=True)
+                return [manager.public(j) for j in jobs]
+
             def require_local_admin(self) -> bool:
                 """Tools installation is localhost/admin only.
 
@@ -2623,6 +3737,229 @@ class WebApp:
                         models = available_models(url)
                         self.send_json({"models": models,
                                         "default_model": default_model(models)})
+                    elif path == "/api/download-history":
+                        if not role_can(self.role or "", "download-history"):
+                            self.send_json({"error": "Editor/admin only"}, 403)
+                        else:
+                            self.send_json({"history": manager.download_history()})
+                    elif path == "/api/scanned-search":
+                        q = (urllib.parse.parse_qs(parsed.query).get("q") or [""])[0]
+                        self.send_json({"results": manager.scanned_search(q)})
+                    elif match := re.fullmatch(r"/api/tools/([a-f0-9]{12})/([^/]+)", path):
+                        tool_dir = (manager.data_dir / "tools" / match.group(1)).resolve()
+                        tool_path = (tool_dir / Path(urllib.parse.unquote(match.group(2))).name).resolve()
+                        if tool_dir not in tool_path.parents or not tool_path.is_file():
+                            self.send_json({"error": "File not available"}, 404)
+                        else:
+                            body = tool_path.read_bytes()
+                            self.send_response(200)
+                            self.send_header("Content-Type", mimetypes.guess_type(tool_path.name)[0] or "application/octet-stream")
+                            self.send_header("Content-Disposition", f'attachment; filename="{tool_path.name}"')
+                            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-thumbnail", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            try:
+                                body = manager.scanned_thumbnail(job)
+                            except Exception:
+                                self.send_json({"error": "Thumbnail not available"}, 404)
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "image/jpeg")
+                                self.send_header("Cache-Control", "private, max-age=86400")
+                                self.send_header("Content-Length", str(len(body)))
+                                self.end_headers(); self.wfile.write(body)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-page", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            page = int((urllib.parse.parse_qs(parsed.query).get("page") or ["1"])[0])
+                            self.send_json(manager.scanned_page(job, page))
+                    elif path == "/api/library":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        def q1(*names):
+                            for n in names:
+                                if query.get(n):
+                                    return query[n][0]
+                            return ""
+                        fav = q1("favorite", "favourite")
+                        payload = _enh_payload(_enh_call(
+                            "library_view", self.enh_jobs(),
+                            manager.data_dir,
+                            query=q1("q", "query", "search"),
+                            source_type=q1("source_type", "type", "kind"),
+                            status=q1("status"), tag=q1("tag"),
+                            favorite=(True if fav in {"1", "true", "yes"}
+                                      else False if fav in
+                                      {"0", "false", "no"} else None),
+                            collection=q1("collection")), "items")
+                        if "items" not in payload:
+                            for key in ("books", "jobs", "entries",
+                                        "library", "results"):
+                                if isinstance(payload.get(key), list):
+                                    payload["items"] = payload[key]
+                                    break
+                        payload.setdefault("items", [])
+                        if "duplicate_groups" not in payload:
+                            try:
+                                payload["duplicate_groups"] = _enh_call(
+                                    "duplicate_groups", self.enh_jobs())
+                            except Exception:
+                                payload["duplicate_groups"] = []
+                        if "meta" not in payload:
+                            try:
+                                payload["meta"] = _enh_call(
+                                    "load_library_meta", manager.data_dir)
+                            except Exception:
+                                payload["meta"] = {}
+                        payload["role"] = self.role
+                        self.send_json(payload)
+                    elif path == "/api/analytics":
+                        payload = _enh_payload(_enh_call(
+                            "analytics", self.enh_jobs(),
+                            manager.data_dir), "analytics")
+                        payload.setdefault("build", APP_BUILD)
+                        self.send_json(payload)
+                    elif path == "/api/storage":
+                        self.send_json(_enh_payload(_enh_call(
+                            "storage_report", manager.data_dir,
+                            self.enh_jobs()), "storage"))
+                    elif path == "/api/cleanup":
+                        if not self.require_editor("settings"):
+                            return
+                        self.send_json(_enh_payload(_enh_call(
+                            "cleanup_candidates", manager.data_dir),
+                            "candidates"))
+                    elif path == "/api/backup":
+                        # Backup download is editor/admin only: it
+                        # contains every book/checkpoint on the Mac.
+                        if not self.require_editor("settings"):
+                            return
+                        body = _zip_bytes(_enh_call(
+                            "create_backup_zip", manager.data_dir))
+                        self.send_bytes(
+                            body, "telugu-book-backup.zip",
+                            "application/zip")
+                    elif path == "/api/diagnostics":
+                        models = _ollama_models_detailed()
+                        payload = _enh_payload(_enh_call(
+                            "diagnostics", manager.data_dir,
+                            models=models,
+                            setup={"build": APP_BUILD}), "checks")
+                        payload.setdefault("build", APP_BUILD)
+                        self.send_json(payload)
+                    elif path == "/api/presets":
+                        payload = _enh_payload(_enh_call(
+                            "list_presets", manager.data_dir), "presets")
+                        if "presets" not in payload:
+                            for key in ("items", "templates"):
+                                if isinstance(payload.get(key), list):
+                                    payload["presets"] = payload[key]
+                                    break
+                        payload.setdefault("presets", [])
+                        payload["role"] = self.role
+                        self.send_json(payload)
+                    elif path == "/api/models/manager":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        url = (query.get("llm_url") or
+                               ["http://127.0.0.1:11434"])[0]
+                        detailed = _ollama_models_detailed(url)
+                        try:
+                            result = _enh_call("model_manager", detailed)
+                        except TypeError:
+                            result = _enh_call(
+                                "model_manager",
+                                [m["name"] for m in detailed])
+                        payload = _enh_payload(result, "models")
+                        if "models" not in payload:
+                            for key in ("items", "installed"):
+                                if isinstance(payload.get(key), list):
+                                    payload["models"] = payload[key]
+                                    break
+                        payload.setdefault("models", detailed)
+                        payload.setdefault(
+                            "default_model",
+                            default_model([m["name"] for m in detailed]))
+                        payload["role"] = self.role
+                        self.send_json(payload)
+
+                    elif path == "/api/studio/overview":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        job = self.job_or_404((query.get("job_id") or [""])[0])
+                        if job:
+                            payload = manager.studio_overview(job)
+                            payload["role"] = self.role
+                            self.send_json(payload)
+                    elif path == "/api/productivity/overview":
+                        payload = manager.productivity_overview()
+                        payload["role"] = self.role
+                        self.send_json(payload)
+                    elif path == "/api/productivity/search":
+                        query = urllib.parse.parse_qs(parsed.query)
+                        q = (query.get("q") or [""])[0]
+                        ids = [i for i in (query.get("book_ids") or [""])[0].split(",") if i]
+                        fields = [f for f in (query.get("fields") or [""])[0].split(",") if f]
+                        self.send_json({"results": _prod.search_books(
+                            manager._book_dicts(ids or None), q,
+                            fields=fields or None,
+                            kinds=[k for k in (query.get("kinds") or [""])[0].split(",") if k] or None,
+                            limit=100)})
+                    elif path == "/api/productivity/quality":
+                        books = manager._book_dicts()
+                        self.send_json({"queue": _prod.quality_queue(books, limit=300),
+                                        "summary": _prod.quality_summary(books),
+                                        "correction_progress": _prod.correction_progress(books)})
+                    elif path == "/api/productivity/resources":
+                        self.send_json(manager.resources())
+                    elif path == "/api/productivity/inbox":
+                        self.send_json(manager.inbox_status())
+                    elif path in {"/api/productivity/catalog.csv",
+                                  "/api/productivity/catalog.json"}:
+                        try:
+                            meta = _enh_call("load_library_meta", manager.data_dir)
+                        except Exception:
+                            meta = {}
+                        jobs = [manager.public(j) for j in manager.jobs.values()]
+                        if path.endswith(".csv"):
+                            self.send_bytes(_pops.export_library_catalog_csv(
+                                jobs, library_meta=meta).encode("utf-8"),
+                                "library-catalog.csv", "text/csv; charset=utf-8")
+                        else:
+                            self.send_bytes(_pops.export_library_catalog_json(
+                                jobs, library_meta=meta).encode("utf-8"),
+                                "library-catalog.json", "application/json")
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/reading", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            self.send_json(manager.reading_book(job))
+                    elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/export/(annotations|chat|study|flashcards)\.(md|txt|csv)", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            kind, ext = match.group(2), match.group(3)
+                            book = manager.book_dict(job)
+                            if kind == "flashcards":
+                                cards = _prod.flashcards_from_pratipadartha(
+                                    book, book_title=book["title"],
+                                    include_context=True)
+                                body = _prod.flashcards_to_anki_csv(cards)
+                                name, ctype = "flashcards-anki.csv", "text/csv; charset=utf-8"
+                            else:
+                                fmt = "markdown" if ext == "md" else "txt"
+                                if kind == "annotations":
+                                    body = _prod.export_annotations(
+                                        book["notes"], book_title=book["title"], format=fmt)
+                                elif kind == "chat":
+                                    body = _prod.export_chat(
+                                        book["chat"], book_title=book["title"], format=fmt)
+                                else:
+                                    body = _prod.export_study_notes(
+                                        book["notes"], book["chat"],
+                                        book_title=book["title"], format=fmt)
+                                name = f"{kind}.{ext}"
+                                ctype = "text/markdown; charset=utf-8" if ext == "md" else "text/plain; charset=utf-8"
+                            self.send_bytes(body.encode("utf-8"),
+                                            f"{_slug(job['title'])}-{name}", ctype)
                     elif path == "/api/jobs":
                         jobs = sorted(manager.jobs.values(),
                                       key=lambda j: j["created_at"], reverse=True)
@@ -2763,6 +4100,7 @@ class WebApp:
                 path = (job_dir / name if name in {"input.pdf", "source.html"}
                         else job_dir / "output" / name)
                 body = path.read_bytes()
+                manager.record_download(job, name, self.role)
                 self.send_response(200)
                 self.send_header(
                     "Content-Type",
@@ -3071,6 +4409,94 @@ class WebApp:
                                 self.send_json({"deleted": deleted})
                             else:
                                 raise ValueError("Unknown notes action")
+                    elif path in {"/api/scanned-tools", "/api/scanned-preview"}:
+                        if not self.require_role("create"):
+                            return
+                        content_type = self.headers.get("Content-Type", "")
+                        fields, files = parse_multipart(self.read_body(), content_type)
+                        pdf_files = [(k, files[k]) for k in sorted(files) if k == "pdf" or k.startswith("pdf_")]
+                        if not pdf_files:
+                            raise ValueError("Choose PDF file(s) first")
+                        for _k, (_fn, data) in pdf_files:
+                            if not data.startswith(b"%PDF-"):
+                                raise ValueError("Selected file is not a PDF")
+                        if path == "/api/scanned-preview":
+                            import base64 as _b64, io as _io, tempfile as _tf
+                            from .pdf_pages import render_page as _render
+                            with _tf.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                                tmp.write(pdf_files[0][1][1]); tmp_path = Path(tmp.name)
+                            try:
+                                image = _render(tmp_path, 1, 150).convert("RGB")
+                                angle, crop_box = 0, None
+                                try:
+                                    from .scanned_features import estimate_skew_angle
+                                    angle = estimate_skew_angle(image)
+                                except Exception:
+                                    pass
+                                buf = _io.BytesIO(); image.save(buf, format="JPEG", quality=80)
+                                self.send_json({"angle": angle, "crop_box": crop_box,
+                                                "image": "data:image/jpeg;base64," + _b64.b64encode(buf.getvalue()).decode()})
+                            finally:
+                                tmp_path.unlink(missing_ok=True)
+                        else:
+                            from . import scanned_tools as _tools
+                            tool_id = uuid.uuid4().hex[:12]
+                            tool_dir = manager.data_dir / "tools" / tool_id
+                            tool_dir.mkdir(parents=True, exist_ok=True)
+                            inputs = []
+                            for i, (_k, (filename, data)) in enumerate(pdf_files):
+                                dest = tool_dir / f"input-{i}-{_safe_filename(filename)}"
+                                dest.write_bytes(data); inputs.append(dest)
+                            action = fields.get("action") or "compress"
+                            out_dir = tool_dir / "output"
+                            out_dir.mkdir(parents=True, exist_ok=True)
+                            ranges = fields.get("ranges") or ""
+                            if action == "compress":
+                                outputs = []
+                                for inp in inputs:
+                                    dest = out_dir / f"{inp.stem}-compressed.pdf"
+                                    _tools.compress_pdf(
+                                        inp, dest, quality=fields.get(
+                                            "quality") or "balanced")
+                                    outputs.append(dest)
+                            elif action == "split":
+                                result = _tools.split_pdf(
+                                    inputs[0], out_dir,
+                                    ranges=ranges or None,
+                                    every_n=None if ranges else 10)
+                                outputs = [Path(x) for x in
+                                           result.get("outputs") or
+                                           sorted(out_dir.glob("*.pdf"))]
+                            elif action == "merge":
+                                dest = out_dir / "merged.pdf"
+                                _tools.merge_pdfs(inputs, dest,
+                                                  add_file_bookmarks=True)
+                                outputs = [dest]
+                            elif action == "extract_pages":
+                                dest = out_dir / "extracted-pages.pdf"
+                                _tools.extract_pages(
+                                    inputs[0], dest, ranges or "1")
+                                outputs = [dest]
+                            elif action == "extract_images":
+                                dest = out_dir / "extracted-images.zip"
+                                _tools.extract_images_zip(inputs[0], dest)
+                                outputs = [dest]
+                            else:
+                                raise ValueError("Unknown PDF tool action")
+                            self.send_json({"files": [
+                                {"name": Path(o).name, "size": Path(o).stat().st_size,
+                                 "url": f"/api/tools/{tool_id}/{urllib.parse.quote(Path(o).name)}"}
+                                for o in outputs]})
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-correct", path):
+                        if not self.require_role("edit"):
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            payload = json.loads(self.read_body() or b"{}")
+                            self.send_json(manager.scanned_correct(
+                                job, int(payload.get("page") or 1),
+                                str(payload.get("old") or ""),
+                                str(payload.get("new") or "")))
                     elif path == "/api/jobs":
                         if not self.require_role("create"):
                             return
@@ -3173,10 +4599,379 @@ class WebApp:
                             shutil.rmtree(manager.job_dir(job["id"]),
                                           ignore_errors=True)
                             self.send_json({"deleted": job["id"]})
+                    elif path == "/api/library" or re.fullmatch(
+                            r"/api/library/([a-f0-9]{12})", path):
+                        if not self.require_editor("edit"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        match = re.fullmatch(
+                            r"/api/library/([a-f0-9]{12})", path)
+                        job_id = (match.group(1) if match else
+                                  str(payload.get("job_id")
+                                      or payload.get("id") or ""))
+                        if job_id not in manager.jobs:
+                            self.send_json({"error": "Job not found"}, 404)
+                            return
+                        tags = payload.get("tags")
+                        if isinstance(tags, str):
+                            tags = [t.strip() for t in
+                                    re.split(r"[,;]", tags) if t.strip()]
+                        result = _enh_call(
+                            "update_library_entry", manager.data_dir,
+                            job_id, tags=tags,
+                            favorite=payload.get("favorite",
+                                                 payload.get("favourite")),
+                            collection=payload.get("collection"))
+                        self.send_json(_enh_payload(result, "entry"))
+                    elif path == "/api/cleanup":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        categories = (payload.get("categories")
+                                      or payload.get("selected")
+                                      or payload.get("category") or [])
+                        if isinstance(categories, str):
+                            categories = [categories]
+                        if not categories:
+                            raise ValueError(
+                                "Choose at least one cleanup category")
+                        result = _enh_call(
+                            "perform_cleanup", manager.data_dir,
+                            list(categories))
+                        self.send_json(_enh_payload(result, "cleaned"))
+                    elif path == "/api/backup":
+                        if not self.require_editor("settings"):
+                            return
+                        body = _zip_bytes(_enh_call(
+                            "create_backup_zip", manager.data_dir))
+                        self.send_bytes(body, "telugu-book-backup.zip",
+                                        "application/zip")
+                    elif path == "/api/restore":
+                        if not self.require_editor("settings"):
+                            return
+                        if any(j.get("status") in
+                               {"queued", "running", "downloading"}
+                               for j in manager.jobs.values()):
+                            self.send_json(
+                                {"error": "Stop the running book before "
+                                          "restoring a backup"}, 409)
+                            return
+                        content_type = self.headers.get(
+                            "Content-Type", "")
+                        body = self.read_body()
+                        if content_type.startswith("multipart/form-data"):
+                            _fields, files = parse_multipart(
+                                body, content_type)
+                            if not files:
+                                raise ValueError(
+                                    "Choose a backup ZIP file first")
+                            body = next(iter(files.values()))[1]
+                        if not body.startswith(b"PK"):
+                            raise ValueError(
+                                "That file is not a backup ZIP")
+                        result = _enh_call(
+                            "restore_backup_zip", manager.data_dir, body)
+                        # Reload restored jobs so Library/My Books agree.
+                        manager.jobs.clear()
+                        manager._load_existing()
+                        manager.job_queue.prune(set(manager.jobs))
+                        payload = _enh_payload(result, "restored")
+                        payload["jobs"] = len(manager.jobs)
+                        self.send_json(payload)
+                    elif path == "/api/presets":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        name = str(payload.get("name") or "").strip()
+                        kind = str(payload.get("kind") or "new").strip()
+                        settings = payload.get("settings")
+                        if not name:
+                            raise ValueError("Give the preset a name")
+                        if not isinstance(settings, dict):
+                            raise ValueError("Preset settings are missing")
+                        result = _enh_call(
+                            "save_preset", manager.data_dir, name, kind,
+                            settings)
+                        self.send_json(_enh_payload(result, "preset"))
+                    elif path == "/api/presets/delete":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        result = _enh_call(
+                            "delete_preset", manager.data_dir,
+                            str(payload.get("name") or ""),
+                            str(payload.get("kind") or "new"))
+                        self.send_json(_enh_payload(result, "deleted"))
+                    elif path == "/api/models/test":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        model = str(payload.get("model") or "").strip()
+                        if not model:
+                            raise ValueError("Choose a model to test")
+                        backend = str(payload.get("backend")
+                                      or payload.get("llm_backend")
+                                      or "ollama")
+                        if backend not in {"ollama", "llamacpp"}:
+                            raise ValueError("Unknown local LLM backend")
+                        url = str(payload.get("llm_url")
+                                  or "http://127.0.0.1:11434")
+                        try:
+                            timeout = max(5, min(60, int(
+                                payload.get("timeout") or 30)))
+                        except (TypeError, ValueError):
+                            timeout = 30
+                        started = time.time()
+                        try:
+                            # LocalLLM refuses non-localhost URLs.
+                            llm = LocalLLM(backend, model, url,
+                                           timeout=timeout, retries=1)
+                            reply = generate_local(
+                                llm, "Reply with one short word.",
+                                "Reply with: OK", max_tokens=16,
+                                temperature=0)
+                            self.send_json({
+                                "ok": True, "model": model,
+                                "reply": str(reply)[:200],
+                                "seconds": round(time.time() - started, 2)})
+                        except Exception as exc:
+                            self.send_json({
+                                "ok": False, "model": model,
+                                "error": str(exc),
+                                "seconds": round(time.time() - started, 2)})
+
+                    elif path == "/api/productivity/quality/action":
+                        if not self.require_editor("edit"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        action = str(payload.get("action") or "")
+                        items = payload.get("items") or []
+                        approved, queued, skipped = 0, [], []
+                        if action == "approve":
+                            for item in items:
+                                job = manager.jobs.get(str(item.get("book_id") or ""))
+                                verse_id = str(item.get("verse_id") or "")
+                                if not job or not verse_id:
+                                    skipped.append(item); continue
+                                overrides = load_review_overrides(manager.job_dir(job["id"]))
+                                prior = overrides.get(verse_id) or {}
+                                save_review_override(manager.job_dir(job["id"]), verse_id,
+                                                     {**prior, "reviewed": True})
+                                approved += 1
+                        elif action == "rerun":
+                            # Existing selective quality re-run runs on
+                            # Resume with a quality model; queue each
+                            # affected book once (checkpoints reused).
+                            seen = set()
+                            for item in items:
+                                jid = str(item.get("book_id") or "")
+                                if jid in seen:
+                                    continue
+                                seen.add(jid)
+                                job = manager.jobs.get(jid)
+                                if not job or job.get("status") in {"queued", "running", "downloading"}:
+                                    skipped.append(item); continue
+                                try:
+                                    manager.resume(job, quality_model=str(
+                                        payload.get("quality_model") or "") or None)
+                                    queued.append(jid)
+                                except Exception:
+                                    skipped.append(item)
+                        else:
+                            raise ValueError("Choose approve or rerun")
+                        self.send_json({"approved": approved, "queued": queued,
+                                        "skipped": len(skipped)})
+                    elif path == "/api/productivity/metadata":
+                        if not self.require_editor("edit"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        ids = [str(i) for i in payload.get("ids") or []]
+                        ids = [i for i in ids if i in manager.jobs]
+                        if not ids:
+                            raise ValueError("Select at least one book")
+                        title = str(payload.get("title") or "").strip()
+                        author = payload.get("author")
+                        tags = payload.get("tags")
+                        if isinstance(tags, str):
+                            tags = [t.strip() for t in re.split(r"[,;]", tags) if t.strip()]
+                        collection = payload.get("collection")
+                        for jid in ids:
+                            job = manager.jobs[jid]
+                            if title:
+                                # Bulk rename: same title only sensible
+                                # for one book; suffix others to avoid
+                                # identical names.
+                                job["title"] = title if len(ids) == 1 else f"{title} ({jid[:4]})"
+                                if isinstance(job.get("options"), dict):
+                                    job["options"]["title"] = job["title"]
+                            if author is not None:
+                                job["author"] = str(author).strip()[:200]
+                            manager._save(job)
+                            if tags is not None or collection is not None:
+                                _enh_call("update_library_metadata",
+                                          manager.data_dir, jid,
+                                          tags=tags, collection=collection)
+                        self.send_json({"updated": ids})
+                    elif path == "/api/productivity/queue":
+                        if not self.require_editor("queue"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        state = manager._productive_state()
+                        action = str(payload.get("action") or "")
+                        if action == "pause":
+                            state["queue"] = _pops.pause_queue(state.get("queue"), reason="Paused from Productivity")
+                        elif action == "resume":
+                            state["queue"] = _pops.resume_queue(state.get("queue"))
+                        elif action == "schedule":
+                            state["queue"] = _pops.set_queue_schedule(
+                                state.get("queue"),
+                                enabled=bool(payload.get("enabled")),
+                                start=payload.get("start") or "22:00",
+                                end=payload.get("end") or "07:00")
+                        else:
+                            raise ValueError("Choose pause, resume or schedule")
+                        manager._save_productive_state(state)
+                        if action == "resume" or (action == "schedule" and manager.queue_gate().get("can_run")):
+                            manager._ensure_queue_worker()
+                        self.send_json({"queue_gate": manager.queue_gate(),
+                                        "queue": manager.queue_status()})
+                    elif path == "/api/productivity/inbox/queue":
+                        if not self.require_editor("create"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        self.send_json(manager.inbox_queue(payload.get("options") or {}))
+                    elif path == "/api/productivity/inbox/upload":
+                        if not self.require_editor("upload"):
+                            return
+                        body = self.read_body()
+                        _fields, files = parse_multipart(
+                            body, self.headers.get("Content-Type", ""))
+                        if not files:
+                            raise ValueError("Choose PDF file(s) first")
+                        folder = manager.data_dir / "inbox"
+                        folder.mkdir(parents=True, exist_ok=True)
+                        saved = []
+                        for filename, data in files.values():
+                            name = Path(filename).name
+                            if not name.lower().endswith(".pdf") or not data.startswith(b"%PDF"):
+                                continue
+                            target = folder / name
+                            if target.exists():
+                                target = folder / f"{target.stem}-{uuid.uuid4().hex[:6]}.pdf"
+                            target.write_bytes(data)
+                            saved.append(target.name)
+                        if not saved:
+                            raise ValueError("No valid PDF files were uploaded")
+                        self.send_json({"saved": saved, **manager.inbox_queue({})})
+                    elif path == "/api/productivity/autobackup":
+                        if not self.require_editor("settings"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        state = manager._productive_state()
+                        ab = state.get("autobackup") or {}
+                        for key in ("enabled", "interval_hours", "keep"):
+                            if key in payload:
+                                ab[key] = payload[key]
+                        ab["enabled"] = bool(ab.get("enabled"))
+                        ab["interval_hours"] = max(1, min(720, float(ab.get("interval_hours") or 24)))
+                        ab["keep"] = max(1, min(100, int(ab.get("keep") or 7)))
+                        state["autobackup"] = ab
+                        manager._save_productive_state(state)
+                        result = {"autobackup": ab}
+                        if payload.get("run_now"):
+                            result.update(manager.run_autobackup(force=True))
+                        elif ab["enabled"]:
+                            result.update(manager.run_autobackup())
+                        self.send_json(result)
+                    elif path == "/api/studio/action":
+                        payload = json.loads(self.read_body() or b"{}")
+                        job = manager.jobs.get(str(payload.get("job_id") or ""))
+                        if not job:
+                            raise ValueError("Choose a processed book first")
+                        action = str(payload.get("action") or "")
+                        read_actions = {"ocr_diff", "dict_export", "terminology",
+                                        "compare_models", "consistency",
+                                        "incremental_plan", "version_diff",
+                                        "annotations_export", "change_list",
+                                        "proofread", "sanskrit_analysis",
+                                        "parallel_export"}
+                        if action not in read_actions and not self.require_editor("edit"):
+                            return
+                        self.send_json(manager.studio_action(
+                            job, action, payload.get("payload") or {}))
+                    elif path == "/api/productivity/compare":
+                        payload = json.loads(self.read_body() or b"{}")
+                        left = manager.jobs.get(str(payload.get("left") or ""))
+                        right = manager.jobs.get(str(payload.get("right") or ""))
+                        if not left or not right:
+                            raise ValueError("Choose two processed books to compare")
+                        self.send_json(_prod.compare_books(
+                            manager.book_dict(left), manager.book_dict(right)))
+                    elif path == "/api/jobs/bulk-export":
+                        # Download only: viewer may export, like other
+                        # book downloads. Bulk delete below is editor-only.
+                        payload = json.loads(self.read_body() or b"{}")
+                        ids = [str(i) for i in (payload.get("ids")
+                                                or payload.get("job_ids")
+                                                or [])]
+                        ids = [i for i in ids if i in manager.jobs]
+                        if not ids:
+                            raise ValueError("Select at least one book")
+                        body = _zip_bytes(_enh_call(
+                            "bulk_export_zip", manager.data_dir,
+                            self.enh_jobs(), ids))
+                        self.send_bytes(body, "telugu-books-export.zip",
+                                        "application/zip")
+                    elif path == "/api/jobs/bulk-delete":
+                        if not self.require_editor("delete"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        ids = [str(i) for i in (payload.get("ids")
+                                                or payload.get("job_ids")
+                                                or [])]
+                        deleted, skipped = [], []
+                        for job_id in ids:
+                            job = manager.jobs.get(job_id)
+                            if not job or job.get("status") in {
+                                    "queued", "running", "downloading"}:
+                                skipped.append(job_id)
+                                continue
+                            manager.job_queue.cancel(job_id)
+                            manager.jobs.pop(job_id, None)
+                            shutil.rmtree(manager.job_dir(job_id),
+                                          ignore_errors=True)
+                            deleted.append(job_id)
+                        self.send_json({"deleted": deleted,
+                                        "skipped": skipped})
                     else:
                         self.send_json({"error": "Not found"}, 404)
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 400)
+                except Exception as exc:
+                    self.send_json({"error": str(exc)}, 500)
+
+            def do_DELETE(self):
+                parsed = urllib.parse.urlparse(self.path)
+                try:
+                    if not self.is_authorized():
+                        self.send_json(
+                            {"error": "Access code required"}, 401)
+                        return
+                    if not self.csrf_ok():
+                        self.send_json(
+                            {"error": "Cross-site request blocked"}, 403)
+                        return
+                    if parsed.path == "/api/presets":
+                        if not self.require_editor("settings"):
+                            return
+                        query = urllib.parse.parse_qs(parsed.query)
+                        result = _enh_call(
+                            "delete_preset", manager.data_dir,
+                            (query.get("name") or [""])[0],
+                            (query.get("kind") or ["new"])[0])
+                        self.send_json(_enh_payload(result, "deleted"))
+                    else:
+                        self.send_json({"error": "Not found"}, 404)
                 except Exception as exc:
                     self.send_json({"error": str(exc)}, 500)
 
@@ -3185,24 +4980,61 @@ class WebApp:
                 body = self.read_body()
                 if content_type.startswith("multipart/form-data"):
                     fields, files = parse_multipart(body, content_type)
-                    if "pdf" not in files:
+                    if "import_file" in files:
+                        filename, data = files["import_file"]
+                        parsed = parse_source_import(Path(filename).name, data)
+                        options = _options_from(fields)
+                        options["pages"] = None
+                        if options["sample"] and not options["max_verses"]:
+                            options["max_verses"] = 12
+                        if not options.get("title"): options["title"] = parsed.get("title") or Path(filename).stem
+                        if not options.get("source_note"):
+                            options["source_note"] = f"Imported from {filename}" + (f" by {parsed['author']}" if parsed.get("author") else "")
+                        job = manager.create_job(options, {"type": "import", "name": Path(filename).name, "title": options["title"]})
+                        blocks = []
+                        for chapter in parsed.get("chapters") or []:
+                            if chapter.get("title"): blocks.append({"kind":"heading","level":2,"text":chapter["title"]})
+                            for para in chapter.get("paragraphs") or []:
+                                blocks.append({"kind":"paragraph","level":0,"text":para})
+                        payload = {"title": parsed.get("title") or options["title"], "blocks": blocks,
+                                   "text": parsed.get("text") or "", "import_summary": import_summary(parsed)}
+                        (manager.job_dir(job["id"])/"website.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                        (manager.job_dir(job["id"])/"source-import.json").write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+                        manager.emit(job, "progress", f"Imported {filename}: {len(blocks)} block(s)", stage="download", progress=5)
+                        manager.start(job)
+                        self.send_json({"job": manager.public(job), "jobs": [manager.public(job)]}, 201)
+                        return
+                    pdf_files = [files[k] for k in sorted(files)
+                                 if k == "pdf" or k.startswith("pdf_")]
+                    if not pdf_files:
                         raise ValueError("Choose a local PDF file first")
-                    filename, data = files["pdf"]
-                    if not data.startswith(b"%PDF-"):
-                        raise ValueError("Selected file is not a PDF")
+                    if len(pdf_files) > 50:
+                        raise ValueError("Batch limit is 50 PDFs")
+                    for filename, data in pdf_files:
+                        if not data.startswith(b"%PDF-"):
+                            raise ValueError(
+                                f"Selected file is not a PDF: {filename}")
                     options = _options_from(fields)
                     if options["source_language"] == "auto":
                         raise ValueError(
                             "Source language Auto is for Website/YouTube "
                             "URL sources; choose Sanskrit, Telugu, Hindi "
                             "or English for a PDF")
-                    job = manager.create_job(options, {
-                        "type": "upload", "name": _safe_filename(filename),
-                        "title": Path(filename).stem})
-                    manager.emit(job, "progress",
-                                 f"Uploaded {filename} ({len(data) / 1e6:.1f} MB)",
-                                 stage="download", progress=5)
-                    manager.start(job, uploaded_bytes=data)
+                    jobs = []
+                    for filename, data in pdf_files:
+                        job = manager.create_job(options, {
+                            "type": "upload",
+                            "name": _safe_filename(filename),
+                            "title": Path(filename).stem})
+                        manager.emit(
+                            job, "progress",
+                            f"Uploaded {filename} ({len(data) / 1e6:.1f} MB)"
+                            + (f" · batch {len(jobs)+1}/{len(pdf_files)}"
+                               if len(pdf_files) > 1 else ""),
+                            stage="download", progress=5)
+                        manager.start(job, uploaded_bytes=data)
+                        jobs.append(job)
+                    job = jobs[0]
                 else:
                     payload = json.loads(body or b"{}")
                     url = (payload.get("url") or "").strip()
@@ -3253,7 +5085,7 @@ class WebApp:
                         else f"URL received: {url}",
                         stage="download", progress=1)
                     manager.start(job)
-                self.send_json({"job": manager.public(job)}, 201)
+                self.send_json({"job": manager.public(job), "jobs": [manager.public(j) for j in locals().get("jobs", [job])]}, 201)
 
         return Handler
 
@@ -3646,6 +5478,57 @@ background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);fo
 #downloads a.primary-download{grid-column:1/-1;padding:22px 20px;font-size:19px;font-weight:850;border:2px solid var(--gold);background:linear-gradient(145deg,#fff8e6,#fff)}
 #downloads a.primary-download .dlicon{width:48px;height:48px;font-size:22px}
 #downloads a.small-download{padding:9px 13px;font-size:13px;box-shadow:none}
+.scan-hero{background:linear-gradient(135deg,var(--navy),#27408b 55%,var(--violet));color:#fff;border-radius:19px;padding:24px 24px 20px;margin-bottom:18px}
+.scan-hero h2{color:#fff;margin:0 0 7px;font-size:25px}.scan-hero p{color:#dbe4fb;margin:0;line-height:1.6}
+.scan-hero .scan-badges{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.scan-hero .scan-badges span{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.35);border-radius:99px;padding:4px 12px;font-size:12.5px;font-weight:700}
+.dropzone{border:2px dashed var(--line2);border-radius:17px;padding:26px 18px;text-align:center;background:#fbfcff;cursor:pointer;transition:border-color .15s,background .15s}
+.dropzone:hover,.dropzone.dragover{border-color:var(--gold);background:#fff8e6}
+.dropzone .dz-title{font-size:17px;font-weight:850;color:var(--navy)}
+.dropzone .dz-sub{color:var(--muted);font-size:13px;margin-top:5px}
+.fileinfo{display:none;margin-top:11px;background:#f4f7ff;border:1px solid var(--line);border-radius:13px;padding:11px 14px;font-size:13.5px}
+.fileinfo.show{display:block}
+.scan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:13px;margin-top:6px}
+.scan-card{border:1.5px solid var(--line);border-radius:16px;padding:15px 16px;background:#fff}
+.scan-card h3{margin:0 0 9px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--blue)}
+.quality-cards{display:grid;gap:9px}
+.quality-card{display:flex;gap:10px;align-items:flex-start;border:1.5px solid var(--line);border-radius:13px;padding:11px 13px;cursor:pointer;background:#fff}
+.quality-card:has(input:checked){border-color:var(--gold);background:#fff8e6}
+.quality-card b{display:block;color:var(--navy)}.quality-card small{color:var(--muted);line-height:1.45}
+.output-list{display:grid;gap:8px}.output-list label.check{margin:0}
+.scan-progress{height:13px;background:#e8edf8;border-radius:99px;overflow:hidden;margin:10px 0 6px}
+.scan-progress i{display:block;height:100%;background:linear-gradient(90deg,var(--blue),var(--violet));border-radius:99px;transition:width .3s}
+.pagechips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;max-height:132px;overflow:auto}
+.pagechip{font-size:11.5px;font-weight:750;border-radius:99px;padding:3px 10px;background:#e2f4e9;color:var(--ok)}
+.pagechip.unreadable{background:#fde8e6;color:var(--bad)}
+.sizecards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:11px;margin-top:12px}
+.sizecard{border:1px solid var(--line);border-radius:14px;padding:12px 14px;background:#fbfcff}
+.sizecard b{display:block;font-size:19px;color:var(--navy)}.sizecard small{color:var(--muted)}
+.sizebar{height:9px;background:#e8edf8;border-radius:99px;margin-top:8px;overflow:hidden}
+.sizebar i{display:block;height:100%;background:linear-gradient(90deg,var(--gold2),var(--gold))}
+.previewbox{margin-top:12px;background:#fffdf4;border:1px solid #eadfae;border-radius:14px;padding:13px 15px;white-space:pre-wrap;line-height:1.65;font-size:14px;max-height:190px;overflow:auto}
+.recent-scan{display:grid;gap:9px;margin-top:10px}
+.recent-scan .recent-row{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:13px;padding:10px 13px;background:#fff;flex-wrap:wrap}
+.recent-scan .recent-row b{color:var(--navy)}
+.scan-library{border:2px solid #d5deee;background:linear-gradient(180deg,#f8faff,#fff);border-radius:19px;padding:17px;margin:17px 0}
+.scan-library-head{display:flex;gap:12px;align-items:flex-start;justify-content:space-between}.scan-library-head h3{margin:0;color:var(--navy);font-size:20px}.scan-library-head p{margin:4px 0 0;color:var(--muted)}
+.scan-count{flex:0 0 auto;background:var(--navy);color:#fff;border-radius:99px;padding:5px 11px;font-weight:800;font-size:12.5px}
+.scan-library-tools{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.scan-library-tools input[type=search]{flex:1 1 240px;margin:0}.scan-sort{display:flex;align-items:center;gap:7px;font-weight:750;color:var(--navy)}.scan-sort select{margin:0;width:auto}
+.scan-filters{margin-top:11px}.scan-book-grid{grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));margin-top:13px}
+.scan-book-card{position:relative;display:grid;grid-template-columns:72px 1fr;gap:13px;border:2px solid var(--line);border-radius:17px;padding:13px;background:#fff;cursor:pointer;min-width:0;transition:border-color .15s,box-shadow .15s,transform .12s}
+.scan-book-card:hover{border-color:var(--gold);transform:translateY(-2px);box-shadow:var(--shadow)}
+.scan-book-card:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.scan-book-card.selected{border-color:var(--gold);background:linear-gradient(180deg,#fffdf4,#fdf6dd);box-shadow:0 0 0 2px rgba(201,162,39,.35),var(--shadow)}
+.scan-thumb{width:72px;height:96px;border-radius:8px;overflow:hidden;background:linear-gradient(150deg,#1b2f73,#3157d5 65%,#7a5c08);color:var(--gold2);display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:850;box-shadow:inset 4px 0 0 rgba(236,210,122,.75)}
+.scan-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.scan-book-main{min-width:0}.scan-book-title{color:var(--navy);font-weight:850;font-size:16px;line-height:1.3;overflow-wrap:anywhere}
+.scan-book-file{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.scan-book-meta{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}.scan-selected-badge{display:inline-block;background:var(--gold);color:var(--navy);border-radius:99px;padding:2px 9px;font-size:11.5px;font-weight:850;margin-bottom:6px}
+.scan-book-actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:7px}.scan-book-actions button,.scan-book-actions a.btn{min-height:40px;padding:8px 12px;border-radius:10px;font-weight:750;text-decoration:none;display:inline-flex;align-items:center}
+.scan-book-actions a.btn{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+.scan-empty{grid-column:1/-1;text-align:center;border:1.5px dashed var(--line2);border-radius:15px;padding:24px 16px;color:var(--muted);background:#fff}
+@media(max-width:560px){.scan-library{padding:13px}.scan-book-card{grid-template-columns:58px 1fr}.scan-thumb{width:58px;height:78px}.scan-library-tools{display:grid}.scan-sort select{flex:1}}
+.scan-editor{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:13px;margin-top:12px}.scan-editor img{width:100%;border:1px solid var(--line);border-radius:12px}.conf-low{background:#ffe1e0;border-radius:4px;padding:1px 3px;cursor:pointer}.conf-mid{background:#fff3c4;border-radius:4px;padding:1px 3px;cursor:pointer}.scan-word{cursor:pointer}
 .scanned-download{margin-top:12px}
 .scanned-download a.primary-download{display:flex;align-items:center;gap:12px;padding:18px;font-size:18px;font-weight:850;color:var(--navy);text-decoration:none;background:linear-gradient(145deg,#fff8e6,#fff);border:2px solid var(--gold);border-radius:15px}
 .scanned-download .dlsize{margin-left:auto;color:var(--muted);font-size:13px;font-weight:700;white-space:nowrap}
@@ -3696,12 +5579,58 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 .stat{padding:16px}.stat span{font-size:27px}.stat .staticon{width:32px;height:32px}
 .topsub{display:none}#pageTitle{font-size:19px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+/* ---------- overall enhancements: library/settings/appearance ---------- */
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px;border-radius:6px}
+.enh-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.enh-card{border:1px solid var(--line);border-radius:16px;padding:16px;background:var(--card);min-width:0}
+.enh-card h3{margin-top:0}.enh-num{font-size:26px;font-weight:800;color:var(--navy)}
+.lib-filters{display:grid;grid-template-columns:2fr 1fr 1fr 1fr 1fr auto;gap:10px;align-items:end}
+.lib-filters label{font-size:12px;font-weight:700;color:var(--muted)}
+.lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;margin-top:14px}
+.lib-card{border:1.5px solid var(--line);border-radius:17px;padding:16px;background:var(--card);min-width:0}
+.lib-card.selected{border-color:var(--blue);box-shadow:var(--shadow-lift)}
+.lib-title{font-weight:800;color:var(--navy);overflow-wrap:anywhere}
+.lib-meta{color:var(--muted);font-size:13px;margin:6px 0}
+.lib-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.lib-actions button{padding:7px 12px;min-height:38px}
+.fav-btn[aria-pressed="true"]{background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy)}
+.dup-badge{background:#fff3cd;color:#664d03;border:1px solid #ffecb5;border-radius:99px;padding:2px 9px;font-size:12px;font-weight:700}
+.tagchip{display:inline-block;background:#e3ebff;color:#2446b8;border-radius:99px;padding:2px 9px;font-size:12px;font-weight:650;margin:2px 4px 2px 0}
+.lib-tablewrap{overflow-x:auto;margin-top:14px}
+.lib-table{border-collapse:collapse;width:100%;min-width:760px}
+.lib-table th,.lib-table td{border-bottom:1px solid var(--line);padding:10px;text-align:left;vertical-align:top}
+.bulkbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px;padding:12px;border:1px dashed var(--line2);border-radius:14px}
+.settings-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.settings-tabs button[aria-selected="true"]{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff}
+.kv{display:flex;justify-content:space-between;gap:14px;padding:7px 0;border-bottom:1px solid var(--line)}
+.kv b{text-align:right;overflow-wrap:anywhere}
+.modal-backdrop{position:fixed;inset:0;background:rgba(10,18,48,.55);z-index:80;display:grid;place-items:center;padding:18px}
+.modal{background:var(--card);color:var(--ink);border-radius:20px;max-width:560px;width:100%;max-height:86vh;overflow:auto;padding:24px;box-shadow:var(--shadow-lift)}
+.modal kbd{background:var(--bg);border:1px solid var(--line2);border-bottom-width:3px;border-radius:6px;padding:1px 7px;font-family:inherit;font-weight:700}
+.checklist label{display:block;padding:8px 0;border-bottom:1px solid var(--line)}
+body.font-large{font-size:17.5px}body.font-xlarge{font-size:19.5px}
+body.high-contrast{--muted:#33406b;--line:#9aa8cc;--line2:#7d8fbd}
+body.dark{color-scheme:dark;--bg:#0d1430;--card:#1a2347;--ink:#eef2ff;--muted:#b9c6f5;--line:#33406e;--line2:#46548a;--navy:#dbe4ff;--goldsoft:#2a2a14;background:linear-gradient(180deg,#0d1430,#121a3d 260px)}
+body.dark .topbar{background:rgba(13,20,48,.94)}
+body.dark .job,body.dark .stat,body.dark #menuToggle,body.dark .empty{background:var(--card);color:var(--ink)}
+body.dark input,body.dark select,body.dark textarea{background:#121a3d;color:var(--ink);border-color:var(--line2)}
+body.dark .tagchip{background:#26397e;color:#dbe4ff}
+body.dark .dup-badge{background:#3a2f08;color:#ffe69c;border-color:#664d03}
+body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
+@media(max-width:900px){.lib-filters{grid-template-columns:1fr 1fr}.lib-grid{grid-template-columns:1fr}.settings-tabs button{flex:1 1 42%}}
+.prod-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}.prod-tabs button[aria-selected="true"]{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff}
+.read-unit{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:var(--card)}
+.read-unit.current{border-color:var(--gold);box-shadow:var(--shadow-lift)}
+#readingUnits{line-height:1.75}.prod-result{border-bottom:1px solid var(--line);padding:10px 0}
 </style></head><body>
 <div class="app">
 <aside class="sidebar" id="sidebar">
  <div class="brand"><div class="brandmark" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2.2-7-2.2v13.2c2.8 0 5.2.7 7 2.2 1.8-1.5 4.2-2.2 7-2.2V3.8c-2.8 0-5.2.7-7 2.2z"/><path d="M12 6v13.2"/></svg></div><div class="brandtext"><h1>Telugu <span class="gold">Book</span></h1><div class="brandsub">Local book studio</div></div></div>
  <nav class="menu" aria-label="Main menu">
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
+  <button type="button" class="navitem" data-nav="library"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span><span class="navlabel">Library</span></button>
+  <button type="button" class="navitem" data-nav="productivity"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V10M18 20V4M6 20v-4"/></svg></span><span class="navlabel">Productivity</span></button>
+  <button type="button" class="navitem" data-nav="studio"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span><span class="navlabel">Book Studio</span></button>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
   <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Scanned PDF → Text PDF</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
@@ -3738,7 +5667,301 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <div class="stat green"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></div><span id="dashImages">0</span><label>Images</label></div>
  </div>
  <div class="card"><h2>Book queue</h2><p class="muted">Books run one at a time, in this order. Reorder or remove queued books; the queue survives restarting the server.</p><div id="queueList" class="muted">Queue is empty.</div></div>
- <div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+  <div class="card" id="dashEnhancements"><h2>Library at a glance</h2>
+  <div id="dashAnalytics" class="enh-grid"><div class="muted">Loading analytics…</div></div>
+  <div class="enh-grid" style="margin-top:14px">
+   <div class="enh-card"><h3>Recent activity</h3><div id="dashActivity" class="muted">—</div></div>
+   <div class="enh-card"><h3>Storage usage</h3><div id="dashStorage" class="muted">—</div></div>
+   <div class="enh-card"><h3>Job history &amp; ETA</h3><div id="dashEta" class="muted">—</div>
+    <p><button type="button" class="secondary" data-go="library">Open Library</button></p></div>
+  </div>
+ </div>
+<div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+</section>
+<section class="view" id="view-library" data-view="library" hidden>
+ <div class="card"><h2>Library — all your books</h2>
+  <p class="muted">Every book in one place: Telugu books, scanned PDF → Text PDF, website and YouTube jobs. Search, filter by type/status/tag/collection/favourites, spot duplicates, and bulk export. <span data-editor-only>Editors can favourite, tag, collect and bulk-delete finished books.</span></p>
+  <div class="lib-filters" role="search">
+   <div><label for="librarySearch">Global search</label><input id="librarySearch" type="search" placeholder="Search title, tag, collection…  ( / )"></div>
+   <div><label for="libraryType">Type</label><select id="libraryType"><option value="">All types</option><option value="book">Telugu book</option><option value="scanned">Scanned PDF → Text PDF</option><option value="website">Website</option><option value="youtube">YouTube</option></select></div>
+   <div><label for="libraryStatus">Status</label><select id="libraryStatus"><option value="">All statuses</option><option value="done">Done</option><option value="running">Running</option><option value="queued">Queued</option><option value="interrupted">Interrupted</option><option value="failed">Failed</option></select></div>
+   <div><label for="libraryTag">Tag</label><input id="libraryTag" list="libraryTagList" placeholder="Any tag"><datalist id="libraryTagList"></datalist></div>
+   <div><label for="libraryCollection">Collection</label><input id="libraryCollection" list="libraryCollectionList" placeholder="Any collection"><datalist id="libraryCollectionList"></datalist></div>
+   <label class="check"><input id="libraryFavorite" type="checkbox"> Favourites only</label>
+  </div>
+  <div class="bulkbar">
+   <label class="check"><input id="librarySelectAll" type="checkbox"> Select all shown</label>
+   <span id="librarySelectedCount" class="muted">0 selected</span>
+   <button type="button" class="secondary" id="libraryBulkExport">Bulk export selected (ZIP)</button>
+   <button type="button" class="secondary" id="libraryBulkDelete" data-editor-only>Bulk delete selected</button>
+   <span style="margin-left:auto"></span>
+   <button type="button" class="secondary" id="libraryViewCards" aria-pressed="true">Cards</button>
+   <button type="button" class="secondary" id="libraryViewTable" aria-pressed="false">Table</button>
+   <button type="button" class="secondary" id="libraryRefresh">Refresh</button>
+  </div>
+  <div id="libraryDuplicates" class="muted" style="margin-top:12px"></div>
+  <div id="libraryList" class="lib-grid" aria-live="polite">Loading library…</div>
+ </div>
+</section>
+
+<section class="view" id="view-productivity" data-view="productivity" hidden>
+ <div class="card"><h2>Productivity — read, search, study, automate</h2>
+  <p class="muted">Reading mode, cross-book search, quality queue, flashcards/exports, smart collections, inbox auto-queue, overnight schedule, resources, auto-backup and book comparison. Everything stays local.</p>
+  <div class="prod-tabs" role="tablist" aria-label="Productivity sections">
+   <button type="button" data-prod-tab="read" aria-selected="true">Read</button>
+   <button type="button" data-prod-tab="search" aria-selected="false">Search all books</button>
+   <button type="button" data-prod-tab="quality" aria-selected="false">Quality queue</button>
+   <button type="button" data-prod-tab="study" aria-selected="false">Study &amp; exports</button>
+   <button type="button" data-prod-tab="organize" aria-selected="false">Organize</button>
+   <button type="button" data-prod-tab="automate" aria-selected="false">Automate</button>
+   <button type="button" data-prod-tab="compare" aria-selected="false">Compare</button>
+  </div>
+
+  <div data-prod-pane="read">
+   <div class="row"><div><label>Book</label><select id="readBook"></select></div>
+   <div><label>Chapter</label><select id="readChapter"><option value="">All chapters</option></select></div>
+   <div><label>Reading font size</label><input id="readFont" type="range" min="14" max="28" value="18"></div>
+   <div><label>Daily goal (verses/paragraphs)</label><input id="readGoal" type="number" min="1" max="500" value="10"></div></div>
+   <p><button type="button" id="readContinue">Continue reading</button>
+   <span id="readProgress" class="muted" role="status"></span></p>
+   <div class="bar"><i id="readProgressFill" style="width:0%"></i></div>
+   <div id="readingUnits">Choose a processed book.</div>
+  </div>
+
+  <div data-prod-pane="search" hidden>
+   <div class="row"><input id="crossSearchQ" type="search" placeholder="Search every processed book…">
+   <select id="crossSearchKind"><option value="">Verses + paragraphs</option><option value="verse">Verses only</option><option value="paragraph">Paragraphs only</option></select>
+   <button type="button" id="crossSearchBtn">Search all books</button></div>
+   <div id="crossSearchResults" class="muted">Results show book, verse/page and snippet; tap to open in Reading mode.</div>
+  </div>
+
+  <div data-prod-pane="quality" hidden>
+   <p id="qualitySummary" class="muted">Loading quality queue…</p>
+   <div class="row" data-editor-only><button type="button" id="qualityApprove">Approve selected</button>
+   <button type="button" class="secondary" id="qualityRerun">Re-run selected books (quality model)</button></div>
+   <div id="qualityQueue"></div>
+  </div>
+
+  <div data-prod-pane="study" hidden>
+   <label>Book for flashcards / exports</label><select id="studyBook"></select>
+   <p class="muted">Flashcards come from pratipadartha (word = meaning). Anki CSV imports into Anki as Front/Back/Tags. Annotations = notes/bookmarks; study notes = annotations + saved chat Q&amp;A.</p>
+   <div id="studyLinks" class="lib-actions"></div>
+   <p><a class="btn secondary" href="/api/productivity/catalog.csv">Library catalog CSV</a>
+   <a class="btn secondary" href="/api/productivity/catalog.json">Library catalog JSON</a></p>
+  </div>
+
+  <div data-prod-pane="organize" hidden>
+   <h3>Smart collections</h3><div id="smartCollections" class="enh-grid">Loading…</div>
+   <h3>Bulk metadata editor</h3>
+   <p class="muted">Tick books, then set title/author/tags/collection. Leave a field blank to keep it.</p>
+   <div id="metaBooks"></div>
+   <div class="row"><input id="metaTitle" placeholder="Title (one book, or base title)">
+   <input id="metaAuthor" placeholder="Author">
+   <input id="metaTags" placeholder="Tags, comma separated">
+   <input id="metaCollection" placeholder="Collection"></div>
+   <p data-editor-only><button type="button" id="metaSave">Save metadata for selected</button></p>
+  </div>
+
+  <div data-prod-pane="automate" hidden>
+   <div class="enh-grid">
+    <div class="enh-card"><h3>Watch folder / inbox</h3><div id="inboxStatus" class="muted">Loading…</div>
+     <p class="muted">Drop PDFs into the inbox folder on the Mac, or upload here; new PDFs are queued automatically (already-queued files are skipped).</p>
+     <input id="inboxFiles" type="file" accept="application/pdf,.pdf" multiple>
+     <p data-editor-only><button type="button" id="inboxUpload">Upload &amp; queue PDFs</button>
+     <button type="button" class="secondary" id="inboxScan">Scan inbox &amp; queue new</button></p></div>
+    <div class="enh-card"><h3>Queue pause &amp; overnight schedule</h3><div id="queueGate" class="muted">Loading…</div>
+     <div class="row"><label>From <input id="schedStart" type="time" value="22:00"></label>
+     <label>To <input id="schedEnd" type="time" value="07:00"></label>
+     <label class="check"><input id="schedEnabled" type="checkbox"> Overnight only</label></div>
+     <p data-editor-only><button type="button" id="queuePause">Pause all queued</button>
+     <button type="button" class="secondary" id="queueResume">Resume queue</button>
+     <button type="button" class="secondary" id="schedSave">Save schedule</button></p></div>
+    <div class="enh-card"><h3>Resources</h3><div id="resourceStatus" class="muted">Loading…</div>
+     <p><button type="button" class="secondary" id="resourceRefresh">Refresh resources</button></p></div>
+    <div class="enh-card"><h3>Auto-backup (local)</h3><div id="autobackupStatus" class="muted">Loading…</div>
+     <div class="row"><label class="check"><input id="abEnabled" type="checkbox"> Enabled</label>
+     <label>Every hours <input id="abHours" type="number" min="1" max="720" value="24"></label>
+     <label>Keep backups <input id="abKeep" type="number" min="1" max="100" value="7"></label></div>
+     <p class="muted">Runs while this app is open (checked when Productivity loads); old backups beyond “keep” are removed. Secrets are excluded, as in manual backup.</p>
+     <p data-editor-only><button type="button" id="abSave">Save auto-backup</button>
+     <button type="button" class="secondary" id="abRun">Back up now</button></p></div>
+   </div>
+  </div>
+
+  <div data-prod-pane="compare" hidden>
+   <div class="row"><div><label>Book / edition A</label><select id="compareA"></select></div>
+   <div><label>Book / edition B</label><select id="compareB"></select></div>
+   <button type="button" id="compareBtn">Compare books</button></div>
+   <div id="compareResult" class="muted">Shows similarity, changed verses/paragraphs and field differences.</div>
+  </div>
+ </div>
+</section>
+
+<section class="view" id="view-studio" data-view="studio" hidden>
+ <div class="card"><h2>Book Studio — creation &amp; processing</h2>
+  <p class="muted">Preflight/sample approval, segmentation &amp; OCR correction, model A/B, translation memory, consistency, design, index/volumes, incremental reprocessing and print options for a processed book. Local only; viewer is read-only.</p>
+  <div class="row"><div><label>Book</label><select id="studioBook"></select></div>
+  <button type="button" id="studioLoad">Load Book Studio</button>
+  <span id="studioStatus" class="muted" role="status"></span></div>
+  <div class="prod-tabs" role="tablist" aria-label="Book Studio sections">
+   <button type="button" data-studio-tab="preflight" aria-selected="true">Preflight &amp; sample</button>
+   <button type="button" data-studio-tab="segmentation" aria-selected="false">Segmentation editor</button>
+   <button type="button" data-studio-tab="ocr" aria-selected="false">OCR correction</button>
+   <button type="button" data-studio-tab="models" aria-selected="false">Model A/B</button>
+   <button type="button" data-studio-tab="memory" aria-selected="false">Memory &amp; glossary</button>
+   <button type="button" data-studio-tab="consistency" aria-selected="false">Consistency</button>
+   <button type="button" data-studio-tab="design" aria-selected="false">Design studio</button>
+   <button type="button" data-studio-tab="index" aria-selected="false">Index &amp; volumes</button>
+   <button type="button" data-studio-tab="incremental" aria-selected="false">Incremental</button>
+   <button type="button" data-studio-tab="print" aria-selected="false">Print &amp; export</button>
+   <button type="button" data-studio-tab="editorial" aria-selected="false">Versions &amp; editorial</button>
+   <button type="button" data-studio-tab="analysis" aria-selected="false">Proof &amp; Sanskrit</button>
+   <button type="button" data-studio-tab="matter" aria-selected="false">Matter &amp; profiles</button>
+   <button type="button" data-studio-tab="imageprompts" aria-selected="false">Image prompts</button>
+  </div>
+  <div data-studio-pane="preflight">
+   <div id="studioPreflight" class="muted">Load a processed book.</div>
+   <p data-editor-only><button type="button" id="studioApproveSample">Approve sample — allow full book</button></p>
+  </div>
+  <div data-studio-pane="segmentation" hidden>
+   <p class="muted">Chapter/verse positions are 0-based as shown. Edits save as an override; Resume rebuilds Word/PDF, changed/new verses regenerate, unchanged checkpoints are reused.</p>
+   <div class="row"><label>Chapter pos <input id="segChapter" type="number" value="0" min="0"></label>
+   <label>Verse pos <input id="segVerse" type="number" value="0" min="0"></label>
+   <label>To chapter pos <input id="segToChapter" type="number" value="1" min="0"></label>
+   <label>Split marker <input id="segMarker" placeholder="॥"></label>
+   <label>Chapter title <input id="segTitle" placeholder="New chapter title"></label></div>
+   <p data-editor-only>
+    <button type="button" data-seg="seg_merge">Merge with next verse</button>
+    <button type="button" class="secondary" data-seg="seg_split">Split verse</button>
+    <button type="button" class="secondary" data-seg="seg_move">Move verse to chapter</button>
+    <button type="button" class="secondary" data-seg="seg_rename">Rename chapter</button>
+    <button type="button" class="secondary" data-seg="seg_renumber">Fix numbering</button></p>
+   <div id="studioChapters"></div>
+  </div>
+  <div data-studio-pane="ocr" hidden>
+   <div class="row"><label>Page <input id="ocrPage" type="number" value="1" min="1"></label>
+   <button type="button" id="ocrDiffBtn">Show raw vs corrected</button></div>
+   <div id="ocrDiff" class="muted">Page image thumbnail is in Preflight. Tick edits to accept, then save.</div>
+   <p data-editor-only><button type="button" id="ocrAcceptBtn">Save accepted edits</button></p>
+   <h3>Custom dictionary / terminology</h3>
+   <textarea id="dictText" rows="5" placeholder="term,meaning&#10;వరుణుడు,జల దేవుడు"></textarea>
+   <p data-editor-only><button type="button" id="dictImport">Import dictionary CSV/JSON</button>
+   <button type="button" class="secondary" id="dictExport">Export dictionary</button>
+   <button type="button" class="secondary" id="terminologyBtn">Check terminology consistency</button></p>
+   <div id="dictResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="models" hidden>
+   <div class="row"><div><label>Compare with book/sample B</label><select id="studioBookB"></select></div>
+   <button type="button" id="modelCompareBtn">Compare model samples A/B</button></div>
+   <div id="modelCompare" class="muted">Mechanical scoring: completeness, script, length, placeholders. It does not prove better meanings.</div>
+   <div class="row"><label>Preferred model <input id="preferredModel" placeholder="gemma4:31b"></label></div>
+   <p data-editor-only><button type="button" id="chooseModelBtn">Save preferred model</button></p>
+  </div>
+  <div data-studio-pane="memory" hidden>
+   <div id="tmStatus" class="muted"></div>
+   <div class="row"><label>Source term <input id="tmSource"></label><label>Approved Telugu <input id="tmTarget"></label></div>
+   <p data-editor-only><button type="button" id="tmAdd">Add to translation memory</button>
+   <button type="button" class="secondary" id="tmExtract">Save approved pratipadartha to memory</button></p>
+   <div class="row"><label>Glossary term <input id="glossTerm"></label><label>Always use <input id="glossReplacement"></label></div>
+   <p data-editor-only><button type="button" id="glossOverride">Save glossary override</button></p>
+  </div>
+  <div data-studio-pane="consistency" hidden><div id="studioConsistency" class="muted"></div></div>
+  <div data-studio-pane="design" hidden>
+   <div class="row"><div><label>Layout template</label><select id="designTemplate">
+    <option value="classic">Classic navy/gold</option><option value="minimal">Minimal</option>
+    <option value="temple">Temple maroon/gold</option><option value="scholarly">Scholarly</option></select></div>
+   <label>Author <input id="designAuthor"></label>
+   <label>Cover colour <input id="designCoverColor" type="color" value="#0b3556"></label>
+   <label>Accent colour <input id="designAccentColor" type="color" value="#f6c453"></label>
+   <div><label>Header/footer</label><select id="designHeaderFooter">
+    <option value="page_only">Page number only</option><option value="title_and_page">Book title + page</option>
+    <option value="chapter_and_page">Chapter + page</option><option value="none">None</option></select></div></div>
+   <label>Preface / front matter text</label><textarea id="designPreface" rows="3"></textarea>
+   <label class="check"><input id="designIndex" type="checkbox"> Include index</label>
+   <label class="check"><input id="designBibliography" type="checkbox"> Include bibliography</label>
+   <p data-editor-only><button type="button" id="designSave">Save design</button></p>
+   <div id="coverPreview"></div><h3>Image gallery — approve / replace / regenerate</h3><div id="studioImages"></div>
+  </div>
+  <div data-studio-pane="index" hidden><div id="studioIndex" class="muted"></div></div>
+  <div data-studio-pane="incremental" hidden>
+   <p class="muted">Add pages/chapters with My Books → Process more pages (checkpoints reused). Reprocess only a chapter/verse range here: only those verse checkpoints are cleared before Resume.</p>
+   <div class="row"><label>Chapter <input id="incChapter" type="number" value="1" min="1"></label>
+   <label>From verse <input id="incStart" type="number" value="1" min="1"></label>
+   <label>To verse <input id="incEnd" type="number" value="12" min="1"></label>
+   <button type="button" class="secondary" id="incPlan">Plan incremental</button></div>
+   <p data-editor-only><button type="button" id="incReprocess">Reprocess selected range only</button></p>
+   <div id="incResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="print" hidden>
+   <div class="row"><div><label>Page size</label><select id="printSize"><option>A4</option><option>A5</option><option>Letter</option></select></div>
+   <label>Margin mm <input id="printMargin" type="number" value="15" min="5" max="40"></label>
+   <label>Bleed mm <input id="printBleed" type="number" value="0" min="0" max="10"></label>
+   <label class="check"><input id="printGray" type="checkbox"> Grayscale print</label></div>
+   <p data-editor-only><button type="button" id="printSave">Save print options</button></p>
+   <div id="printResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="editorial" hidden>
+   <div id="editorialStatus" class="muted">Load a book.</div>
+   <div class="row"><label>Version label <input id="versionLabel" placeholder="Before review"></label>
+   <label>Your name <input id="editorialActor" placeholder="Editor"></label>
+   <label class="check"><input id="versionMarkBuild" type="checkbox"> Mark as last build</label></div>
+   <p data-editor-only><button type="button" id="versionSnapshot">Save version snapshot</button></p>
+   <div class="row"><div><label>Saved version</label><select id="versionSelect"></select></div>
+   <button type="button" class="secondary" id="versionDiff">Diff vs current</button></div>
+   <p data-editor-only><button type="button" id="versionRestore">Restore selected version</button></p>
+   <h3>Editorial workflow</h3>
+   <div class="row"><div><label>Status</label><select id="workflowStatus"><option>draft</option><option>review</option><option>approved</option><option>published</option></select></div>
+   <label>Assignee <input id="workflowAssignee" placeholder="Name"></label></div>
+   <p data-editor-only><button type="button" id="workflowTransition">Move status</button>
+   <button type="button" class="secondary" id="workflowAssign">Assign</button></p>
+   <div class="row"><label>Comment target <input id="commentTarget" placeholder="1.5 / chapter 2"></label>
+   <label>Comment <input id="commentText" placeholder="Please check…"></label></div>
+   <p data-editor-only><button type="button" id="commentAdd">Add comment</button></p>
+   <div id="workflowComments"></div>
+   <h3>Proof annotations &amp; change list</h3>
+   <textarea id="annotationsText" rows="5" placeholder="Annotations JSON/CSV"></textarea>
+   <p><button type="button" class="secondary" id="annotationsExport">Export annotations</button>
+   <button type="button" class="secondary" id="changeListBtn">Change list since last build</button></p>
+   <p data-editor-only><button type="button" id="annotationsImport">Import annotations</button></p>
+   <div id="editorialResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="analysis" hidden>
+   <p class="muted">Telugu proofreading (repeated words, punctuation, mixed script; spelling only against your custom dictionary), Sanskrit sandhi/metre/speaker-entity analysis, and parallel/interlinear export. Sandhi/metre hints are labelled heuristic unless from pratipadartha.</p>
+   <p><button type="button" id="proofreadBtn">Run Telugu proofreading</button>
+   <button type="button" class="secondary" id="sanskritBtn">Sanskrit analysis</button>
+   <button type="button" class="secondary" id="parallelMd">Export parallel Markdown</button>
+   <button type="button" class="secondary" id="parallelHtml">Export interlinear HTML</button></p>
+   <textarea id="parallelText" rows="6" placeholder="Parallel export appears here"></textarea>
+   <div id="analysisResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="matter" hidden>
+   <label>Dedication</label><textarea id="matterDedication" rows="2"></textarea>
+   <label>Acknowledgements</label><textarea id="matterAck" rows="2"></textarea>
+   <div class="row"><label>Copyright holder <input id="matterHolder"></label>
+   <label>Year <input id="matterYear" type="number"></label>
+   <label>Publisher <input id="matterPublisher"></label>
+   <label>ISBN <input id="matterIsbn" placeholder="978-…"></label></div>
+   <label>Colophon</label><textarea id="matterColophon" rows="2"></textarea>
+   <p data-editor-only><button type="button" id="matterSave">Save front/back matter</button></p>
+   <h3>Export profile</h3>
+   <div class="row"><div><label>Profile</label><select id="exportProfile">
+    <option value="phone">Phone</option><option value="kindle">Kindle</option>
+    <option value="print">Print</option><option value="a4">A4</option>
+    <option value="a5">A5</option><option value="large_print">Large print</option></select></div></div>
+   <p data-editor-only><button type="button" id="exportProfileApply">Apply export profile</button></p>
+   <div id="matterResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="imageprompts" hidden>
+   <p class="muted">Edit a scene prompt, check style consistency, or replace an image with your own PNG/JPEG/WebP. Regenerate from Downloads for a new generated image.</p>
+   <div id="imagePromptConsistency" class="muted"></div>
+   <div class="row"><label>Image id <input id="imagePromptId" placeholder="cover or verse id"></label></div>
+   <label>Scene prompt</label><textarea id="imagePromptText" rows="4"></textarea>
+   <p data-editor-only><button type="button" id="imagePromptSave">Save scene prompt</button></p>
+   <label>Replace with your own image</label><input id="imageReplaceFile" type="file" accept="image/png,image/jpeg,image/webp">
+   <p data-editor-only><button type="button" id="imageReplaceBtn">Upload replacement image</button></p>
+   <div id="imagePromptResult" class="muted"></div>
+  </div>
+ </div>
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
  <div class="card">
@@ -3747,11 +5970,15 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
   <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></span><span class="srctitle">PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
   <button id="tabUrl"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></span><span class="srctitle">PDF link</span><span class="srcdesc">Direct PDF link or archive.org book link</span></button>
   <button id="tabYoutube"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="4"/><path d="m10 9.5 5 2.5-5 2.5z"/></svg></span><span class="srctitle">YouTube URL</span><span class="srcdesc">Video/playlist audio → local transcript → Telugu book</span></button>
+  <button id="tabImport"><span class="srctitle">EPUB / DOCX / text</span><span class="srcdesc">EPUB, Word, TXT, Markdown or HTML book file</span></button>
   <button id="tabWebsite"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span><span class="srctitle">Webpage</span><span class="srcdesc">An article/webpage — English, Hindi, Sanskrit or Telugu</span></button></div>
   <div id="localPane"><label>PDF from this computer</label><p class="helptext">Scanned or digital PDF. Large books are fine.</p>
    <input id="pdfFile" type="file" accept="application/pdf,.pdf"></div>
   <div id="urlPane" hidden><label>Direct PDF URL or archive.org item link</label><p class="helptext">Use this for a PDF link — not a normal webpage. For a webpage, choose Webpage above.</p>
    <input id="pdfUrl" placeholder="https://archive.org/details/gita-ananda-bhashya-tika/page/n106/mode/1up"></div>
+  <div id="importPane" hidden><label>EPUB / DOCX / TXT / Markdown / HTML file</label>
+   <p class="helptext">Chapters/headings and paragraphs are imported locally into a book job. Choose Source language Auto/English/Hindi/Sanskrit/Telugu; pages are ignored, Sample = first 12 paragraphs.</p>
+   <input id="importFile" type="file" accept=".epub,.docx,.txt,.md,.markdown,.html,.htm"></div>
   <div id="websitePane" hidden><label>Public website / article URL</label>
    <input id="websiteUrl" placeholder="https://example.com/article">
    <label class="check"><input id="websiteCrawl" data-scope="new" data-option="website_crawl" type="checkbox"> <b>Multi-chapter website book</b> — follow same-site chapter links (index/sidebar/next chapter) into one book</label>
@@ -3845,23 +6072,107 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </section>
 <section class="view narrow" id="view-scanned" data-view="scanned" hidden>
  <div class="card">
-  <h2>Scanned PDF → Text PDF</h2>
-  <p class="muted">Convert a scanned Telugu PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with Telugu text you can select and copy in reading order. Plain OCR only — no translation, no model, no images, nothing else.</p>
+  <div class="scan-hero">
+   <h2>Scanned PDF → Text PDF</h2>
+   <p>Turn a scanned PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with text you can select and copy in reading order.</p>
+   <div class="scan-badges"><span>Same look</span><span>Smaller file</span><span>Selectable text</span><span>Plain OCR only — no translation</span></div>
+  </div>
   <div id="teluguOcrSetupHint" class="setupbanner" role="status">Checking Telugu OCR (tesseract tel)…</div>
-  <label>Scanned PDF from this computer</label>
-  <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf">
+  <section class="scan-library" aria-labelledby="scanLibraryTitle">
+   <div class="scan-library-head"><div><h3 id="scanLibraryTitle">Already scanned books</h3><p>Tap a book to select it. Download, Resume or Edit in one click.</p></div><span class="scan-count" id="scannedCount" aria-live="polite"></span></div>
+   <div class="scan-library-tools">
+    <input id="scannedSearch" type="search" placeholder="Search title or file name…" aria-label="Search already scanned books">
+    <label class="scan-sort">Sort <select id="scannedSort" aria-label="Sort already scanned books"><option value="recent">Most recent</option><option value="name">Name A–Z</option><option value="size">Largest output</option></select></label>
+   </div>
+   <div class="filterchips scan-filters" role="group" aria-label="Filter scanned books by status">
+    <button type="button" class="filterchip active" data-scan-filter="all">All</button>
+    <button type="button" class="filterchip" data-scan-filter="ready">Ready</button>
+    <button type="button" class="filterchip" data-scan-filter="working">Working</button>
+    <button type="button" class="filterchip" data-scan-filter="resume">Needs resume</button>
+    <button type="button" class="filterchip" data-scan-filter="failed">Failed</button>
+   </div>
+   <div class="recent-scan scan-book-grid" id="scannedRecent" aria-live="polite"><span class="muted">No scanned conversions yet.</span></div>
+  </section>
+  <div class="dropzone" id="scannedDropzone" role="button" tabindex="0" aria-label="Choose or drop a scanned PDF">
+   <div class="dz-title">Drop your scanned PDF here</div>
+   <div class="dz-sub">or click to choose one/multiple PDFs · batch queue · large books are fine</div>
+   <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf" multiple hidden><input id="scannedFolder" type="file" accept="application/pdf,.pdf" webkitdirectory multiple hidden><button class="secondary" type="button" id="scannedFolderBtn">Choose folder of PDFs (batch)</button>
+  </div>
+  <div class="fileinfo" id="scannedFileInfo" role="status"></div>
   <label>Or PDF link</label>
   <input id="scannedPdfUrl" placeholder="Direct PDF link or archive.org book link">
   <p class="helptext">Choose a file <b>or</b> paste a link — not both.</p>
-  <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, or leave blank for the full PDF.</p><input id="scannedPages" placeholder="1-5 sample · blank = full PDF"></div></div>
-  <label class="check"><input id="scannedSample" type="checkbox"> <b>Sample first</b> — convert pages 1–5 and check the text before the full PDF.</label>
-  <label>Output quality / size</label>
-  <select id="scannedQuality"><option value="balanced" selected>Balanced (recommended) — same look, aims smaller than source</option><option value="smaller">Smaller file — stronger compression, slightly softer pages</option><option value="best">Best quality — sharpest pages, may not be smaller</option></select>
+  <div class="scan-grid">
+   <div class="scan-card"><h3>Pages</h3>
+    <label>Page range</label><input id="scannedPages" placeholder="1-5 sample · blank = full PDF">
+    <p class="helptext">Examples: <b>1-5</b>, <b>1-5,10-12</b>, or blank for the full PDF.</p>
+    <label class="check"><input id="scannedSample" type="checkbox"> <b>Sample first</b> — pages 1–5, check text, then run full.</label>
+   </div>
+   <div class="scan-card"><h3>OCR language</h3>
+    <label>Scanned text language</label>
+    <select id="scannedOcrLanguage">
+     <option value="auto">Auto-detect language</option><option value="telugu" selected>Telugu (default)</option>
+     <option value="telugu-english">Telugu + English</option>
+     <option value="english">English</option>
+     <option value="hindi">Hindi (Devanagari)</option>
+     <option value="sanskrit">Sanskrit (Devanagari)</option>
+    </select>
+    <label class="check"><input id="scannedVision" type="checkbox"> <b>Vision-model OCR</b> (optional, uses correction model below)</label>
+    <label class="check"><input id="scannedCorrection" type="checkbox"> <b>Local-LLM OCR correction</b> (optional, slower)</label>
+    <div id="scannedCorrectionModelWrap" hidden>
+     <label>Correction model</label>
+     <select id="scannedCorrectionModel" data-model-role="correction_model" data-blank="Choose a model"></select>
+     <p class="helptext">Proofreads OCR only — no translation. Off = raw OCR, no model needed.</p>
+    </div>
+   </div>
+  </div>
+  <div class="scan-card" style="margin-top:13px"><h3>Output quality / size</h3>
+   <div class="quality-cards" role="radiogroup" aria-label="Output quality">
+    <label class="quality-card"><input type="radio" name="scannedQuality" value="smaller"><span><b>Smaller file</b><small>Strongest compression · slightly softer pages · best when size matters most</small></span></label>
+    <label class="quality-card"><input type="radio" name="scannedQuality" value="balanced" checked><span><b>Balanced (recommended)</b><small>Same look, aims smaller than source · clear readable pages</small></span></label>
+    <label class="quality-card"><input type="radio" name="scannedQuality" value="best"><span><b>Best quality</b><small>Sharpest pages · may not be smaller than source</small></span></label>
+   </div>
+  </div>
+  <div class="scan-card" style="margin-top:13px"><h3>Outputs</h3>
+   <div class="output-list">
+    <label class="check"><input type="checkbox" id="outSearchable" checked disabled> <b>Searchable PDF (same look, smaller)</b> — always included, the main download</label>
+    <label class="check"><input type="checkbox" id="outTxt" checked> Plain text (TXT)</label>
+    <label class="check"><input type="checkbox" id="outDocx"> Word document (DOCX, optional)</label>
+    <label class="check"><input type="checkbox" id="outEpub"> EPUB (optional)</label>
+    <label class="check"><input type="checkbox" id="outPlainPdf"> Plain-text PDF (optional — reflowed text, <b>not</b> same look)</label>
+    <label class="check"><input type="checkbox" id="outPageImages"> Page images (ZIP, optional)</label>
+    <label class="check"><input type="checkbox" id="outMarkdown"> Markdown (optional)</label>
+    <label class="check"><input type="checkbox" id="outHtml"> HTML (optional)</label>
+    <label class="check"><input type="checkbox" id="outAudio"> Audio narration ZIP (optional, local TTS)</label>
+    <label class="check"><input type="checkbox" id="outChapters"> Chapter-wise files ZIP (optional)</label>
+   </div>
+  </div>
+  <details class="scan-card" style="margin-top:13px"><summary><b>Advanced cleanup &amp; detection</b> (optional)</summary>
+   <div class="output-list">
+    <label class="check"><input type="checkbox" id="scanRemoveBlank"> Remove blank pages</label>
+    <label class="check"><input type="checkbox" id="scanRemoveDuplicates"> Remove duplicate pages</label>
+    <label class="check"><input type="checkbox" id="scanCrop"> Crop margins</label>
+    <label class="check"><input type="checkbox" id="scanDeskew" checked> Auto-rotate / deskew</label>
+    <label class="check"><input type="checkbox" id="scanHeaderFooter"> Remove repeated header/footer/watermark lines</label>
+    <label class="check"><input type="checkbox" id="scanSpellcheck"> Telugu dictionary spell-check report</label>
+    <label class="check"><input type="checkbox" id="scanTables"> Preserve tables / columns in text outputs</label>
+    <label class="check"><input type="checkbox" id="scanRename"> Rename download by detected title</label>
+    <label class="check"><input type="checkbox" id="scanBookmarks" checked> Add bookmarks / PDF outline from headings</label>
+    <label>Scan cleanup</label><select id="scanCleanup"><option value="none" selected>None (same look)</option><option value="enhance">Enhance faded scan</option><option value="bw">Black-and-white cleanup</option></select>
+    <button type="button" class="secondary" id="scanPreviewBtn">Preview deskew / crop (first page)</button><div id="scanPreview"></div>
+   </div></details>
+  <div class="scan-card" style="margin-top:13px"><h3>Editor · PDF tools · Search</h3>
+   <div class="tabs" role="tablist"><button type="button" data-scan-tab="editor">Side-by-side editor</button><button type="button" data-scan-tab="tools">PDF tools</button><button type="button" data-scan-tab="search">Search &amp; history</button></div>
+   <div id="scanTabEditor"><p class="helptext">Select a finished conversion, load a page, low-confidence words are highlighted. Click a word to correct it, then Resume to rebuild.</p><label>Page</label><input id="scanEditorPage" type="number" value="1" min="1"><button type="button" class="secondary" id="scanEditorLoad">Load page</button><div id="scanEditor" class="scan-editor"></div></div>
+   <div id="scanTabTools" hidden><label>Tool</label><select id="scanToolAction"><option value="compress">Compress only</option><option value="split">Split by ranges</option><option value="merge">Merge PDFs</option><option value="extract_pages">Extract pages</option><option value="extract_images">Extract images ZIP</option></select><label>PDF file(s)</label><input id="scanToolFiles" type="file" accept="application/pdf,.pdf" multiple><label>Ranges / pages</label><input id="scanToolRanges" placeholder="1-5,8 · split: 1-5;6-10"><button type="button" class="secondary" id="scanToolRun">Run PDF tool</button><div id="scanToolResult"></div></div>
+   <div id="scanTabSearch" hidden><label>Search all converted scanned books</label><input id="scanSearchQ" placeholder="Telugu word or phrase"><button type="button" class="secondary" id="scanSearchBtn">Search</button><div id="scanSearchResults"></div><h4>Family download history (private)</h4><div id="scanHistory"></div></div>
+  </div>
   <div class="field-error" id="scannedError" role="alert"></div>
-  <button id="startScanned" style="width:100%">▶ Start conversion</button>
+  <button id="startScanned" style="width:100%;margin-top:14px">▶ Start conversion</button>
   <div id="scannedUploadProgress" class="muted" style="margin-top:8px"></div>
   <div id="scannedStatus" class="summarybox" style="margin-top:14px">No conversion selected yet. Finished pages are checkpointed — you can stop and Resume from My Books.</div>
   <div class="row"><button type="button" class="secondary" onclick="showView('log')">View progress / log</button><button type="button" class="secondary" onclick="showView('downloads')">Downloads</button></div>
+
  </div>
 </section>
 <section class="view" id="view-jobs" data-view="jobs" hidden>
@@ -4015,7 +6326,78 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <section class="view" id="view-settings" data-view="settings" hidden>
  <div class="card"><h2>Telugu Book build</h2>
   <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
- <div class="card"><h2>Defaults for new books</h2>
+  <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+  <button type="button" class="secondary" data-settings-tab="health" aria-selected="true">Health diagnostics</button>
+  <button type="button" class="secondary" data-settings-tab="backup" aria-selected="false">Backup &amp; Restore</button>
+  <button type="button" class="secondary" data-settings-tab="storage" aria-selected="false">Storage cleanup</button>
+  <button type="button" class="secondary" data-settings-tab="models" aria-selected="false">Model manager</button>
+  <button type="button" class="secondary" data-settings-tab="presets" aria-selected="false">Presets &amp; templates</button>
+  <button type="button" class="secondary" data-settings-tab="appearance" aria-selected="false">Appearance &amp; notifications</button>
+  <button type="button" class="secondary" data-settings-tab="version" aria-selected="false">Version &amp; updates</button>
+ </div>
+ <div class="card" data-settings-panel="health"><h2>Health diagnostics</h2>
+  <p class="muted">One click checks this Mac's local setup (build, tools, models, storage) and shows fix guidance. Nothing is sent to the cloud.</p>
+  <button type="button" id="runDiagnostics">Run diagnostics</button>
+  <div id="diagnosticsResult" class="muted" style="margin-top:12px" aria-live="polite">Not run yet. Existing <b>Setup status</b> below still installs YouTube/Telugu OCR tools on this Mac.</div>
+ </div>
+ <div class="card" data-settings-panel="backup" hidden><h2>Backup &amp; Restore</h2>
+  <p class="muted" data-editor-only>Download a ZIP backup of books, checkpoints and settings, or restore one. Restore replaces current data — stop any running book first. Editor/admin only.</p>
+  <p class="muted" data-viewer-only hidden>View-only access cannot download or restore backups. Ask for the editor code on the Mac.</p>
+  <div data-editor-only>
+   <p><a class="btn" href="/api/backup" id="backupDownload">Download backup ZIP</a></p>
+   <label for="restoreFile">Restore from backup ZIP</label>
+   <input id="restoreFile" type="file" accept=".zip,application/zip">
+   <p><button type="button" class="secondary" id="restoreBackup">Restore backup</button></p>
+   <div id="restoreResult" class="muted" aria-live="polite"></div>
+  </div>
+ </div>
+ <div class="card" data-settings-panel="storage" hidden><h2>Storage cleanup manager</h2>
+  <div id="storageSummary" class="muted">Loading storage…</div>
+  <div id="cleanupCandidates" class="muted" style="margin-top:10px">Loading cleanup candidates…</div>
+  <p data-editor-only><button type="button" class="secondary" id="runCleanup">Clean selected</button>
+  <button type="button" class="secondary" id="refreshStorage">Refresh</button></p>
+  <div id="cleanupResult" class="muted" aria-live="polite"></div>
+ </div>
+ <div class="card" data-settings-panel="models" hidden><h2>Model manager</h2>
+  <p class="muted">Models installed in local Ollama on this Mac, with sizes and the default used for new books. The New Book dropdowns still list only installed models.</p>
+  <div id="modelManagerList" class="muted">Loading models…</div>
+  <div data-editor-only>
+   <label for="modelTestSelect">Test a model (tiny local request)</label>
+   <select id="modelTestSelect"></select>
+   <p><button type="button" class="secondary" id="testModel">Test model</button></p>
+   <div id="modelTestResult" class="muted" aria-live="polite"></div>
+  </div>
+ </div>
+ <div class="card" data-settings-panel="presets" hidden><h2>Presets &amp; templates</h2>
+  <p class="muted">Save the current New Book or Scanned PDF settings as a named preset and re-apply them later. Your last-used settings are also remembered on this device automatically.</p>
+  <div id="presetList" class="muted">Loading presets…</div>
+  <div data-editor-only>
+   <label for="presetName">Preset name</label><input id="presetName" placeholder="e.g. Sanskrit sample, Telugu scan balanced">
+   <label for="presetKind">Save settings from</label>
+   <select id="presetKind"><option value="new">New Book</option><option value="scanned">Scanned PDF → Text PDF</option></select>
+   <p><button type="button" class="secondary" id="savePreset">Save current settings as preset</button></p>
+  </div>
+  <div id="presetResult" class="muted" aria-live="polite"></div>
+ </div>
+ <div class="card" data-settings-panel="appearance" hidden><h2>Appearance, accessibility &amp; notifications</h2>
+  <label for="appearanceTheme">Theme</label>
+  <select id="appearanceTheme"><option value="light">Light</option><option value="dark">Dark mode</option><option value="system">Follow system</option></select>
+  <label for="appearanceFont">Font size</label>
+  <select id="appearanceFont"><option value="normal">Normal</option><option value="large">Large</option><option value="xlarge">Extra large</option></select>
+  <label class="check"><input id="appearanceContrast" type="checkbox"> Higher contrast</label>
+  <p class="helptext">Saved on this device only (localStorage). Keyboard focus stays visible; layout adapts on phones.</p>
+  <h3>Browser notifications</h3>
+  <p class="muted">Get a browser notification when a book finishes or fails, in addition to the in-app toast.</p>
+  <button type="button" class="secondary" id="enableNotifications">Enable completion notifications</button>
+  <span id="notificationStatus" class="muted" aria-live="polite"></span>
+ </div>
+ <div class="card" data-settings-panel="version" hidden><h2>Version &amp; local update check</h2>
+  <p class="muted">Installed build: <b>__APP_BUILD__</b>. This app is fully local, so there is no cloud update check — updates arrive as a zip you install on this Mac.</p>
+  <button type="button" class="secondary" id="checkBuild">Check installed build</button>
+  <div id="buildCheckResult" class="muted" style="margin-top:10px" aria-live="polite"></div>
+  <p class="muted">To update: quit the launcher, install everything in the new zip <b>including the src folder</b> while preserving <b>.venv</b> and <b>web-data</b>, relaunch, hard-refresh this page, and confirm the new build above and in the first Live Log line.</p>
+ </div>
+<div class="card"><h2>Defaults for new books</h2>
   <p class="muted">Local model <b>gemma4:31b</b> (if installed) · Correction model <b>qwen3:32b-q4_K_M</b> (if installed) · Parallel workers <b>4</b> · Quality model None · Vision model None · Review model Same as main · Image model High quality Z-Image-Turbo for new books (existing jobs keep their stored image model until changed). Every option can be changed per book in New Book → Advanced options, and per job in Books / Jobs → Resume settings.</p></div>
  <details class="compact" id="healthDetails"><summary>Setup status</summary><div id="health" class="muted">Checking…</div>
  <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button>
@@ -4044,9 +6426,25 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
  <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the editor code has full job control; view-only code cannot change anything. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
+ <div class="card"><h2>Find help &amp; getting started</h2>
+  <label for="helpSearch">Search help</label><input id="helpSearch" type="search" placeholder="e.g. scanned, resume, backup, keyboard">
+  <h3>Onboarding checklist</h3>
+  <div class="checklist" id="onboardingChecklist">
+   <label><input type="checkbox" data-onboard="setup"> Check Setup status in Settings &amp; Access</label>
+   <label><input type="checkbox" data-onboard="sample"> Run a small sample (pages 1–5) and approve quality</label>
+   <label><input type="checkbox" data-onboard="book"> Make your first full book or scanned conversion</label>
+   <label><input type="checkbox" data-onboard="library"> Organise it in Library (favourite, tags, collection)</label>
+   <label><input type="checkbox" data-onboard="backup"> Download a backup ZIP from Settings</label>
+   <label><input type="checkbox" data-onboard="family"> Share family access privately (Tailscale + role code)</label>
+  </div>
+  <h3>Keyboard shortcuts</h3>
+  <p class="muted"><b>?</b> shortcuts help · <b>/</b> Library search · <b>g</b> then <b>d</b> Dashboard, <b>l</b> Library, <b>n</b> New Book, <b>s</b> Scanned, <b>j</b> My Books, <b>h</b> Help · <b>Esc</b> close dialog.</p>
+  <h3>Library, presets, backup</h3>
+  <p class="muted">Library lists all books/scanned/website/YouTube jobs with search and filters; duplicates are badged. Presets in Settings save/re-apply New Book or Scanned settings; last settings are remembered on this device. Backup/Restore, cleanup, bulk delete, preset saving and model testing need the editor code (view-only cannot change anything); this Mac is admin.</p>
+ </div>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
-  <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. Downloads give one primary <b>Download searchable PDF (same look, smaller)</b> (with source → output sizes), plus a small TXT. There is no secondary plain PDF or Word file. If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
+  <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
   <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
@@ -4065,6 +6463,7 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 </div>
 <nav class="bottomnav" aria-label="Quick menu">
 <button type="button" data-go="dashboard"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Home</button>
+<button type="button" data-go="library"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span>Library</button>
 <button type="button" data-go="new"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>New</button>
 <button type="button" data-go="scanned"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8"/></svg></span>Scanned</button>
 <button type="button" data-go="jobs"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>Books</button>
@@ -4072,18 +6471,25 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 <button type="button" data-go="chat"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span>Chat</button>
 </nav>
 </div>
+<div id="shortcutModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="shortcutTitle">
+ <div class="modal"><h2 id="shortcutTitle">Keyboard shortcuts</h2>
+  <p><kbd>?</kbd> this help &nbsp; <kbd>/</kbd> Library search &nbsp; <kbd>Esc</kbd> close</p>
+  <p><kbd>g</kbd> then <kbd>d</kbd> Dashboard · <kbd>l</kbd> Library · <kbd>n</kbd> New Book · <kbd>s</kbd> Scanned PDF · <kbd>j</kbd> My Books · <kbd>h</kbd> Help</p>
+  <button type="button" id="shortcutClose">Close</button>
+ </div>
+</div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Dashboard',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
 document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0)}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
@@ -4092,13 +6498,13 @@ $('scrim').onclick=()=>document.body.classList.remove('nav-open');
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),3400)}
 function plainStatus(j){if(!j)return'No book selected';const p=Math.round(j.progress||0);
 if(['running','queued','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage||'processing'}`;
-if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?'Finished ✓ — searchable PDF is ready below':'Finished ✓ — your Telugu book is ready';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?((j.file_sizes||{}).searchable_stale?'Finished — Resume to regenerate the smaller searchable PDF':'Finished ✓ — searchable PDF is ready below'):'Finished ✓ — your Telugu book is ready';
 if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`;
 if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
 return `${j.status} · ${p}%`}
 function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
 if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
-if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?'<b>What next:</b> download the searchable PDF (same look, smaller).':'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?((j.file_sizes||{}).searchable_stale?'<b>What next:</b> tap Resume to regenerate the searchable PDF (same look, smaller); the old larger PDF is hidden.':'<b>What next:</b> download the searchable PDF (same look, smaller).'):'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
 if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
 if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
 return'<b>What next:</b> open My Books and tap Resume.'}
@@ -4145,11 +6551,12 @@ $('dashActions').innerHTML=sel?(
 document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
 $('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
+let scannedQuery='',scannedFilter='all',scannedSort='recent';
 let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=null;
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -4164,10 +6571,10 @@ window.regenerateBhavam=async target=>{if(!selected){alert('Select a processed j
 async function stopImages(){if(!selected)return;const r=await fetch(`/api/jobs/${selected}/stop`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}renderJob(d.job);showView('log')}
 let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
-$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');
-function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';
-$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');
-if((m==='website'||m==='youtube')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
+$('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');$('tabImport').onclick=()=>setMode('import');
+function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';$('importPane').hidden=m!=='import';
+$('tabLocal').classList.toggle('active',m==='local');$('tabUrl').classList.toggle('active',m==='url');$('tabWebsite').classList.toggle('active',m==='website');$('tabYoutube').classList.toggle('active',m==='youtube');$('tabImport').classList.toggle('active',m==='import');
+if((m==='website'||m==='youtube'||m==='import')&&$('sourceLanguage').value==='sanskrit')$('sourceLanguage').value='auto'}
 function openYoutubeInstall(){showView('settings');$('healthDetails').open=true;setTimeout(()=>{const b=$('installYoutubeTools');if(b){b.scrollIntoView({behavior:'smooth',block:'center'});if(!b.disabled)b.focus()}},80)}
 window.openYoutubeInstall=openYoutubeInstall;
 function renderYoutubeInstall(state){
@@ -4276,19 +6683,48 @@ $('jobs').innerHTML=list.length?list.map(j=>jobCard(j,false)).join(''):
 (jobs.length?'<div class="empty">No jobs match this search / filter.</div>':'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>')}
 document.querySelectorAll('[data-job-filter]').forEach(b=>b.onclick=()=>{jobFilter=b.dataset.jobFilter;renderJobs()});
 $('jobSearch').oninput=e=>{jobQuery=e.target.value.trim().toLowerCase();renderJobs()};
-async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;
-populateModels(d.models||[],d.default_model);renderDashboard();renderJobs();loadQueue();
-if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length)selectJob(jobs[0].id)}
-window.selectJob=async id=>{selected=id;const r=await fetch('/api/jobs/'+id);const d=await r.json();
+$('scannedSearch').oninput=e=>{scannedQuery=e.target.value.trim().toLowerCase();renderScannedRecent()};
+$('scannedSort').onchange=e=>{scannedSort=e.target.value;renderScannedRecent()};
+document.querySelectorAll('[data-scan-filter]').forEach(b=>b.onclick=()=>{scannedFilter=b.dataset.scanFilter;renderScannedRecent()});
+async function loadJobs(selectId){const r=await fetch('/api/jobs');const d=await r.json();jobs=d.jobs;stages=d.stages;if(window.detectJobTransitions)detectJobTransitions(jobs);
+populateModels(d.models||[],d.default_model);renderDashboard();if(window.loadDashboardEnhancements)loadDashboardEnhancements();renderJobs();renderScannedRecent();loadQueue();
+if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===selected));else if(jobs.length){const remembered=localStorage.getItem('teluguBookLastScannedJob');selectJob(jobs.some(j=>j.id===remembered)?remembered:jobs[0].id)}}
+window.selectJob=async id=>{selected=id;const known=(jobs||[]).find(j=>j.id===id);if(known&&isScannedJob(known))localStorage.setItem('teluguBookLastScannedJob',id);const r=await fetch('/api/jobs/'+id);const d=await r.json();if(d.job&&isScannedJob(d.job))localStorage.setItem('teluguBookLastScannedJob',id);
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
 function isScannedJob(j){return !!j&&(j.options||{}).conversion_mode==='telugu-text'}
-function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';return `Scanned PDF ${fmtSize(fs.input_pdf_bytes)} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
+function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;if(pct==null)return `Searchable PDF (same look) ${fmtSize(primary)} — sample/partial pages, so no % against the full scanned PDF`;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';const base=fs.is_partial&&fs.comparison_input_bytes?`Scanned share for ${fs.processed_pages}/${fs.total_pages} pages ~${fmtSize(fs.comparison_input_bytes)}`:`Scanned PDF ${fmtSize(fs.input_pdf_bytes)}`;return `${base} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
 window.resumeScannedJob=async id=>{selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating the searchable PDF; finished OCR is reused');await selectJob(id);showView('scanned')};
-function scannedDownloadHtml(j){const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const txt=(j.downloads||[]).find(d=>/\.txt$/i.test(d.name));const txtHtml=txt?`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(txt.name)}">↓ Telugu plain text (TXT) (${fmtSize(txt.size)})</a>`:'';
-if(primary){const text=sizeCompareText(j);return `<div class="scanned-download"><a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download searchable PDF (same look, smaller)${text?`<br><small>${esc(text)} — text is selectable/copyable</small>`:''}</span><span class="dlsize">${fmtSize(primary.size)}</span></a>${txtHtml}</div>`}
-if(['running','queued','downloading'].includes(j.status))return `<div class="scanned-download"><span class="muted">Converting… the searchable PDF will appear here when ready.</span>${txtHtml?'<br>'+txtHtml:''}</div>`;
-return `<div class="download-error" role="alert"><b>Searchable PDF is missing.</b> It could not be built or has not been generated yet — there is no secondary plain PDF. Resume this job to regenerate the searchable PDF; finished OCR checkpoints are reused.<br><button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>${txtHtml?'<br>'+txtHtml:''}</div>`}
-function renderSizeCompare(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned){st.innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.status)} · ${Math.round(j.progress||0)}%<br>${esc(j.detail||'')}${scannedDownloadHtml(j)}`}}
+function scannedDownloadHtml(j){const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const others=(j.downloads||[]).filter(d=>d!==primary);const othersHtml=others.length?'<div>'+others.map(d=>`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">↓ ${esc(d.label)} (${fmtSize(d.size)})</a>`).join(' · ')+'</div>':'';
+if(primary){const text=sizeCompareText(j);return `<div class="scanned-download"><a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download searchable PDF (same look, smaller)${text?`<br><small>${esc(text)} — text is selectable/copyable</small>`:''}</span><span class="dlsize">${fmtSize(primary.size)}</span></a>${othersHtml}</div>`}
+if(['running','queued','downloading'].includes(j.status))return `<div class="scanned-download"><span class="muted">Converting… the searchable PDF will appear here when ready.</span>${othersHtml}</div>`;
+return `<div class="download-error" role="alert"><b>${(j.file_sizes||{}).searchable_stale?'Old searchable PDF hidden.':'Searchable PDF is missing.'}</b> ${(j.file_sizes||{}).searchable_stale?'It was built before the smaller same-look fix, so it is not offered for download.':'It could not be built or has not been generated yet.'} Resume this job to regenerate the searchable PDF; finished OCR checkpoints are reused.<br><button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>${othersHtml}</div>`}
+function scannedStatusHtml(j){const pct=Math.round(j.progress||0);const r=j.report||{};const fs=j.file_sizes||{};
+let html=`<b>${esc(j.title)}</b> · ${esc(j.status)} · ${pct}%<div class="scan-progress"><i style="width:${pct}%"></i></div>${esc(j.detail||'')}`;
+const pages=r.page_status||[];if(pages.length)html+=`<div class="pagechips">${pages.map(pg=>`<span class="pagechip ${pg.status==='unreadable'?'unreadable':''}">p${pg.page} ${pg.status==='unreadable'?'unreadable':'✓'}</span>`).join('')}</div>`;
+if(fs.input_pdf_bytes&&fs.searchable_scan_pdf_bytes){const base=fs.comparison_input_bytes||fs.input_pdf_bytes;const w=Math.max(3,Math.min(100,Math.round(fs.searchable_scan_pdf_bytes/base*100)));html+=`<div class="sizecards"><div class="sizecard"><small>Scanned PDF${fs.is_partial?' (processed share)':''}</small><b>${fmtSize(base)}</b><div class="sizebar"><i style="width:100%"></i></div></div><div class="sizecard"><small>Searchable PDF (same look)</small><b>${fmtSize(fs.searchable_scan_pdf_bytes)}</b><div class="sizebar"><i style="width:${w}%"></i></div><small>${esc(sizeCompareText(j))}</small></div></div>`}
+if(r.preview_text)html+=`<div class="previewbox"><b>First page text preview</b>\n${esc(r.preview_text)}</div>`;
+return html+scannedDownloadHtml(j)}
+function scannedStatusGroup(j){if(['queued','running','downloading'].includes(j.status))return'working';if(['failed','error'].includes(j.status))return'failed';if(j.status==='done'&&!(j.file_sizes||{}).searchable_stale&&(j.downloads||[]).some(d=>/-searchable-scan\.pdf$/i.test(d.name)))return'ready';return'resume'}
+function scannedDate(j){const d=new Date(j.created_at||j.updated_at||'');return isNaN(d)?'':d.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'})}
+window.selectScannedBook=async(id,action)=>{await selectJob(id);showView('scanned');if(action==='edit'){document.querySelector('[data-scan-tab="editor"]')?.click();$('scanEditorPage').value=1;$('scanEditorLoad').click()}else if(action==='open'){$('scannedStatus')?.scrollIntoView({behavior:'smooth',block:'center'})}};
+window.clearScannedSearch=()=>{scannedQuery='';scannedFilter='all';const q=$('scannedSearch');if(q)q.value='';renderScannedRecent()};
+function renderScannedRecent(){const box=$('scannedRecent');if(!box)return;const all=(jobs||[]).filter(isScannedJob);const count=$('scannedCount');if(count)count.textContent=all.length+(all.length===1?' book':' books');
+document.querySelectorAll('[data-scan-filter]').forEach(b=>b.classList.toggle('active',b.dataset.scanFilter===scannedFilter));
+let list=all.filter(j=>{if(scannedFilter!=='all'&&scannedStatusGroup(j)!==scannedFilter)return false;if(!scannedQuery)return true;const hay=[j.title,j.source_name,j.source_url,j.status,scannedDate(j)].join(' ').toLowerCase();return scannedQuery.split(/\s+/).every(w=>hay.includes(w))});
+list.sort((a,b)=>scannedSort==='name'?String(a.title||'').localeCompare(String(b.title||'')):scannedSort==='size'?(((b.file_sizes||{}).searchable_scan_pdf_bytes||(b.file_sizes||{}).input_pdf_bytes||0)-((a.file_sizes||{}).searchable_scan_pdf_bytes||(a.file_sizes||{}).input_pdf_bytes||0)):String(b.created_at||'').localeCompare(String(a.created_at||'')));
+if(!all.length){box.innerHTML='<div class="scan-empty"><b>No scanned books yet.</b><br>Drop a scanned PDF below to convert your first book.</div>';return}
+if(!list.length){box.innerHTML='<div class="scan-empty"><b>No books match.</b><br>Try another search or filter.<br><button type="button" class="secondary" onclick="clearScannedSearch()">Clear search &amp; filters</button></div>';return}
+box.innerHTML=list.map(j=>{const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const fs=j.file_sizes||{};const r=j.report||{};const pages=fs.total_pages||r.total_pages;const processed=fs.processed_pages||r.processed_page_count;const pageText=pages?(processed&&processed<pages?processed+' of '+pages+' pages':pages+' pages'):'';const sizeText=fs.input_pdf_bytes?(fmtSize(fs.input_pdf_bytes)+(fs.searchable_scan_pdf_bytes?' → '+fmtSize(fs.searchable_scan_pdf_bytes):'')):'';const initial=esc((j.title||'B').trim().charAt(0).toUpperCase()||'B');const isSel=j.id===selected;const group=scannedStatusGroup(j);
+const thumb=j.scanned_thumbnail_url?`<img src="${esc(j.scanned_thumbnail_url)}" alt="" loading="lazy" onerror="this.remove()">`:initial;
+const resumeBtn=group==='resume'||group==='failed'?`<button type="button" onclick="event.stopPropagation();resumeScannedJob('${j.id}')">Resume</button>`:'';
+return `<article class="scan-book-card ${isSel?'selected':''}" tabindex="0" role="button" aria-pressed="${isSel}" aria-label="Select ${esc(j.title)}" onclick="selectScannedBook('${j.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectScannedBook('${j.id}')}">
+<div class="scan-thumb" aria-hidden="true">${thumb}</div>
+<div class="scan-book-main">${isSel?'<span class="scan-selected-badge">✓ Selected</span>':''}<div class="scan-book-title">${esc(j.title)}</div>${j.source_name&&j.source_name!==j.title?`<div class="scan-book-file" title="${esc(j.source_name)}">${esc(j.source_name)}</div>`:''}
+<div class="scan-book-meta">${badge(j.status)}${scannedDate(j)?`<span class="chip">${esc(scannedDate(j))}</span>`:''}${pageText?`<span class="chip">${esc(pageText)}</span>`:''}${sizeText?`<span class="chip">${esc(sizeText)}</span>`:''}<span class="chip">${Math.round(j.progress||0)}%</span></div>
+${sizeCompareText(j)?`<div class="muted" style="font-size:12.5px;margin-top:6px">${esc(sizeCompareText(j))}</div>`:''}</div>
+<div class="scan-book-actions"><button type="button" class="${isSel?'':'secondary'}" onclick="event.stopPropagation();selectScannedBook('${j.id}','open')">${isSel?'✓ Selected':'Select / Open'}</button>${primary?`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}" onclick="event.stopPropagation()">↓ Searchable PDF</a>`:''}${resumeBtn}<button type="button" class="secondary" onclick="event.stopPropagation();selectScannedBook('${j.id}','edit')">Edit text</button></div></article>`}).join('')}
+function renderSizeCompare
+(j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned)st.innerHTML=scannedStatusHtml(j);renderScannedRecent()}
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
@@ -4299,7 +6735,7 @@ const idx=stages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?(r.source_type==='youtube'?`YouTube ${(r.youtube&&r.youtube.videos||[]).length} video(s) · transcript: ${esc(r.youtube?r.youtube.transcript_source||'audio':'audio')} · language ${esc(r.source_language||'')} · `:`Pages ${esc((r.pages_processed||[]).join(', '))} ·`)+` Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
 renderSizeCompare(j);
-const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'One download: the searchable PDF that looks like the original scan, compressed smaller, with selectable Telugu text.':'Telugu PDF, Word document, report and source files appear here when available.';
+const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'Main download: the searchable PDF that looks like the original scan, compressed smaller, with selectable text. Optional outputs you selected are below it.':'Telugu PDF, Word document, report and source files appear here when available.';
 $('downloads').innerHTML=scannedJob?scannedDownloadHtml(j):((j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>');
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
@@ -4338,7 +6774,7 @@ $('verses').innerHTML=list.length?list.map(v=>{const f=v.fields||{};const ta=(k,
 window.saveReview=async id=>{const payload={verse_id:id};document.querySelectorAll(`[data-v="${id}"]`).forEach(el=>payload[el.dataset.k]=el.type==='checkbox'?el.checked:el.value);const r=await fetch(`/api/jobs/${selected}/review`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw new Error(d.error||'save failed');$('saved-'+id).textContent='Saved — Resume to rebuild book.';toast('Review saved — Resume to rebuild the book');loadVerses()}
 $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
-function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):($('websiteUrl').value.trim()||'paste a webpage link');
+function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):mode==='import'?($('importFile').files[0]?$('importFile').files[0].name:'choose an EPUB/DOCX/text file'):($('websiteUrl').value.trim()||'paste a webpage link');
 const lang=($('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language);
 const scope=o.sample?(mode==='youtube'?`sample first ${o.youtube_sample_minutes} minutes`:'sample first'):(mode==='website'?'webpage paragraphs':mode==='youtube'?'full video/playlist':'pages '+(o.pages||'full book'));
 const yt=mode==='youtube'?` · transcription ${esc(o.youtube_transcription_model)}${o.youtube_use_captions?' · captions fast path':' · audio transcription'}`:'';
@@ -4351,34 +6787,54 @@ if(mode==='local'&&!$('pdfFile').files[0])return fail('Step 1: choose a PDF file
 if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / archive.org link, or choose Webpage for a normal webpage.');
 if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
 if(mode==='youtube'&&!$('youtubeUrl').value.trim())return fail('Step 1: paste the YouTube video or playlist link.');
-if(mode!=='youtube'&&mode!=='website'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
+if(mode==='import'&&!$('importFile').files[0])return fail('Step 1: choose an EPUB, DOCX, TXT, Markdown or HTML file.');
+if(mode!=='youtube'&&mode!=='website'&&mode!=='import'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
 if(!o.model)return fail('Step 3: no local model is installed/selected. Open Settings & Access → Setup status.');
 $('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
 if(mode==='url'||mode==='website'||mode==='youtube'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({...o,conversion_mode:'book',source_type:mode,url:mode==='website'?$('websiteUrl').value:mode==='youtube'?$('youtubeUrl').value:$('pdfUrl').value})}).then(async r=>{const d=await r.json();
 if(!r.ok)throw Error(d.error);await loadJobs(d.job.id);toast('Book started — watch Progress');showView('log')}).catch(e=>alert(e.message)).finally(()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book'});return}
-const file=$('pdfFile').files[0];
-o.conversion_mode='book';const fd=new FormData();fd.append('pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
+const file=mode==='import'?$('importFile').files[0]:$('pdfFile').files[0];
+o.conversion_mode='book';const fd=new FormData();fd.append(mode==='import'?'import_file':'pdf',file);Object.entries(o).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('uploadProgress').textContent=
 `Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
 xhr.onload=async()=>{const d=JSON.parse(xhr.responseText);$('process').disabled=false;
 if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Upload complete.';
 await loadJobs(d.job.id);toast('Upload complete — book started');showView('log')};xhr.onerror=()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book';alert('Upload failed')};xhr.send(fd)};
-$('startScanned').onclick=()=>{const file=$('scannedPdfFile').files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
+const scannedDz=$('scannedDropzone'),scannedFile=$('scannedPdfFile');
+async function scannedFileInfo(file){const box=$('scannedFileInfo');if(!file){box.className='fileinfo';box.innerHTML='';return}let pages='';try{const buf=await file.slice(0,Math.min(file.size,8000000)).arrayBuffer();const txt=new TextDecoder('latin1').decode(buf);const counts=[...txt.matchAll(/\/Count\s+(\d+)/g)].map(m=>+m[1]);if(counts.length)pages=' · ~'+Math.max(...counts)+' pages'}catch(e){}box.className='fileinfo show';box.innerHTML=`<b>${esc(file.name)}</b> · ${fmtSize(file.size)}${pages}`}
+scannedDz.onclick=()=>scannedFile.click();scannedDz.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();scannedFile.click()}};
+scannedFile.onchange=()=>{const fs=[...scannedFile.files];scannedFileInfo(fs[0]);if(fs.length>1)$('scannedFileInfo').innerHTML+=` · <b>${fs.length} PDFs queued in batch</b>`};
+['dragenter','dragover'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.add('dragover')}));
+['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));
+scannedDz.addEventListener('drop',e=>{const files=[...e.dataTransfer.files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');if(!files.length){alert('Please drop PDF file(s).');return}try{const dt=new DataTransfer();files.forEach(f=>dt.items.add(f));scannedFile.files=dt.files}catch(err){}scannedFileInfo(files[0]);if(files.length>1)$('scannedFileInfo').innerHTML+=` · <b>${files.length} PDFs queued in batch</b>`});
+$('scannedCorrection').onchange=$('scannedVision').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!($('scannedCorrection').checked||$('scannedVision').checked)};
+$('startScanned').onclick=()=>{const files=[...$('scannedPdfFile').files];const file=files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
 const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
 if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
 if(!file&&!url)return fail('Choose a scanned PDF file, or paste a PDF link.');
 if(pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(pages))return fail('Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full PDF.');
-const options={conversion_mode:'telugu-text',scanned_pdf_quality:$('scannedQuality').value,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:false,images:false,include_glossary:false,model:'',quality_model:'',review_model:'',vision_model:'',correction_model:''};
+const correction=$('scannedCorrection').checked;const correctionModel=correction?$('scannedCorrectionModel').value:'';
+const vision=$('scannedVision').checked;const visionModel=vision?$('scannedCorrectionModel').value:'';if((correction||vision)&&!$('scannedCorrectionModel').value)return fail('Choose a model, or untick correction/vision OCR.');
+const outputs=['searchable'];if($('outTxt').checked)outputs.push('txt');if($('outDocx').checked)outputs.push('docx');if($('outEpub').checked)outputs.push('epub');if($('outPlainPdf').checked)outputs.push('plain_pdf');if($('outPageImages').checked)outputs.push('page_images');if($('outMarkdown').checked)outputs.push('markdown');if($('outHtml').checked)outputs.push('html');if($('outAudio').checked)outputs.push('audio');if($('outChapters').checked)outputs.push('chapters');
+const quality=document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced';
+const options={conversion_mode:'telugu-text',scanned_pdf_quality:quality,scanned_ocr_language:$('scannedOcrLanguage').value,scanned_outputs:outputs,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:correction,images:false,include_glossary:false,model:correctionModel,quality_model:'',review_model:'',vision_model:visionModel,correction_model:correctionModel,scanned_cleanup:$('scanCleanup').value,scanned_remove_blank:$('scanRemoveBlank').checked,scanned_remove_duplicates:$('scanRemoveDuplicates').checked,scanned_crop_margins:$('scanCrop').checked,scanned_deskew:$('scanDeskew').checked,scanned_remove_header_footer:$('scanHeaderFooter').checked,scanned_spellcheck:$('scanSpellcheck').checked,scanned_preserve_tables:$('scanTables').checked,scanned_rename_by_title:$('scanRename').checked,scanned_bookmarks:$('scanBookmarks').checked};
 const btn=$('startScanned');btn.disabled=true;btn.textContent='Starting…';
 const done=async job=>{await loadJobs(job.id);toast('Conversion started — watch progress here');showView('scanned')};
 if(url){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,source_type:'url',url})}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error);await done(d.job)}).catch(e=>alert(e.message)).finally(()=>{btn.disabled=false;btn.textContent='▶ Start conversion'});return}
-const fd=new FormData();fd.append('pdf',file);Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':v));
+const fd=new FormData();files.forEach((f,i)=>fd.append(i?'pdf_'+i:'pdf',f));Object.entries(options).forEach(([k,v])=>fd.append(k,v===true?'1':v===false?'0':Array.isArray(v)?v.join(','):v));
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/jobs');
 xhr.upload.onprogress=e=>{if(e.lengthComputable)$('scannedUploadProgress').textContent=`Uploading ${fmtSize(e.loaded)} / ${fmtSize(e.total)} (${Math.round(e.loaded/e.total*100)}%)`};
-xhr.onload=async()=>{btn.disabled=false;btn.textContent='▶ Start conversion';let d;try{d=JSON.parse(xhr.responseText)}catch(e){alert('Upload failed');return}if(xhr.status>=300){alert(d.error);return}$('scannedUploadProgress').textContent='Upload complete.';await done(d.job)};
+xhr.onload=async()=>{btn.disabled=false;btn.textContent='▶ Start conversion';let d;try{d=JSON.parse(xhr.responseText)}catch(e){alert('Upload failed');return}if(xhr.status>=300){alert(d.error);return}$('scannedUploadProgress').textContent='Upload complete.';await done(d.jobs?d.jobs[0]:d.job)};
 xhr.onerror=()=>{btn.disabled=false;btn.textContent='▶ Start conversion';alert('Upload failed')};xhr.send(fd)};
+
+document.querySelectorAll('[data-scan-tab]').forEach(b=>b.onclick=()=>{['editor','tools','search'].forEach(t=>$('scanTab'+t[0].toUpperCase()+t.slice(1)).hidden=t!==b.dataset.scanTab);if(b.dataset.scanTab==='search')loadScanHistory()});
+async function loadScanHistory(){try{const r=await fetch('/api/download-history');const d=await r.json();$('scanHistory').innerHTML=(d.history||[]).length?d.history.map(h=>`<div>${esc(h.time)} · ${esc(h.role)} · ${esc(h.title)} · ${esc(h.file)}</div>`).join(''):'<span class="muted">No downloads yet.</span>'}catch(e){}}
+$('scanSearchBtn').onclick=async()=>{const q=$('scanSearchQ').value.trim();if(!q)return;const r=await fetch('/api/scanned-search?q='+encodeURIComponent(q));const d=await r.json();$('scanSearchResults').innerHTML=(d.results||[]).length?d.results.map(x=>`<div><b>${esc(x.title)}</b> page ${x.page}: ${esc(x.snippet)}</div>`).join(''):'No matches.';loadScanHistory()};
+$('scanToolRun').onclick=async()=>{const files=[...$('scanToolFiles').files];if(!files.length)return alert('Choose PDF file(s)');const fd=new FormData();files.forEach((f,i)=>fd.append('pdf_'+i,f));fd.append('action',$('scanToolAction').value);fd.append('ranges',$('scanToolRanges').value);fd.append('quality',document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced');const r=await fetch('/api/scanned-tools',{method:'POST',body:fd});const d=await r.json();if(!r.ok)return alert(d.error);$('scanToolResult').innerHTML=(d.files||[]).map(f=>`<a href="${f.url}">↓ ${esc(f.name)} (${fmtSize(f.size)})</a>`).join('<br>')};
+$('scanPreviewBtn').onclick=async()=>{const f=$('scannedPdfFile').files[0];if(!f)return alert('Choose a PDF first');const fd=new FormData();fd.append('pdf',f);const r=await fetch('/api/scanned-preview',{method:'POST',body:fd});const d=await r.json();if(!r.ok)return alert(d.error);$('scanPreview').innerHTML=`<p>Rotation/deskew angle: ${esc(d.angle)}° · crop box: ${esc(JSON.stringify(d.crop_box))}</p><img style="max-width:100%" src="${d.image}">`};
+$('scanEditorLoad').onclick=async()=>{if(!selected)return alert('Select a finished scanned conversion first');const page=$('scanEditorPage').value;const r=await fetch(`/api/jobs/${selected}/scanned-page?page=${page}`);const d=await r.json();if(!r.ok)return alert(d.error);const words=(d.lines||[]).flatMap(l=>l.words&&l.words.length?l.words:[l]);$('scanEditor').innerHTML=`<div><img src="${d.image}"></div><div>${words.map(w=>`<span class="scan-word ${w.confidence<60?'conf-low':w.confidence<85?'conf-mid':''}" title="confidence ${esc(w.confidence)}" data-word="${esc(w.text)}">${esc(w.text)}</span>`).join(' ')}<p class="muted">Spell-check: ${esc((d.spellcheck||[]).map(x=>x.word+(x.suggestions&&x.suggestions.length?' → '+x.suggestions.map(y=>y.word||y).join('/'):'')).join(', ')||'no flags')}</p></div>`;document.querySelectorAll('.scan-word').forEach(el=>el.onclick=async()=>{const corrected=prompt('Correct word',el.dataset.word);if(!corrected||corrected===el.dataset.word)return;const rr=await fetch(`/api/jobs/${selected}/scanned-correct`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({page:+page,old:el.dataset.word,new:corrected})});const dd=await rr.json();if(!rr.ok)return alert(dd.error);el.textContent=corrected;toast('Correction saved — Resume to rebuild')})};
 function renderChat(list){if(!list||!list.length)return;$('chat').innerHTML=list.map(m=>
 `<div class="msg ${m.role}">${esc(m.content)}${m.sources?`<div class="sources">Sources: ${m.sources.map(s=>esc(s.label)).join(' · ')}</div>`:''}</div>`).join('');
 $('chat').scrollTop=$('chat').scrollHeight}
@@ -4401,7 +6857,7 @@ $('morePages').value='';moreModelJob=null;selectJob(selected);showView('log')};
 $('goRegenerateImages').onclick=()=>showView('downloads');$('goRegenerateBhavam').onclick=()=>showView('downloads');$('regenAllBhavam').onclick=()=>regenerateBhavam(null);$('stopBhavam').onclick=stopImages;$('regenAllImages').onclick=()=>regenerateImages(null);$('regenCoverImage').onclick=()=>regenerateImages('cover');$('stopImages').onclick=stopImages;$('stopImages2').onclick=stopImages;
 $('delete').onclick=async()=>{if(!confirm('Delete this job and its outputs?'))return;
 await fetch(`/api/jobs/${selected}/delete`,{method:'POST'});selected=null;toast('Job deleted');loadJobs()};
-async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();
+async function loadAccess(){try{const r=await fetch('/api/access');const d=await r.json();if(window.setCurrentRole)setCurrentRole(d.role);
 if(!d.local||!d.code)return;$('accessCard').hidden=false;
 const lan=d.urls||[],ts=d.tailscale_urls||[];
 const links=list=>list.map(u=>`<div class="copyrow"><a href="${esc(u)}">${esc(u)}</a><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(u)}');toast('Address copied')">Copy</button></div>`).join('');
@@ -4445,6 +6901,402 @@ $('stopAudio').onclick=async()=>{if(!selected)return;const r=await fetch(`/api/j
 $('regenViewerCode').onclick=async()=>{if(!confirm('Generate a view-only code? Family with it can browse/download/chat but cannot change anything.'))return;
 const r=await fetch('/api/access/regenerate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:'viewer'})});const d=await r.json();
 $('roleCodeOut').innerHTML=r.ok?`View-only code: <b style="letter-spacing:2px">${esc(d.code)}</b> — share privately with family.`:'Failed: '+esc(d.error||'')};
+
+// -- Overall enhancements: Library, analytics, settings, appearance --
+// Viewer is read-only in the UI too; the server enforces every mutation.
+let currentRole='admin',libraryItems=[],libraryDuplicates=[],libraryViewMode=localStorage.getItem('teluguBookLibraryView')||'cards';
+let librarySelected=new Set(),dashEnhAt=0,prevJobStatus={},jobStatusSeeded=false;
+function isViewer(){return currentRole==='viewer'}
+function setCurrentRole(role){if(role)currentRole=role;document.querySelectorAll('[data-editor-only]').forEach(el=>{el.hidden=isViewer()});document.querySelectorAll('[data-viewer-only]').forEach(el=>{el.hidden=!isViewer()})}
+function fmtBytes(n){n=Number(n);if(!isFinite(n)||n<0)return'—';if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<u.length-1);return n.toFixed(n>=100?0:1)+' '+u[i]}
+function fmtDate(v){if(!v)return'';const d=new Date(typeof v==='number'&&v<1e12?v*1000:v);return isNaN(d)?String(v):d.toLocaleString(undefined,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
+function scalarRows(obj,skip){if(!obj||typeof obj!=='object')return'';return Object.entries(obj).filter(([k,v])=>!(skip||[]).includes(k)&&['string','number','boolean'].includes(typeof v)).slice(0,14).map(([k,v])=>`<div class="kv"><span>${esc(k.replace(/_/g,' '))}</span><b>${esc(/bytes|size|storage/i.test(k)&&typeof v==='number'?fmtBytes(v):v)}</b></div>`).join('')}
+async function enhJson(url,opts){const r=await fetch(url,opts);let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw Error(d.error||('Request failed ('+r.status+')'));return d}
+function libField(it,...keys){for(const k of keys){if(it&&it[k]!==undefined&&it[k]!==null&&it[k]!=='')return it[k];if(it&&it.job&&it.job[k]!==undefined&&it.job[k]!==null&&it.job[k]!=='')return it.job[k]}return''}
+function libId(it){return String(libField(it,'id','job_id'))}
+function libType(it){const t=String(libField(it,'source_type','type','kind','conversion_mode')||'book');return t==='telugu-text'?'scanned':t}
+function libTags(it){const t=libField(it,'tags');return Array.isArray(t)?t:(t?String(t).split(',').map(x=>x.trim()).filter(Boolean):[])}
+function isDuplicate(it){if(libField(it,'duplicate','is_duplicate','duplicate_group','duplicate_of'))return true;const id=libId(it);return (libraryDuplicates||[]).some(g=>{const ids=Array.isArray(g)?g:(g.ids||g.job_ids||g.items||[]);return ids.map(x=>String(x&&x.id||x)).includes(id)})}
+async function loadLibrary(){const list=$('libraryList');if(!list)return;const q=new URLSearchParams();
+ const put=(k,v)=>{if(v)q.set(k,v)};put('q',$('librarySearch').value.trim());put('source_type',$('libraryType').value);put('status',$('libraryStatus').value);put('tag',$('libraryTag').value.trim());put('collection',$('libraryCollection').value.trim());if($('libraryFavorite').checked)q.set('favorite','1');
+ try{const d=await enhJson('/api/library?'+q);libraryItems=d.items||d.books||d.jobs||[];libraryDuplicates=d.duplicate_groups||d.duplicates||[];
+  if(d.role)setCurrentRole(d.role);
+  const meta=d.meta||{};const tags=new Set(meta.tags||[]),cols=new Set(meta.collections||[]);
+  libraryItems.forEach(it=>{libTags(it).forEach(t=>tags.add(t));const c=libField(it,'collection');if(c)cols.add(c)});
+  $('libraryTagList').innerHTML=[...tags].map(t=>`<option value="${esc(t)}">`).join('');$('libraryCollectionList').innerHTML=[...cols].map(t=>`<option value="${esc(t)}">`).join('');
+  renderLibrary();
+ }catch(e){list.innerHTML='<div class="empty">Library unavailable: '+esc(e.message)+'</div>'}}
+function libraryActions(it){const id=libId(it),fav=!!libField(it,'favorite','favourite'),running=['queued','running','downloading'].includes(libField(it,'status'));
+ let h=`<button type="button" class="secondary" onclick="openLibraryItem('${id}')">Open</button>`;
+ if(!isViewer())h+=`<button type="button" class="secondary fav-btn" aria-pressed="${fav}" onclick="toggleLibraryFavorite('${id}',${fav?'false':'true'})">${fav?'★ Favourite':'☆ Favourite'}</button><button type="button" class="secondary" onclick="editLibraryTags('${id}')">Edit tags</button><button type="button" class="secondary" onclick="editLibraryCollection('${id}')">Collection</button>`;
+ if(running)h+=' <span class="muted">running — cannot delete</span>';return h}
+function renderLibrary(){const list=$('libraryList');if(!list)return;
+ $('libraryViewCards').setAttribute('aria-pressed',libraryViewMode==='cards');$('libraryViewTable').setAttribute('aria-pressed',libraryViewMode==='table');
+ const groups=(libraryDuplicates||[]).filter(g=>g&&(Array.isArray(g)?g.length>1:((g.ids||g.job_ids||g.items||[]).length>1)));
+ $('libraryDuplicates').innerHTML=groups.length?`<span class="dup-badge">Duplicates</span> ${groups.length} possible duplicate group(s): `+groups.slice(0,6).map(g=>esc(g.title||g.name||((g.ids||g.job_ids||g.items||g).length+' copies'))).join(' · '):'';
+ librarySelected=new Set([...librarySelected].filter(id=>libraryItems.some(it=>libId(it)===id)));updateLibrarySelection();
+ if(!libraryItems.length){list.className='lib-grid';list.innerHTML='<div class="empty">No books match. Clear filters or start a New Book.</div>';return}
+ const meta=it=>{const tags=libTags(it),col=libField(it,'collection');return `<div class="lib-meta">${esc(libType(it))} · ${esc(libField(it,'status')||'')} · ${esc(fmtDate(libField(it,'updated_at','created_at')))}${libField(it,'size_bytes','total_bytes','bytes')?' · '+fmtBytes(libField(it,'size_bytes','total_bytes','bytes')):''}${col?' · Collection: '+esc(col):''}</div>${tags.map(t=>`<span class="tagchip">${esc(t)}</span>`).join('')}${isDuplicate(it)?' <span class="dup-badge">Possible duplicate</span>':''}`};
+ if(libraryViewMode==='table'){list.className='lib-tablewrap';list.innerHTML='<table class="lib-table"><thead><tr><th>Select</th><th>Title</th><th>Details</th><th>Actions</th></tr></thead><tbody>'+libraryItems.map(it=>{const id=libId(it);return `<tr><td><input type="checkbox" class="library-check" value="${id}" ${librarySelected.has(id)?'checked':''} aria-label="Select ${esc(libField(it,'title','name'))}"></td><td class="lib-title">${libField(it,'favorite','favourite')?'★ ':''}${esc(libField(it,'title','name')||'Untitled')}</td><td>${meta(it)}</td><td><div class="lib-actions">${libraryActions(it)}</div></td></tr>`}).join('')+'</tbody></table>'}
+ else{list.className='lib-grid';list.innerHTML=libraryItems.map(it=>{const id=libId(it);return `<div class="lib-card ${librarySelected.has(id)?'selected':''}"><label class="check"><input type="checkbox" class="library-check" value="${id}" ${librarySelected.has(id)?'checked':''}> Select</label><div class="lib-title">${libField(it,'favorite','favourite')?'★ ':''}${esc(libField(it,'title','name')||'Untitled')}</div>${meta(it)}<div class="lib-actions">${libraryActions(it)}</div></div>`}).join('')}
+ list.querySelectorAll('.library-check').forEach(cb=>cb.onchange=()=>{cb.checked?librarySelected.add(cb.value):librarySelected.delete(cb.value);updateLibrarySelection();cb.closest('.lib-card')?.classList.toggle('selected',cb.checked)})}
+function updateLibrarySelection(){$('librarySelectedCount').textContent=librarySelected.size+' selected';const all=$('librarySelectAll');if(all)all.checked=!!libraryItems.length&&librarySelected.size===libraryItems.length}
+window.openLibraryItem=async id=>{await selectJob(id);const it=libraryItems.find(x=>libId(x)===id);showView(it&&libType(it)==='scanned'?'scanned':'jobs')};
+async function updateLibraryEntry(id,patch){try{await enhJson('/api/library/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});toast('Library updated');loadLibrary()}catch(e){alert(e.message)}}
+window.toggleLibraryFavorite=(id,fav)=>updateLibraryEntry(id,{favorite:fav});
+window.editLibraryTags=id=>{const it=libraryItems.find(x=>libId(x)===id);const v=prompt('Tags (comma separated)',libTags(it).join(', '));if(v!==null)updateLibraryEntry(id,{tags:v.split(',').map(x=>x.trim()).filter(Boolean)})};
+window.editLibraryCollection=id=>{const it=libraryItems.find(x=>libId(x)===id);const v=prompt('Collection (blank = none)',libField(it,'collection')||'');if(v!==null)updateLibraryEntry(id,{collection:v.trim()})};
+async function loadDashboardEnhancements(force){const now=Date.now();if(!force&&now-dashEnhAt<15000)return;dashEnhAt=now;
+ try{const a=await enhJson('/api/analytics');const src=a.analytics||a;
+  const cards=[['Books',src.total_jobs??src.total_books??src.books??jobs.length],['Finished',src.done??src.completed??jobs.filter(j=>j.status==='done').length],['Running / queued',src.running??jobs.filter(j=>['running','queued','downloading'].includes(j.status)).length],['Failed',src.failed??jobs.filter(j=>['failed','error'].includes(j.status)).length],['Verses / paragraphs',src.total_verses??src.verses??src.units],['Favourites',src.favorites??src.favourites]].filter(([,v])=>v!==undefined&&v!==null);
+  $('dashAnalytics').innerHTML=cards.map(([k,v])=>`<div class="enh-card"><div class="enh-num">${esc(v)}</div><div class="muted">${esc(k)}</div></div>`).join('')+(scalarRows(src,['recent_activity','activity','recent','history','eta'])?`<div class="enh-card">${scalarRows(src,['recent_activity','activity','recent','history','eta'])}</div>`:'');
+  const act=src.recent_activity||src.activity||src.recent||[...jobs].sort((x,y)=>(y.updated_at||0)-(x.updated_at||0)).slice(0,6).map(j=>({title:j.title,status:j.status,time:j.updated_at}));
+  $('dashActivity').innerHTML=(Array.isArray(act)&&act.length)?act.slice(0,6).map(x=>`<div class="kv"><span>${esc(x.title||x.name||x.message||x)}</span><b>${esc(x.status||'')}${x.time||x.updated_at?' · '+esc(fmtDate(x.time||x.updated_at)):''}</b></div>`).join(''):'No activity yet.';
+  const eta=src.eta||src.etas||src.job_history||src.history;const running=jobs.find(j=>['running','downloading'].includes(j.status));
+  const etaHtml=Array.isArray(eta)?eta.map(x=>`<div class="kv"><span>${esc(x.title||x.id||'Job')} · ${Math.round(x.progress||0)}%</span><b>${x.eta_seconds!=null?'ETA ~'+Math.max(1,Math.round(x.eta_seconds/60))+' min':''}${x.eta_at?' · '+esc(fmtDate(x.eta_at)):''}</b></div>`).join(''):(eta?(typeof eta==='object'?scalarRows(eta):esc(eta)):'');
+  $('dashEta').innerHTML=etaHtml+(running?`<div class="kv"><span>Now: ${esc(running.title)}</span><b>${Math.round(running.progress||0)}%${running.eta?' · ETA '+esc(running.eta):''}</b></div>`:'<div>No book running now.</div>')+`<div class="muted">${jobs.length} job(s) in history · ${jobs.filter(j=>j.status==='done').length} finished</div>`;
+ }catch(e){$('dashAnalytics').innerHTML='<div class="muted">Analytics unavailable: '+esc(e.message)+'</div>'}
+ try{const st=await enhJson('/api/storage');const src=st.storage||st;$('dashStorage').innerHTML=scalarRows(src)||esc(JSON.stringify(src).slice(0,300))||'—';
+  const sum=$('storageSummary');if(sum)sum.innerHTML=scalarRows(src)||'Storage report loaded.';
+ }catch(e){$('dashStorage').textContent='Storage unavailable: '+e.message}}
+async function loadCleanup(){try{const d=await enhJson('/api/cleanup');const cats=d.candidates||d.categories||d.items||[];
+  const grouped={};(Array.isArray(cats)?cats:[]).forEach(c=>{const id=typeof c==='string'?c:(c.category||c.id||c.name);if(!id)return;const g=grouped[id]=grouped[id]||{id,label:(c.label||id),bytes:0,count:0,reason:c.reason||c.detail||c.description||''};g.bytes+=Number(c.bytes??c.size_bytes??c.size)||0;g.count++});
+  const groups=Object.values(grouped);
+  $('cleanupCandidates').innerHTML=groups.length?groups.map(g=>`<label class="check" style="display:block;padding:7px 0"><input type="checkbox" class="cleanup-check" value="${esc(g.id)}"> <b>${esc(g.label)}</b> · ${fmtBytes(g.bytes)} · ${g.count} file(s)${g.reason?' — '+esc(g.reason):''}</label>`).join(''):'Nothing to clean up.';
+ }catch(e){$('cleanupCandidates').textContent=isViewer()?'View-only access cannot run cleanup.':'Cleanup unavailable: '+e.message}}
+async function loadModelManager(){try{const d=await enhJson('/api/models/manager');if(d.role)setCurrentRole(d.role);const models=d.models||d.items||[];
+  $('modelManagerList').innerHTML=(models.length?models.map(m=>{const name=typeof m==='string'?m:(m.name||m.model);const size=m.size_bytes??m.size;const def=(m.default||name===d.default_model)?' · <b>default</b>':(m.recommended?' · <b>recommended'+(m.recommended_role?' ('+esc(m.recommended_role)+')':'')+'</b>':'');return `<div class="kv"><span>${esc(name)}${def}</span><b>${size!==undefined&&size!==null?fmtBytes(size):''}</b></div>`}).join(''):'No Ollama models installed yet.')+(d.default_model?`<p class="muted">Default for new books: <b>${esc(d.default_model)}</b></p>`:'');
+  $('modelTestSelect').innerHTML=models.map(m=>{const name=typeof m==='string'?m:(m.name||m.model);return `<option value="${esc(name)}">${esc(name)}</option>`}).join('');
+ }catch(e){$('modelManagerList').textContent='Model manager unavailable: '+e.message}}
+function captureSettings(kind){if(kind==='scanned'){const byId={};document.querySelectorAll('#view-scanned input[id],#view-scanned select[id],#view-scanned textarea[id]').forEach(el=>{if(el.type==='file'||['scannedSearch','scannedPdfUrl','scannedPages','scanEditorPage','scanSearchQ','scanToolRanges'].includes(el.id))return;byId[el.id]=el.type==='checkbox'?el.checked:el.value});
+  return{__by_id:byId,__radio:{scannedQuality:document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced'}}}
+ const o=collectOptions('new');['title','subtitle','source_note','introduction','pages','sample','max_verses'].forEach(k=>delete o[k]);return o}
+function applySettings(kind,settings,quiet){if(!settings||typeof settings!=='object')return;
+ if(kind==='scanned'||settings.__by_id){Object.entries(settings.__by_id||{}).forEach(([id,v])=>{const el=$(id);if(!el)return;if(el.type==='checkbox')el.checked=!!v;else{ensureOption(el,v);el.value=v}});
+  const q=settings.__radio&&settings.__radio.scannedQuality;if(q)document.querySelectorAll('input[name=scannedQuality]').forEach(r=>r.checked=r.value===q);
+  if(!quiet){showView('scanned');toast('Scanned preset applied')}return}
+ setOptions('new',settings);if(!quiet){showView('new');toast('Preset applied to New Book')}}
+async function loadPresets(){try{const d=await enhJson('/api/presets');if(d.role)setCurrentRole(d.role);const presets=d.presets||[];
+  window._presets=presets;
+  $('presetList').innerHTML=presets.length?presets.map((p,i)=>`<div class="kv"><span><b>${esc(p.name)}</b> · ${esc(p.kind||'new')}</span><span><button type="button" class="secondary" onclick="applyPreset(${i})">Apply</button> ${isViewer()?'':`<button type="button" class="secondary" onclick="deletePreset(${i})">Delete</button>`}</span></div>`).join(''):'No presets yet.';
+ }catch(e){$('presetList').textContent='Presets unavailable: '+e.message}}
+window.applyPreset=i=>{const p=(window._presets||[])[i];if(p)applySettings(p.kind||'new',p.settings||p.options||{})};
+window.deletePreset=async i=>{const p=(window._presets||[])[i];if(!p||!confirm('Delete preset "'+p.name+'"?'))return;
+ try{await enhJson('/api/presets/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:p.name,kind:p.kind||'new'})});toast('Preset deleted');loadPresets()}catch(e){alert(e.message)}};
+function rememberLastSettings(){try{localStorage.setItem('teluguBookLastNewSettings',JSON.stringify(captureSettings('new')));localStorage.setItem('teluguBookLastScannedSettings',JSON.stringify(captureSettings('scanned')))}catch(e){}}
+function restoreLastSettings(){try{const n=JSON.parse(localStorage.getItem('teluguBookLastNewSettings')||'null');if(n)setOptions('new',n);
+ const sc=JSON.parse(localStorage.getItem('teluguBookLastScannedSettings')||'null');if(sc&&sc.__by_id){const keep=libraryViewMode;applySettings('scanned',sc,true)}}catch(e){}}
+function applyAppearance(){const theme=localStorage.getItem('teluguBookTheme')||'light',font=localStorage.getItem('teluguBookFontSize')||'normal',contrast=localStorage.getItem('teluguBookContrast')==='1';
+ const dark=theme==='dark'||(theme==='system'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);
+ document.body.classList.toggle('dark',dark);document.body.classList.toggle('font-large',font==='large');document.body.classList.toggle('font-xlarge',font==='xlarge');document.body.classList.toggle('high-contrast',contrast);
+ if($('appearanceTheme')){$('appearanceTheme').value=theme;$('appearanceFont').value=font;$('appearanceContrast').checked=contrast}
+ updateNotificationStatus()}
+function updateNotificationStatus(){const el=$('notificationStatus');if(!el)return;el.textContent=!window.Notification?' Browser notifications are not supported here.':Notification.permission==='granted'?' Notifications on.':Notification.permission==='denied'?' Blocked in browser settings.':' Not enabled yet.'}
+function detectJobTransitions(list){const next={};(list||[]).forEach(j=>{next[j.id]=j.status;const prev=prevJobStatus[j.id];
+  if(jobStatusSeeded&&prev&&prev!==j.status&&['done','failed','error'].includes(j.status)){
+   const done=j.status==='done';toast((done?'Finished: ':'Failed: ')+j.title);
+   // Selected-job completion already notifies via the live event stream.
+   if(!(done&&j.id===selected)&&localStorage.getItem('teluguBookNotify')==='1'&&window.Notification&&Notification.permission==='granted')new Notification(done?'Telugu book ready':'Telugu book failed',{body:j.title})}});
+ prevJobStatus=next;jobStatusSeeded=true}
+function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
+(function initEnhancements(){
+ let libTimer=null;const reloadLib=()=>{clearTimeout(libTimer);libTimer=setTimeout(loadLibrary,250)};
+ ['librarySearch','libraryTag','libraryCollection'].forEach(id=>$(id).addEventListener('input',reloadLib));
+ ['libraryType','libraryStatus','libraryFavorite'].forEach(id=>$(id).addEventListener('change',loadLibrary));
+ $('libraryRefresh').onclick=loadLibrary;
+ $('librarySelectAll').onchange=e=>{librarySelected=e.target.checked?new Set(libraryItems.map(libId)):new Set();renderLibrary()};
+ $('libraryViewCards').onclick=()=>{libraryViewMode='cards';localStorage.setItem('teluguBookLibraryView','cards');renderLibrary()};
+ $('libraryViewTable').onclick=()=>{libraryViewMode='table';localStorage.setItem('teluguBookLibraryView','table');renderLibrary()};
+ $('libraryBulkExport').onclick=async()=>{if(!librarySelected.size)return alert('Select at least one book first');
+  try{const r=await fetch('/api/jobs/bulk-export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[...librarySelected]})});
+   if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.error||'Export failed')}
+   const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='telugu-books-export.zip';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);toast('Bulk export downloaded')}catch(e){alert(e.message)}};
+ $('libraryBulkDelete').onclick=async()=>{if(!librarySelected.size)return alert('Select at least one book first');
+  if(!confirm('Delete '+librarySelected.size+' selected book(s) and their outputs? Running books are skipped.'))return;
+  try{const d=await enhJson('/api/jobs/bulk-delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[...librarySelected]})});
+   toast('Deleted '+(d.deleted||[]).length+' book(s)'+((d.skipped||[]).length?', skipped '+(d.skipped||[]).length+' running/missing':''));librarySelected.clear();loadLibrary();loadJobs()}catch(e){alert(e.message)}};
+ document.querySelectorAll('[data-settings-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-settings-tab]').forEach(x=>x.setAttribute('aria-selected',x===b));document.querySelectorAll('[data-settings-panel]').forEach(p=>p.hidden=p.dataset.settingsPanel!==b.dataset.settingsTab)});
+ $('runDiagnostics').onclick=async()=>{const out=$('diagnosticsResult');out.textContent='Running diagnostics…';
+  try{const d=await enhJson('/api/diagnostics');const checks=d.checks||d.items||[];
+   out.innerHTML=(Array.isArray(checks)&&checks.length?checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label||c.name||'Check')}</b> · ${esc(c.detail||c.message||'')}${!c.ok&&(c.fix||c.guidance||c.hint)?'<br>Fix: '+esc(c.fix||c.guidance||c.hint):''}</div>`).join(''):'')+(scalarRows(d,['checks','items'])?'<div style="margin-top:10px">'+scalarRows(d,['checks','items'])+'</div>':'')||'Diagnostics finished.'}
+  catch(e){out.textContent='Diagnostics failed: '+e.message}};
+ $('restoreBackup').onclick=async()=>{const f=$('restoreFile').files[0];if(!f)return alert('Choose a backup ZIP first');
+  if(!confirm('Restore this backup? Current books/settings will be replaced.'))return;
+  const fd=new FormData();fd.append('backup',f);$('restoreResult').textContent='Restoring…';
+  try{const d=await enhJson('/api/restore',{method:'POST',body:fd});$('restoreResult').textContent='Restore complete. '+(d.jobs!==undefined?d.jobs+' job(s) now in Library.':'');toast('Backup restored');loadJobs();loadLibrary()}catch(e){$('restoreResult').textContent='Restore failed: '+e.message}};
+ $('refreshStorage').onclick=()=>{loadCleanup();loadDashboardEnhancements(true)};
+ $('runCleanup').onclick=async()=>{const cats=[...document.querySelectorAll('.cleanup-check:checked')].map(x=>x.value);
+  if(!cats.length)return alert('Choose at least one cleanup category');
+  if(!confirm('Clean selected categories? This deletes those files.'))return;
+  try{const d=await enhJson('/api/cleanup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({categories:cats})});
+   $('cleanupResult').innerHTML='Cleanup done. '+scalarRows(d);toast('Cleanup done');loadCleanup();loadDashboardEnhancements(true)}catch(e){alert(e.message)}};
+ $('testModel').onclick=async()=>{const model=$('modelTestSelect').value;if(!model)return alert('No model to test');
+  $('modelTestResult').textContent='Testing '+model+' locally (tiny request)…';$('testModel').disabled=true;
+  try{const d=await enhJson('/api/models/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,timeout:30})});
+   $('modelTestResult').textContent=d.ok?`✓ ${d.model} replied "${d.reply||'OK'}" in ${d.seconds}s.`:`✗ ${d.model}: ${d.error||'no reply'} (${d.seconds}s)`}
+  catch(e){$('modelTestResult').textContent='Test failed: '+e.message}finally{$('testModel').disabled=false}};
+ $('savePreset').onclick=async()=>{const name=$('presetName').value.trim(),kind=$('presetKind').value;
+  if(!name)return alert('Give the preset a name');
+  try{await enhJson('/api/presets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,kind,settings:captureSettings(kind)})});
+   $('presetResult').textContent='Preset "'+name+'" saved.';toast('Preset saved');loadPresets()}catch(e){alert(e.message)}};
+ $('appearanceTheme').onchange=e=>{localStorage.setItem('teluguBookTheme',e.target.value);applyAppearance()};
+ $('appearanceFont').onchange=e=>{localStorage.setItem('teluguBookFontSize',e.target.value);applyAppearance()};
+ $('appearanceContrast').onchange=e=>{localStorage.setItem('teluguBookContrast',e.target.checked?'1':'0');applyAppearance()};
+ $('enableNotifications').onclick=async()=>{if(!window.Notification)return alert('Browser notifications are not supported here');
+  const p=await Notification.requestPermission();localStorage.setItem('teluguBookNotify',p==='granted'?'1':'0');updateNotificationStatus();if(p==='granted')toast('Completion notifications on')};
+ $('checkBuild').onclick=async()=>{try{const d=await enhJson('/api/diagnostics');$('buildCheckResult').innerHTML='Server build: <b>'+esc(d.build||'unknown')+'</b> · this page: <b>__APP_BUILD__</b>'+(d.build==='__APP_BUILD__'?' — up to date with the installed zip.':' — different: hard-refresh; if it stays different, quit the old launcher and reinstall including src, preserving .venv and web-data.')}
+  catch(e){$('buildCheckResult').textContent='Could not check build: '+e.message}};
+ document.querySelectorAll('#view-new [data-option],#view-scanned input,#view-scanned select,#view-scanned textarea').forEach(el=>el.addEventListener('change',rememberLastSettings));
+ const helpCards=[...document.querySelectorAll('#view-help .card')].filter(c=>!c.querySelector('#helpSearch'));
+ $('helpSearch').addEventListener('input',e=>{const q=e.target.value.toLowerCase();helpCards.forEach(c=>c.hidden=!!q&&!c.textContent.toLowerCase().includes(q))});
+ document.querySelectorAll('[data-onboard]').forEach(cb=>{cb.checked=localStorage.getItem('teluguBookOnboard-'+cb.dataset.onboard)==='1';
+  cb.onchange=()=>localStorage.setItem('teluguBookOnboard-'+cb.dataset.onboard,cb.checked?'1':'0')});
+ $('shortcutClose').onclick=()=>{$('shortcutModal').hidden=true};
+ $('shortcutModal').addEventListener('click',e=>{if(e.target.id==='shortcutModal')e.target.hidden=true});
+ let gPending=false,gTimer=null;
+ document.addEventListener('keydown',e=>{const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+  if(e.key==='Escape'){$('shortcutModal').hidden=true;return}
+  if(typing||e.metaKey||e.ctrlKey||e.altKey)return;
+  if(e.key==='?'){e.preventDefault();$('shortcutModal').hidden=false;$('shortcutClose').focus();return}
+  if(e.key==='/'){e.preventDefault();showView('library');setTimeout(()=>$('librarySearch').focus(),60);return}
+  if(gPending){gPending=false;clearTimeout(gTimer);const map={d:'dashboard',l:'library',n:'new',s:'scanned',j:'jobs',h:'help'};if(map[e.key]){e.preventDefault();showView(map[e.key])}return}
+  if(e.key==='g'){gPending=true;gTimer=setTimeout(()=>gPending=false,900)}});
+ applyAppearance();restoreLastSettings();
+})();
+
+
+// -- Productivity pack -----------------------------------------------------
+let prodOverview=null,readingData=null,qualityItems=[];
+function prodBookOptions(sel,keep){const el=$(sel);if(!el)return;const cur=keep?el.value:(selected||el.value);
+ el.innerHTML=jobs.length?jobs.map(j=>`<option value="${j.id}">${esc(j.title)} (${esc(j.status)})</option>`).join(''):'<option value="">No books yet</option>';
+ if(cur&&jobs.some(j=>j.id===cur))el.value=cur}
+function scalarText(o){if(!o||typeof o!=='object')return esc(o??'');
+ return Object.entries(o).filter(([,v])=>v!==null&&v!==undefined&&typeof v!=='object')
+  .map(([k,v])=>`<div class="kv"><span>${esc(k.replaceAll('_',' '))}</span><b>${esc(typeof v==='number'?Math.round(v*10)/10:v)}</b></div>`).join('')}
+async function loadProductivity(){['readBook','studyBook','compareA','compareB'].forEach(id=>prodBookOptions(id,true));
+ if($('compareB').options.length>1&&$('compareA').value===$('compareB').value)$('compareB').selectedIndex=1;
+ renderStudyLinks();renderMetaBooks();
+ try{prodOverview=await enhJson('/api/productivity/overview');renderProdOverview()}catch(e){$('qualitySummary').textContent='Could not load productivity data: '+e.message}
+ if($('readBook').value&&!readingData)loadReading()}
+window.loadProductivity=loadProductivity;
+document.querySelectorAll('[data-prod-tab]').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('[data-prod-tab]').forEach(x=>x.setAttribute('aria-selected',x===b?'true':'false'));
+ document.querySelectorAll('[data-prod-pane]').forEach(p=>p.hidden=p.dataset.prodPane!==b.dataset.prodTab)});
+function renderProdOverview(){const d=prodOverview;if(!d)return;
+ const sc=(d.smart_collections||{}).collections||{};
+ $('smartCollections').innerHTML=Object.values(sc).map(c=>`<div class="enh-card"><h3>${esc(c.label||c.name)}</h3><div class="enh-num">${c.count}</div><div class="muted">${(c.job_ids||[]).map(id=>esc((jobs.find(j=>j.id===id)||{}).title||id)).slice(0,6).join('<br>')||'—'}</div></div>`).join('')||'No books yet.';
+ const q=d.quality||{};$('qualitySummary').innerHTML=
+  `<b>${q.queue_total??0}</b> item(s) need attention · flagged ${q.unreviewed_flagged_units??0} · failed ${q.failed_units??0} · unreadable ${q.unreadable_units??0} · low-OCR pages ${q.low_ocr_pages??0} · correction progress ${(q.correction_progress||{}).percent??0}%`;
+ loadQuality();
+ const inbox=d.inbox||{};$('inboxStatus').innerHTML=`Inbox folder: <b>${esc(inbox.folder||'web-data/inbox')}</b><br>${inbox.total??0} PDF(s), <b>${inbox.new_count??0} new</b> waiting.`;
+ const gate=d.queue_gate||{};$('queueGate').innerHTML=(gate.can_run?'Queue can run now.':'<b>Queue held:</b> '+esc(gate.reason||'paused/schedule'))+
+  (gate.low_disk_warning?`<br><b>⚠ ${esc(gate.low_disk_warning)}</b>`:'')+`<br>Queued: ${((d.queue||{}).queued||[]).length}`;
+ renderResources(d.resources);
+ const ab=d.autobackup||{};$('abEnabled').checked=!!ab.enabled;$('abHours').value=ab.interval_hours||24;$('abKeep').value=ab.keep||7;
+ $('autobackupStatus').innerHTML=`${ab.enabled?'Enabled':'Disabled'} · every ${ab.interval_hours||24}h · keep ${ab.keep||7} · ${(ab.backups||[]).length} backup(s) stored locally.`}
+function renderResources(r){if(!r)return;$('resourceStatus').innerHTML=scalarText(r)+
+ ((r.ollama&&r.ollama.models)?`<div class="kv"><span>Ollama loaded</span><b>${esc(r.ollama.models.map(m=>m.name||m.model).join(', ')||'none')}</b></div>`:'')+
+ (r.low_disk_warning?`<p><b>⚠ ${esc(r.low_disk_warning)}</b></p>`:'')}
+async function loadQuality(){try{const d=await enhJson('/api/productivity/quality');qualityItems=d.queue||[];
+ $('qualityQueue').innerHTML=qualityItems.length?qualityItems.map((it,i)=>
+  `<div class="prod-result"><label class="check"><input type="checkbox" data-quality="${i}"> <b>${esc(it.book_title||'')}</b> ${esc(it.label||'')} ${it.source_page?'· page '+it.source_page:''}</label>
+   <div class="muted">${esc((it.flags||[]).join(', ')||it.type||'')} ${it.confidence!=null?'· OCR confidence '+Math.round(it.confidence)+'%':''}</div>
+   <div>${esc(it.snippet||'')}</div></div>`).join('')
+  :'<div class="empty">Quality queue is empty. 🎉</div>'}catch(e){$('qualityQueue').textContent=e.message}}
+function selectedQuality(){return [...document.querySelectorAll('[data-quality]:checked')].map(c=>qualityItems[+c.dataset.quality])}
+$('qualityApprove').onclick=async()=>{const items=selectedQuality();if(!items.length)return alert('Tick quality items first');
+ try{const d=await enhJson('/api/productivity/quality/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'approve',items})});
+ toast('Approved '+d.approved+' item(s)');loadProductivity()}catch(e){alert(e.message)}};
+$('qualityRerun').onclick=async()=>{const items=selectedQuality();if(!items.length)return alert('Tick quality items first');
+ if(!confirm('Queue Resume for the selected books? Existing selective quality re-run regenerates flagged verses with the quality model; checkpoints are reused.'))return;
+ try{const d=await enhJson('/api/productivity/quality/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'rerun',items})});
+ toast('Queued '+(d.queued||[]).length+' book(s) for quality re-run')}catch(e){alert(e.message)}};
+async function loadReading(jumpId){const id=$('readBook').value;if(!id)return;
+ try{readingData=await enhJson(`/api/jobs/${id}/reading`)}catch(e){$('readingUnits').innerHTML='<div class="empty">'+esc(e.message)+'</div>';return}
+ const ch=$('readChapter');const cur=ch.value;
+ ch.innerHTML='<option value="">All chapters</option>'+(readingData.chapters||[]).map(c=>`<option value="${c.index}">Chapter ${c.index} ${esc(c.title||'')}</option>`).join('');
+ ch.value=cur;renderReading(jumpId)}
+function readingState(id){try{return JSON.parse(localStorage.getItem('teluguBookReading-'+id)||'{}')}catch(e){return{}}}
+function saveReadingState(id,st){localStorage.setItem('teluguBookReading-'+id,JSON.stringify(st))}
+function renderReading(jumpId){if(!readingData)return;const id=readingData.id;
+ const st=readingState(id);const read=new Set(st.read||[]);
+ const chapter=$('readChapter').value;
+ const units=(readingData.units||[]).filter(u=>!chapter||String(u.chapter_index)===chapter);
+ $('readingUnits').style.fontSize=($('readFont').value||18)+'px';
+ $('readingUnits').innerHTML=(readingData.introduction?`<div class="read-unit"><h3>Introduction</h3><p>${esc(readingData.introduction)}</p></div>`:'')+
+  (units.length?units.map(u=>{const prat=Array.isArray(u.pratipadartha)?u.pratipadartha.map(x=>esc(x.word)+' = '+esc(x.meaning)).join('; '):esc(u.pratipadartha||'');
+   return `<article class="read-unit ${st.current===u.id?'current':''}" id="read-${esc(u.id)}">
+   <b>${esc(u.label)}</b> <span class="muted">${u.source_page?'page '+u.source_page:''} ${esc(u.timestamp_label||'')}</span>
+   ${u.devanagari?`<p>${esc(u.devanagari)}</p>`:''}${u.telugu?`<p>${esc(u.telugu)}</p>`:''}
+   ${u.source_text&&u.source_text!==u.devanagari?`<p>${esc(u.source_text)}</p>`:''}
+   ${u.translation?`<p>${esc(u.translation)}</p>`:''}
+   ${prat?`<p><b>Pratipadartha:</b> ${prat}</p>`:''}
+   ${u.tatparyam?`<p><b>Tatparyam:</b> ${esc(u.tatparyam)}</p>`:''}
+   ${u.summary?`<p><b>Vivaranam:</b> ${esc(u.summary)}</p>`:''}
+   ${u.bhavam?`<p><b>Bhavam:</b> ${esc(u.bhavam)}</p>`:''}
+   <div class="lib-actions"><button type="button" class="secondary" onclick="markRead('${esc(u.id)}')">${read.has(u.id)?'✓ Read':'Mark read'}</button>
+   <button type="button" class="secondary" onclick="copyCitation('${esc(u.id)}')">Copy citation</button></div></article>`}).join('')
+  :'<div class="empty">No verses/paragraphs in this chapter yet.</div>');
+ updateReadProgress();
+ const target=jumpId||st.current;
+ if(target){const el=document.getElementById('read-'+target);if(el)el.scrollIntoView({block:'center'})}}
+function updateReadProgress(){if(!readingData)return;const st=readingState(readingData.id);
+ const total=readingData.total||0,done=(st.read||[]).length;
+ const pct=total?Math.round(done/total*100):0;
+ $('readProgressFill').style.width=pct+'%';
+ const today=new Date().toISOString().slice(0,10);
+ const goal=+$('readGoal').value||10;const todayCount=(st.activity||{})[today]||0;
+ let streak=0;const day=new Date();for(;;){const k=day.toISOString().slice(0,10);
+  if(((st.activity||{})[k]||0)>=1)streak++;else if(k!==today)break;day.setDate(day.getDate()-1);if(streak>365)break}
+ $('readProgress').textContent=`${done}/${total} read (${pct}%) · today ${todayCount}/${goal} · streak ${streak} day(s) · position saved on this device`}
+window.markRead=uid=>{if(!readingData)return;const st=readingState(readingData.id);
+ st.read=st.read||[];st.activity=st.activity||{};st.current=uid;
+ if(!st.read.includes(uid)){st.read.push(uid);const t=new Date().toISOString().slice(0,10);st.activity[t]=(st.activity[t]||0)+1}
+ saveReadingState(readingData.id,st);renderReading(uid)};
+window.copyCitation=async uid=>{const u=(readingData.units||[]).find(x=>x.id===uid);if(!u)return;
+ try{await navigator.clipboard.writeText(u.citation||'');toast('Citation copied')}catch(e){prompt('Copy citation:',u.citation||'')}};
+$('readBook').onchange=()=>{readingData=null;$('readChapter').value='';loadReading()};
+$('readChapter').onchange=()=>renderReading();
+$('readFont').oninput=()=>renderReading();
+$('readGoal').onchange=()=>updateReadProgress();
+$('readContinue').onclick=()=>{if(!readingData){loadReading();return}
+ const st=readingState(readingData.id);renderReading(st.current)};
+$('crossSearchBtn').onclick=async()=>{const q=$('crossSearchQ').value.trim();if(!q)return;
+ const kind=$('crossSearchKind').value;
+ try{const d=await enhJson('/api/productivity/search?q='+encodeURIComponent(q)+(kind?'&kinds='+kind:''));
+  $('crossSearchResults').innerHTML=(d.results||[]).length?d.results.map(r=>
+   `<div class="prod-result"><button type="button" class="secondary" onclick="openReading('${r.book_id}','${esc(r.verse_id||r.unit_id||'')}')">${esc(r.book_title)} · ${esc(r.label||'')}</button>
+    <span class="muted">${r.source_page?'page '+r.source_page:''} · ${esc(r.field_label||r.field||'')}</span><div>${esc(r.snippet||'')}</div></div>`).join('')
+   :'No matches in processed books.'}catch(e){alert(e.message)}};
+window.openReading=async(bookId,unitId)=>{showView('productivity');
+ document.querySelector('[data-prod-tab="read"]').click();
+ $('readBook').value=bookId;readingData=null;await loadReading(unitId)};
+function renderStudyLinks(){const id=$('studyBook').value;
+ $('studyLinks').innerHTML=id?[
+  ['Flashcards (Anki CSV)',`/api/jobs/${id}/export/flashcards.csv`],
+  ['Annotations MD',`/api/jobs/${id}/export/annotations.md`],
+  ['Annotations TXT',`/api/jobs/${id}/export/annotations.txt`],
+  ['Chat Q&A MD',`/api/jobs/${id}/export/chat.md`],
+  ['Study notes MD',`/api/jobs/${id}/export/study.md`],
+  ['Study notes TXT',`/api/jobs/${id}/export/study.txt`]]
+  .map(([label,href])=>`<a class="btn secondary" href="${href}">↓ ${label}</a>`).join(''):'Choose a book.'}
+$('studyBook').onchange=renderStudyLinks;
+function renderMetaBooks(){$('metaBooks').innerHTML=jobs.length?jobs.map(j=>
+ `<label class="check" style="display:block"><input type="checkbox" data-meta-book="${j.id}"> ${esc(j.title)} <span class="muted">${esc(j.status)}</span></label>`).join(''):'No books yet.'}
+$('metaSave').onclick=async()=>{const ids=[...document.querySelectorAll('[data-meta-book]:checked')].map(c=>c.dataset.metaBook);
+ if(!ids.length)return alert('Tick at least one book');
+ const payload={ids};const title=$('metaTitle').value.trim(),author=$('metaAuthor').value.trim(),
+  tags=$('metaTags').value.trim(),collection=$('metaCollection').value.trim();
+ if(title)payload.title=title;if(author)payload.author=author;
+ if(tags)payload.tags=tags;if(collection)payload.collection=collection;
+ try{await enhJson('/api/productivity/metadata',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ toast('Metadata saved');loadJobs();loadProductivity()}catch(e){alert(e.message)}};
+async function queueAction(payload){try{const d=await enhJson('/api/productivity/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+ toast('Queue updated');loadProductivity()}catch(e){alert(e.message)}}
+$('queuePause').onclick=()=>queueAction({action:'pause'});
+$('queueResume').onclick=()=>queueAction({action:'resume'});
+$('schedSave').onclick=()=>queueAction({action:'schedule',enabled:$('schedEnabled').checked,start:$('schedStart').value,end:$('schedEnd').value});
+$('inboxScan').onclick=async()=>{try{const d=await enhJson('/api/productivity/inbox/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+ toast('Queued '+(d.created||[]).length+' inbox PDF(s)');loadJobs();loadProductivity()}catch(e){alert(e.message)}};
+$('inboxUpload').onclick=async()=>{const files=$('inboxFiles').files;if(!files.length)return alert('Choose PDF file(s) first');
+ const fd=new FormData();[...files].forEach((f,i)=>fd.append('file'+i,f));
+ try{const d=await enhJson('/api/productivity/inbox/upload',{method:'POST',body:fd});
+ toast('Saved '+(d.saved||[]).length+', queued '+(d.created||[]).length);loadJobs();loadProductivity()}catch(e){alert(e.message)}};
+$('resourceRefresh').onclick=async()=>{try{renderResources(await enhJson('/api/productivity/resources'))}catch(e){alert(e.message)}};
+async function autobackup(runNow){try{const d=await enhJson('/api/productivity/autobackup',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({enabled:$('abEnabled').checked,interval_hours:+$('abHours').value,keep:+$('abKeep').value,run_now:!!runNow})});
+ toast(d.created?'Backup created: '+d.created:'Auto-backup saved');loadProductivity()}catch(e){alert(e.message)}}
+$('abSave').onclick=()=>autobackup(false);$('abRun').onclick=()=>autobackup(true);
+$('compareBtn').onclick=async()=>{try{const d=await enhJson('/api/productivity/compare',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({left:$('compareA').value,right:$('compareB').value})});
+  $('compareResult').innerHTML=`<p><b>Similarity ${Math.round((d.similarity||0)*100)}%</b> · changed ${d.changed_units??0} · only A ${d.only_left??0} · only B ${d.only_right??0} · unchanged ${d.unchanged_units??0}</p>`+
+   ((d.changes||[]).slice(0,50).map(c=>`<div class="prod-result"><b>${esc(c.label||c.key||'')}</b> <span class="muted">${esc((c.fields_changed||[]).join(', '))}</span>
+    ${Object.entries(c.field_diffs||{}).map(([f,v])=>`<div><b>${esc(f)} A:</b> ${esc(String(v.left||'').slice(0,300))}<br><b>${esc(f)} B:</b> ${esc(String(v.right||'').slice(0,300))}</div>`).join('')}</div>`).join('')||'<p>No differences.</p>');
+ }catch(e){alert(e.message)}};
+
+
+// -- Book Studio: creation & processing ---------------------------------
+let studioData=null, ocrEdits=[];
+function studioBookOptions(){const opts=jobs.length?jobs.map(j=>`<option value="${j.id}">${esc(j.title)} · ${esc(j.status)}</option>`).join(''):'<option value="">No books yet</option>';
+ ['studioBook','studioBookB'].forEach(id=>{const el=$(id);if(el){const v=el.value;el.innerHTML=opts;if(v)el.value=v}})}
+async function studioAction(action,payload={}){const id=$('studioBook').value;if(!id)throw Error('Choose a processed book first');
+ return enhJson('/api/studio/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id:id,action,payload})})}
+async function loadStudio(){studioBookOptions();const id=$('studioBook').value;if(!id){$('studioStatus').textContent='No books yet.';return}
+ try{studioData=await enhJson('/api/studio/overview?job_id='+encodeURIComponent(id));renderStudio()}catch(e){$('studioStatus').textContent=e.message}}
+window.loadStudio=loadStudio;
+function renderStudio(){const d=studioData;if(!d)return;$('studioStatus').textContent=d.job.title+' · '+d.job.status;
+ const gate=d.sample_gate||{},seg=(d.preflight||{}).segmentation||{};
+ $('studioPreflight').innerHTML=`<p><img alt="First page thumbnail" style="max-width:220px;border:1px solid var(--line);border-radius:10px" src="${esc(d.preflight.thumbnail_url)}" onerror="this.remove()"></p>
+ <p><b>Sample gate:</b> ${esc(gate.status||'')} — ${esc(gate.reason||'')} ${gate.approved_at?'Approved: '+esc(gate.approved_at):''}</p>
+ <p><b>Segmentation preview:</b> ${seg.chapter_count??seg.chapters??'?'} chapter(s), ${seg.verse_count??seg.verses??seg.total_verses??'?'} verse(s)/paragraph(s)</p>
+ <pre style="white-space:pre-wrap">${esc(JSON.stringify(seg,null,1).slice(0,2500))}</pre>
+ <h3>OCR quality per page</h3>`+((d.preflight.pages||[]).map(p=>`<div class="prod-result">Page ${p.page}: score ${esc(p.quality.score??p.quality.grade??'')} ${esc(p.quality.grade||'')} · raw ${p.raw_chars} chars · corrected ${p.corrected_chars} chars ${esc((p.quality.issues||[]).map(i=>i.message||i).join('; '))}</div>`).join('')||'<p>No OCR page text yet (website/YouTube/digital book).</p>');
+ $('studioChapters').innerHTML=(d.chapters||[]).map((c,ci)=>`<div class="prod-result"><b>[${ci}] Chapter ${esc(c.index)} ${esc(c.title)}</b> · ${(c.verses||[]).length} verse(s)<br>`+(c.verses||[]).slice(0,30).map((v,vi)=>`<span class="tagchip">[${vi}] ${esc(v.number)} ${esc(v.text.slice(0,60))}</span>`).join('')+'</div>').join('')||'No segmentation yet.';
+ $('studioConsistency').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.consistency,null,1).slice(0,6000))+'</pre>';
+ $('tmStatus').textContent='Translation memory entries: '+(d.translation_memory.entries||0)+' · glossary overrides: '+JSON.stringify(d.translation_memory.glossary_overrides||{});
+ const cover=d.cover||{};$('coverPreview').innerHTML=`<div style="background:${esc((cover.colors||{}).background||'#0b3556')};color:${esc((cover.colors||{}).accent||'#f6c453')};border-radius:16px;padding:28px;text-align:center"><h3>${esc(cover.title||d.job.title)}</h3><p>${esc(cover.subtitle||'')}</p></div>`;
+ const imgs=(d.images&&d.images.images)||d.images||[];
+ $('studioImages').innerHTML=imgs.length?imgs.map(im=>`<div class="prod-result"><b>${esc(im.label||im.id)}</b> · ${esc(im.status||'pending')}
+  <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_approve')">Approve</button>
+  <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_reject')">Reject</button>
+  <button type="button" class="secondary" onclick="studioImage('${esc(im.id)}','image_regenerate')">Mark regenerate</button></div>`).join(''):'No images yet. Regenerate from Downloads.';
+ $('studioIndex').innerHTML='<h3>Index</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.index,null,1).slice(0,4000))+'</pre><h3>Bibliography</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.bibliography,null,1).slice(0,2000))+'</pre><h3>Footnotes from notes</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.footnotes,null,1).slice(0,2000))+'</pre><h3>Multi-volume split</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.volumes,null,1).slice(0,2000))+'</pre>';
+ $('printResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify({print:d.print,pdf_metadata:d.pdf_metadata,accessibility:d.accessibility},null,1).slice(0,4000))+'</pre>';
+ const ed=d.editorial||{},wf=ed.workflow||{};
+ $('editorialStatus').innerHTML='<b>Status:</b> '+esc(wf.status||'draft')+' · assignee '+esc(wf.assignee||'—')+' · open comments '+esc(((ed.summary||{}).comments||{}).open??0)+' · versions '+esc((ed.versions||[]).length);
+ $('versionSelect').innerHTML=(ed.versions||[]).map(v=>`<option value="${esc(v.id)}">${esc(v.label)} · ${esc(v.created_at||'')}</option>`).join('')||'<option value="">No versions yet</option>';
+ $('workflowComments').innerHTML=((wf.comments||[]).map(c=>`<div class="prod-result"><b>${esc(c.author||'')}</b> ${esc(c.target||'')} · ${esc(c.status)}<br>${esc(c.text)} ${c.status==='open'?`<button type="button" class="secondary" onclick="resolveComment('${esc(c.id)}')">Resolve</button>`:''}</div>`).join('')||'No comments.');
+ const fb=d.front_back||{},sec=fb.sections||{};
+ const secText=k=>{const v=sec[k];return typeof v==='string'?v:(v&&v.text)||''};
+ $('matterDedication').value=secText('dedication');$('matterAck').value=secText('acknowledgements');$('matterColophon').value=secText('colophon');
+ if(d.export_profile)$('exportProfile').value=d.export_profile;
+ $('imagePromptConsistency').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.image_prompt_consistency,null,1).slice(0,3000))+'</pre>';
+ if(d.preferred_model)$('preferredModel').value=d.preferred_model;}
+window.studioImage=async(id,action)=>{try{const r=await studioAction(action,{image_id:id});toast(r.message||'Saved');loadStudio()}catch(e){alert(e.message)}};
+document.querySelectorAll('[data-studio-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-studio-tab]').forEach(x=>x.setAttribute('aria-selected',x===b));document.querySelectorAll('[data-studio-pane]').forEach(p=>p.hidden=p.dataset.studioPane!==b.dataset.studioTab)});
+$('studioLoad').onclick=loadStudio;$('studioBook').onchange=loadStudio;
+$('studioApproveSample').onclick=async()=>{try{await studioAction('approve_sample');toast('Sample approved — full book may run');loadStudio()}catch(e){alert(e.message)}};
+document.querySelectorAll('[data-seg]').forEach(b=>b.onclick=async()=>{try{const r=await studioAction(b.dataset.seg,{chapter_pos:+$('segChapter').value,verse_pos:+$('segVerse').value,to_chapter_pos:+$('segToChapter').value,marker:$('segMarker').value||null,title:$('segTitle').value});toast(r.message||'Segmentation saved');loadStudio()}catch(e){alert(e.message)}});
+$('ocrDiffBtn').onclick=async()=>{try{const d=await studioAction('ocr_diff',{page:+$('ocrPage').value});ocrEdits=d.edits||[];
+ $('ocrDiff').innerHTML=`<div class="enh-grid"><div class="enh-card"><h3>Raw OCR</h3><pre style="white-space:pre-wrap">${esc(d.raw.slice(0,4000))}</pre></div><div class="enh-card"><h3>Corrected</h3><pre style="white-space:pre-wrap">${esc(d.corrected.slice(0,4000))}</pre></div></div><h3>Edits — tick to accept</h3>`+(ocrEdits.map((e,i)=>`<label class="check" style="display:block"><input type="checkbox" data-ocr-edit="${esc(e.id||i)}" checked> ${esc(e.raw||e.before||'')} → ${esc(e.corrected||e.after||'')}</label>`).join('')||'No differences.')}catch(e){alert(e.message)}};
+$('ocrAcceptBtn').onclick=async()=>{try{const ids=[...document.querySelectorAll('[data-ocr-edit]:checked')].map(c=>c.dataset.ocrEdit);const r=await studioAction('ocr_accept',{page:+$('ocrPage').value,accepted_ids:ids});toast(r.message||'Saved')}catch(e){alert(e.message)}};
+$('dictImport').onclick=async()=>{try{const r=await studioAction('dict_import',{text:$('dictText').value});$('dictResult').textContent='Imported '+r.count+' dictionary entries.';loadStudio()}catch(e){alert(e.message)}};
+$('dictExport').onclick=async()=>{try{const r=await studioAction('dict_export',{format:'csv'});$('dictText').value=r.text||''}catch(e){alert(e.message)}};
+$('terminologyBtn').onclick=async()=>{try{const r=await studioAction('terminology');$('dictResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>'}catch(e){alert(e.message)}};
+$('modelCompareBtn').onclick=async()=>{try{const r=await studioAction('compare_models',{other_job_id:$('studioBookB').value});
+ $('modelCompare').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,6000))+'</pre>'}catch(e){alert(e.message)}};
+$('chooseModelBtn').onclick=async()=>{try{const r=await studioAction('choose_model',{model:$('preferredModel').value});toast(r.message)}catch(e){alert(e.message)}};
+$('tmAdd').onclick=async()=>{try{await studioAction('tm_add',{source:$('tmSource').value,target:$('tmTarget').value,kind:'glossary'});toast('Saved to translation memory');loadStudio()}catch(e){alert(e.message)}};
+$('tmExtract').onclick=async()=>{try{const r=await studioAction('tm_extract');toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('glossOverride').onclick=async()=>{try{await studioAction('glossary_override',{term:$('glossTerm').value,replacement:$('glossReplacement').value});toast('Glossary override saved');loadStudio()}catch(e){alert(e.message)}};
+$('designSave').onclick=async()=>{try{const design={template:$('designTemplate').value,colors:{cover_background:$('designCoverColor').value,cover_accent:$('designAccentColor').value},header_footer:{style:$('designHeaderFooter').value},front_back_matter:{preface:{enabled:!!$('designPreface').value.trim(),text:$('designPreface').value},index:{enabled:$('designIndex').checked},bibliography:{enabled:$('designBibliography').checked}}};
+ const r=await studioAction('design_save',{design,author:$('designAuthor').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('incPlan').onclick=async()=>{try{const r=await studioAction('incremental_plan',{chapter_range:[$('incChapter').value,$('incChapter').value],verse_range:[$('incStart').value,$('incEnd').value]});
+ $('incResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>'}catch(e){alert(e.message)}};
+$('incReprocess').onclick=async()=>{if(!confirm('Reprocess only this verse range? Other checkpoints are reused.'))return;try{const r=await studioAction('reprocess_range',{chapter:+$('incChapter').value,start:+$('incStart').value,end:+$('incEnd').value});toast(r.message);showView('log')}catch(e){alert(e.message)}};
+$('printSave').onclick=async()=>{try{const m=+$('printMargin').value;const r=await studioAction('print_save',{print:{page_size:$('printSize').value,margins_mm:{top:m,bottom:m,left:m,right:m},bleed_mm:+$('printBleed').value,grayscale:$('printGray').checked}});
+ $('printResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1))+'</pre>';toast('Print options saved — Resume/rebuild to apply')}catch(e){alert(e.message)}};
+
+window.resolveComment=async id=>{try{await studioAction('comment_resolve',{comment_id:id,actor:$('editorialActor').value});loadStudio()}catch(e){alert(e.message)}};
+const showEd=r=>{$('editorialResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,6000))+'</pre>'};
+$('versionSnapshot').onclick=async()=>{try{showEd(await studioAction('version_snapshot',{label:$('versionLabel').value,actor:$('editorialActor').value,mark_build:$('versionMarkBuild').checked}));loadStudio()}catch(e){alert(e.message)}};
+$('versionDiff').onclick=async()=>{try{showEd(await studioAction('version_diff',{version_id:$('versionSelect').value}))}catch(e){alert(e.message)}};
+$('versionRestore').onclick=async()=>{if(!confirm('Restore this version? Resume/rebuild afterwards.'))return;try{const r=await studioAction('version_restore',{version_id:$('versionSelect').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('workflowTransition').onclick=async()=>{try{showEd(await studioAction('workflow_transition',{status:$('workflowStatus').value,actor:$('editorialActor').value}));loadStudio()}catch(e){alert(e.message)}};
+$('workflowAssign').onclick=async()=>{try{await studioAction('workflow_assign',{assignee:$('workflowAssignee').value,actor:$('editorialActor').value});loadStudio()}catch(e){alert(e.message)}};
+$('commentAdd').onclick=async()=>{try{await studioAction('comment_add',{target:$('commentTarget').value,text:$('commentText').value,actor:$('editorialActor').value});loadStudio()}catch(e){alert(e.message)}};
+$('annotationsExport').onclick=async()=>{try{const r=await studioAction('annotations_export',{format:'json'});$('annotationsText').value=r.text||''}catch(e){alert(e.message)}};
+$('annotationsImport').onclick=async()=>{try{showEd(await studioAction('annotations_import',{text:$('annotationsText').value}));loadStudio()}catch(e){alert(e.message)}};
+$('changeListBtn').onclick=async()=>{try{showEd(await studioAction('change_list'))}catch(e){alert(e.message)}};
+const showAn=r=>{$('analysisResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,8000))+'</pre>'};
+$('proofreadBtn').onclick=async()=>{try{showAn(await studioAction('proofread'))}catch(e){alert(e.message)}};
+$('sanskritBtn').onclick=async()=>{try{showAn(await studioAction('sanskrit_analysis'))}catch(e){alert(e.message)}};
+$('parallelMd').onclick=async()=>{try{const r=await studioAction('parallel_export',{format:'markdown'});$('parallelText').value=r.text||''}catch(e){alert(e.message)}};
+$('parallelHtml').onclick=async()=>{try{const r=await studioAction('parallel_export',{format:'html'});$('parallelText').value=r.text||''}catch(e){alert(e.message)}};
+$('matterSave').onclick=async()=>{try{const r=await studioAction('front_back_save',{front_back:{dedication:$('matterDedication').value,acknowledgements:$('matterAck').value,colophon:$('matterColophon').value,copyright_holder:$('matterHolder').value,copyright_year:$('matterYear').value?+$('matterYear').value:null,publisher:$('matterPublisher').value,isbn:$('matterIsbn').value}});$('matterResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>';toast(r.message)}catch(e){alert(e.message)}};
+$('exportProfileApply').onclick=async()=>{try{const r=await studioAction('export_profile_apply',{profile:$('exportProfile').value});$('matterResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>';toast(r.message)}catch(e){alert(e.message)}};
+$('imagePromptSave').onclick=async()=>{try{const r=await studioAction('image_prompt_save',{image_id:$('imagePromptId').value,prompt:$('imagePromptText').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+$('imageReplaceBtn').onclick=async()=>{const f=$('imageReplaceFile').files[0];if(!f){alert('Choose an image file');return}try{const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));const r=await studioAction('image_replace_upload',{image_id:$('imagePromptId').value,data_base64:btoa(bin)});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
 
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();

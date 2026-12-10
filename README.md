@@ -672,10 +672,12 @@ For scanned image PDFs that are already in Telugu and only need to
 become text (no translation/pratipadartha/images):
 
 1. Open the separate **Scanned PDF → Text PDF** menu (not New Book).
-2. Choose the scanned PDF file or paste a PDF link, and the output
-   quality/size: **Balanced** (recommended; same look, aims smaller
-   than the source), **Smaller file**, or **Best quality**. Plain
-   Telugu OCR only, no translation/model/images/correction.
+2. Drag/drop or choose the scanned PDF file (file name/size/pages
+   shown), or paste a PDF link. Pick the OCR language (Telugu
+   default; Telugu+English, English, Hindi, Sanskrit), output
+   quality/size (**Balanced** recommended; **Smaller file**; **Best
+   quality**), and outputs. Optional local-LLM OCR correction is
+   off by default. Plain OCR only, no translation/images.
 3. Sample first (Pages 1-5), then **Start conversion**. Progress,
    log and downloads are shown; Stop/Resume reuse finished page
    checkpoints. Source → searchable-PDF file sizes are shown in the log,
@@ -686,14 +688,18 @@ become text (no translation/pratipadartha/images):
    Resume the same job.
 
 Downloads show ONE primary button: **Download searchable PDF
-(same look, smaller)**, with source → output sizes — page images
+(same look, smaller)** (always generated), with source → output
+sizes, per-page status, a first-page text preview and recent
+conversions on the Scanned page — page images
 re-encoded compressed (grayscale when the scan is near-grayscale;
 Balanced steps compression down automatically until smaller than
 the source share, unless the source is already highly compressed)
 with an invisible Telugu text layer on the printed lines (Tesseract
 TSV line boxes), so text selects/copies in reading order. A small
-TXT is the only secondary download; there is no secondary plain
-PDF and no Word file. If the searchable PDF is missing/failed, the
+TXT is on by default; Word (DOCX), EPUB, plain-text PDF (reflowed
+text, not same look) and page-images ZIP are optional checkboxes,
+off by default, generated only when selected. If the searchable
+PDF is missing/failed, the
 page shows an error with a Resume button to regenerate it (finished
 OCR checkpoints are reused) instead of offering a plain PDF.
 Resume of an older job reuses OCR text checkpoints and re-OCRs pages
@@ -703,3 +709,149 @@ unreadable pages are marked honestly, never invented. Review/Search/
 Chat work over the extracted text; edit text in Review and Resume to
 rebuild. OCR quality depends on scan quality and the tel language
 data — verify against the source before publication.
+
+## Scanned PDF all-features (build 2026-12-09.1)
+Default remains **Scanned PDF → Text PDF**: searchable same-look smaller PDF + TXT. Optional: select multiple PDFs or **Choose folder of PDFs (batch)** (queued one at a time); OCR language **Auto-detect**; Advanced cleanup/detection (blank/duplicate removal, crop margins, deskew preview, header/footer/watermark repeated-line removal, enhance faded/B/W, spell-check report, tables/columns in Markdown, rename by title, bookmarks/PDF outline); outputs Markdown/HTML/audio ZIP/chapter ZIP; Vision-model OCR checkbox. Tabs below conversion: **Side-by-side editor** (confidence colours, click word to correct, then Resume selected job), **PDF tools** (compress/split/merge/extract pages/images), **Search & history** (search converted books; editor/admin download history). Family access remains private Tailscale + role codes; no public sharing links. Limitations: heuristics can misdetect headings/duplicates/tables; watermark removal is repeated-text based, not image inpainting; audio needs a local Telugu TTS voice; vision OCR has no word confidence and digital-text pages may bypass it unless Force OCR is used in book mode settings.
+
+
+Scanned-book selection: the Scanned PDF page starts with an **Already scanned books** library — searchable/filterable/sortable cards with first-page thumbnails, date/pages/size/status, one-click Select/Open, Download searchable PDF, Resume and Edit text; the last selected scanned book is remembered.
+
+## Overall enhancements (build 2026-12-09.3-overall-enhancements)
+
+- **Library** (sidebar/bottom nav, shortcut `g` then `l`, `/` focuses
+  search): unified list of all Telugu-book, scanned PDF → Text PDF,
+  website and YouTube jobs with global search and type/status/tag/
+  collection/favourites filters, cards or table view, favourite toggle,
+  edit tags/collection, possible-duplicate badges/groups, bulk select
+  with **bulk export ZIP** and **bulk delete** (running books are
+  skipped, confirmation required).
+- **Dashboard**: analytics cards, recent activity, storage usage and
+  job-history/ETA summary, with a link into Library.
+- **Settings & Access** gains organised tabs: **Health diagnostics**
+  (one click, fix guidance; existing Setup status/install buttons are
+  unchanged), **Backup & Restore** (download backup ZIP; restore a ZIP
+  — stop running books first), **Storage cleanup manager** (candidates
+  with sizes, clean selected), **Model manager** (installed Ollama
+  models with sizes/defaults and a tiny local **Test model** request),
+  **Presets & templates** (save/apply/delete current New Book or
+  Scanned settings; last-used settings are remembered on the device),
+  **Appearance & notifications** (dark mode/system, font size, higher
+  contrast — saved in localStorage; opt-in browser notifications on
+  completion/failure, in-app toasts retained), and **Version &
+  updates** (installed build plus local install guidance; no cloud
+  update check — install the zip including `src`, preserving `.venv`
+  and `web-data`, relaunch and hard-refresh).
+- **Help**: searchable help, onboarding checklist, and keyboard
+  shortcuts (`?` help, `/` Library search, `g`+`d/l/n/s/j/h`, `Esc`).
+- **Roles**: viewer is read-only (browse/search/download/chat, Library
+  viewing and bulk export); backup download, restore, cleanup, bulk
+  delete, preset save/delete, model test and Library edits need the
+  editor code; this Mac (localhost) is admin. Enforced server-side.
+- Endpoints: `/api/library`, `/api/analytics`, `/api/storage`,
+  `/api/cleanup`, `/api/backup`, `/api/restore`, `/api/diagnostics`,
+  `/api/presets`, `/api/models/manager`, `/api/models/test`,
+  `/api/jobs/bulk-export`, `/api/jobs/bulk-delete`.
+
+## Productive features (build 2026-12-09.4-productive-features)
+
+New sidebar **Productivity** page with tabs:
+
+- **Read**: chapter/verse/paragraph reading mode, font-size slider,
+  continue-reading position, mark-read progress, daily goal and streak
+  (saved per book on this device), copy citation per verse.
+- **Search all books**: cross-book full-text search with verse/paragraph
+  filter, snippets with book/verse/page, tap a result to jump into
+  Reading mode at that verse.
+- **Quality queue**: flagged verses, failed/unreadable units and
+  low-OCR-confidence pages across books, correction progress, bulk
+  approve selected, or re-run selected books through the existing
+  selective quality re-run on Resume (checkpoints reused).
+- **Study & exports**: pratipadartha flashcards as Anki CSV
+  (Front/Back/Tags), annotations (notes/bookmarks) and saved chat Q&A
+  exports as Markdown/TXT (PDF-ready), study-notes combined export, and
+  library catalog CSV/JSON.
+- **Organize**: smart collections (recent/unfinished/flagged/large/
+  no-images) and a bulk metadata editor (title/author/tags/collection).
+- **Automate**: watch-folder/inbox auto-queue (`web-data/inbox` on the
+  Mac, or upload PDFs in the UI; already-queued files are skipped by
+  name+size+mtime), pause/resume all queued work, overnight-only
+  schedule window, resource monitor (CPU/RAM/disk/Ollama loaded models,
+  low-disk warning; queue holds under 256 MB free), and local
+  auto-backup with interval/retention (runs while the app is open,
+  checked when Productivity loads; secrets excluded).
+- **Compare**: two books/editions diff summary — similarity, changed
+  verses/paragraphs and per-field differences.
+
+Roles are enforced server-side: viewer can read/search/export/compare;
+quality actions, metadata edits, queue/inbox/autobackup changes need
+the editor code; localhost is admin. Defaults and existing workflows
+are unchanged. Limitations: reading position/streak are per-device
+(localStorage), not synced between family devices; inbox scanning is
+on-demand from the UI (no background daemon while the app is closed);
+quality re-run queues whole affected books (existing selective
+flagged-verse re-run), not individual verses.
+
+## Book Studio — creation & processing (build 2026-12-09.6-book-studio-2)
+
+New sidebar **Book Studio** page for a processed book, tabs:
+
+- **Preflight & sample**: first-page thumbnail, OCR quality per page,
+  segmentation preview (chapter/verse counts, gaps/duplicates), and
+  **Approve sample** gate before a full-book run.
+- **Segmentation editor**: merge/split/move verses, rename chapters,
+  fix numbering. Edits save as `studio-segmentation.json` override;
+  Resume rebuilds Word/PDF applying it — changed/new verses regenerate
+  (fingerprint), unchanged checkpoints are reused.
+- **OCR correction**: raw vs corrected page text side-by-side, tick
+  edits to accept; custom dictionary CSV/JSON import/export and
+  terminology-consistency check for names/terms.
+- **Model A/B**: compare two processed samples side-by-side with
+  mechanical scoring (completeness/script/length/placeholders — not a
+  meaning-quality proof) and save a preferred model for the book.
+- **Memory & glossary**: translation memory (local
+  `web-data/translation-memory.json`) reused across books, save approved
+  pratipadartha into it, per-book glossary overrides.
+- **Consistency**: field completeness, verse-count gaps/duplicates,
+  Telugu-script and term-spelling report.
+- **Design studio**: layout templates (classic navy/gold, minimal,
+  temple maroon, scholarly), cover colours/preview, author,
+  header/footer style, preface/front matter, index/bibliography
+  toggles, image gallery approve/reject/mark-regenerate (actual
+  regeneration stays in Downloads). Saved design/print options are
+  applied on Resume/rebuild (DOCX-first).
+- **Index & volumes**: generated index from glossary/dictionary,
+  bibliography, footnotes from notes, multi-volume chapter split plan.
+- **Incremental**: add pages/chapters via Process more pages
+  (checkpoints reused), plan a range, or reprocess only a selected
+  chapter/verse range (only those verse checkpoints are cleared).
+- **Print & export**: page size/margins/bleed/grayscale options saved
+  for rebuild, PDF metadata, accessibility headings/bookmarks check.
+
+Viewer is read-only (overview, OCR diff, dictionary export, terminology,
+model compare, consistency, incremental plan); all edits need the editor
+code; localhost is admin. Limitations: model A/B scoring is mechanical;
+accepted OCR edits are saved in Book Studio and do not silently rewrite
+checkpoints (use Review/Resume to rebuild); grayscale/bleed are saved
+print options, not a press-ready CMYK conversion.
+
+### Next creation/processing pack (build 2026-12-09.6-book-studio-2)
+
+- **New Book → EPUB / DOCX / text**: import EPUB, DOCX, TXT, Markdown or
+  HTML locally; headings become chapters, paragraphs become book units
+  (same processing/checkpoints as webpage books).
+- **Book Studio → Versions & editorial**: version snapshots of fields/
+  design/print/metadata/front-back matter, diff, restore (fields via
+  review overrides; Resume/rebuild to apply), draft/review/approved/
+  published workflow, assignments, comments with resolution, proof
+  annotations JSON/CSV import/export, change list since last build.
+- **Proof & Sanskrit**: Telugu proofreading report, sandhi split view
+  (pratipadartha-based or labelled heuristic), metre/akshara counts,
+  speaker/entity index, parallel/interlinear Markdown/HTML export.
+- **Matter & profiles**: dedication, acknowledgements, copyright/ISBN
+  metadata, colophon; Phone/Kindle/Print/A4/A5/large-print export
+  profiles saved to print/design settings (Phone/Kindle = reflowable
+  EPUB guidance; PDF base layout remains A4).
+- **Image prompts**: per-scene prompt editor, style-consistency check,
+  replace cover/scene with your own PNG/JPEG/WebP image.
+
+Viewer can read/proof/analyse/export; edits need editor code.

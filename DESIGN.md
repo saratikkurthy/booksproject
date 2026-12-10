@@ -219,10 +219,11 @@ install without recreating it or restarting the server.
 Telugu verse-translation mode: render/preprocess/deskew/split spreads
 as book mode, Tesseract `tel` (setup status checks the pack;
 `ocr_setup.TeluguOcrInstaller` one-click Homebrew install, localhost
-only), optional local-LLM correction in the pipeline (the dedicated
-**Scanned PDF → Text PDF** menu — separate from New Book, which has
-no conversion-mode option — always creates the job with correction
-off, so no Ollama/model is needed). Input/output byte sizes and
+only), optional local-LLM correction (off by default on the
+dedicated **Scanned PDF → Text PDF** menu — separate from New Book,
+which has no conversion-mode option; OCR language selector
+Telugu/Telugu+English/English/Hindi/Sanskrit drives `ocr_langs` and
+script readability gates). Input/output byte sizes and
 size-reduction percent are reported/logged and shown in the UI. A substantial digital Telugu layer
 (≥200 Telugu letters) is used instead of OCR unless Force OCR.
 Per-page raw/corrected checkpoints are fingerprint-guarded and reused
@@ -237,8 +238,15 @@ page; older jobs re-OCR for boxes only on Resume), so extraction
 copies line-by-line in reading order. Downloads/Scanned page show
 ONE primary "Download searchable PDF (same look, smaller)" with
 source→output sizes (size comparison is searchable-only) plus a
-small TXT; the secondary plain PDF and Word output were removed
-entirely (stale copies deleted on Resume, never listed/downloadable).
+TXT (default on); Word/EPUB/plain-text PDF/page-images ZIP are
+opt-in outputs generated only when selected (plain-text PDF is
+labelled reflowed/not same look and is never a default; unselected
+stale outputs are deleted on Resume and never listed). The page
+has drag-drop with file info, quality cards, per-page status chips,
+size cards, first-page preview and recent conversions.
 Missing/failed searchable PDF shows an error + Resume button.
 No translation,
 pratipadartha, introduction or images; unreadable pages marked.
+
+
+Scanned-book selection: the Scanned PDF page starts with an **Already scanned books** library — searchable/filterable/sortable cards with first-page thumbnails, date/pages/size/status, one-click Select/Open, Download searchable PDF, Resume and Edit text; the last selected scanned book is remembered.

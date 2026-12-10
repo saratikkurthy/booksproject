@@ -71,13 +71,15 @@ from .prompts import (
 from .quality import needs_rerun, quality_flags
 from .segmentation import segment_pages
 from .telugu_text import (UNREADABLE_PAGE, build_searchable_pdf,
-                          clean_ocr_text, plain_text, split_blocks,
+                          build_text_docx, clean_ocr_text, plain_text,
+                          script_letter_count, split_blocks,
                           telugu_letter_count)
 from .transliteration import contains_telugu, devanagari_to_telugu, word_count
 from .website import (crawl_result_to_website_data, crawl_website_chapters,
                       detect_source_language, extract_readable, fetch_website,
                       segment_website)
-from .book_tools import build_glossary
+from .book_tools import NotesStore, build_glossary
+from . import book_processing as _bproc
 from .youtube import (YouTubeCancelled, clean_youtube_title,
                       load_youtube_book, segment_youtube)
 
@@ -728,6 +730,29 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
     return result
 
 
+
+def _studio_state_for(config):
+    try:
+        path = Path(config.output_dir).parent / "studio.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _studio_book_extras(config, chapters, verses):
+    state=_studio_state_for(config)
+    nested=[]
+    for c in chapters:
+        item=c.to_dict(); item["verses"]=[v.to_dict() for v in verses if v.chapter_index==c.index]; nested.append(item)
+    try: notes=NotesStore(Path(config.output_dir).parent).list_notes()
+    except Exception: notes=[]
+    try:
+        return {"index_entries": _bproc.build_index(nested, state.get("dictionary") or []),
+                "bibliography": _bproc.bibliography_entries(config.source_note or "", title=config.book_title, author=state.get("author") or ""),
+                "footnotes": _bproc.footnotes_from_notes(notes)}
+    except Exception:
+        return {}
+
 def _build_book(config, chapters, verses, introduction: str,
                 cover_image_path: str, log):
     """DOCX-first build to temp files; replace the old book on success."""
@@ -751,6 +776,9 @@ def _build_book(config, chapters, verses, introduction: str,
                    show_timestamps=bool(
                        config.is_youtube
                        and config.youtube_show_timestamps),
+                   **_studio_book_extras(config, chapters, verses),
+                   design=_studio_state_for(config).get('design'),
+                   print_options=_studio_state_for(config).get('print'),
                    glossary_entries=(build_glossary(chapters, verses)
                                      if getattr(config, 'include_glossary', True)
                                      else None))
@@ -780,6 +808,9 @@ def _build_book(config, chapters, verses, introduction: str,
                    show_timestamps=bool(
                        config.is_youtube
                        and config.youtube_show_timestamps),
+                   **_studio_book_extras(config, chapters, verses),
+                   design=_studio_state_for(config).get('design'),
+                   print_options=_studio_state_for(config).get('print'),
                    glossary_entries=(build_glossary(chapters, verses)
                                      if getattr(config, 'include_glossary', True)
                                      else None))
@@ -1217,11 +1248,18 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     log(f"Input: {config.input_pdf} ({total_pages} pages); processing "
         f"pages {pages[0]}-{pages[-1]}" if len(pages) > 1 else
         f"Input: {config.input_pdf}; processing page {pages[0]}")
-    log("Mode: Telugu scanned PDF -> Text PDF (plain OCR conversion; "
+    ocr_language = config.scanned_ocr_language
+    outputs = config.scanned_outputs
+    log("Mode: Scanned PDF -> Text PDF (plain OCR conversion; "
         "no translation, pratipadartha or images)")
+    log(f"OCR language: {ocr_language} ({config.ocr_langs}); "
+        f"outputs: {', '.join(outputs)}")
     log(f"OCR languages: {config.ocr_langs}; local-LLM OCR correction: "
         + ("on" if config.ocr_correction else
            "off (raw OCR text is used; no model needed)"))
+    def script_letter_count_lang(text):
+        return script_letter_count(text, ocr_language)
+
     correction_model = config.correction_model or config.llm_model
     if config.ocr_correction and llm is None:
         llm = LocalLLM(config.llm_backend, correction_model,
@@ -1242,6 +1280,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         "split": config.split_spreads,
         "preprocess_version": PREPROCESS_VERSION,
         "source_language": "telugu", "conversion_mode": "telugu-text",
+        "scanned_ocr_language": ocr_language,
     })
     # OCR line boxes (PDF points) for the searchable same-look PDF,
     # checkpointed per page.  Jobs from before boxes existed re-OCR
@@ -1259,21 +1298,29 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         lines: list[dict] = []
         if (config.ocr and not config.vision_model
                 and text.strip() != UNREADABLE
-                and telugu_letter_count(text) >= 3):
+                and script_letter_count_lang(text) >= 3):
             try:
                 image = render_page(config.input_pdf, page_no, config.dpi)
                 scale = 72.0 / config.dpi
                 raw_lines = ocr_image_lines(image, config.ocr_langs)
                 lines = [{"text": clean_ocr_text(line["text"]),
                           "x": line["x"] * scale, "y": line["y"] * scale,
-                          "w": line["w"] * scale, "h": line["h"] * scale}
+                          "w": line["w"] * scale, "h": line["h"] * scale,
+                          "confidence": line.get("confidence"),
+                          "words": [{"text": w.get("text", ""),
+                                     "x": w.get("x", 0) * scale,
+                                     "y": w.get("y", 0) * scale,
+                                     "w": w.get("w", 0) * scale,
+                                     "h": w.get("h", 0) * scale,
+                                     "confidence": w.get("confidence")}
+                                    for w in line.get("words") or []]}
                          for line in raw_lines
                          if clean_ocr_text(line["text"])]
-                box_letters = telugu_letter_count(
+                box_letters = script_letter_count_lang(
                     " ".join(line["text"] for line in lines))
-                if box_letters < 0.6 * telugu_letter_count(text):
+                if box_letters < 0.6 * script_letter_count_lang(text):
                     log(f"  page {page_no}: OCR line boxes cover only "
-                        f"{box_letters} Telugu letters; searchable PDF "
+                        f"{box_letters} script letters; searchable PDF "
                         "will use estimated line positions")
                     lines = []
                 else:
@@ -1308,8 +1355,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         log(f"page {i}/{len(pages)} (PDF page {page_no}): rendering/OCR")
         try:
             text = "" if config.force_ocr else _digital_text(config, page_no)
-            if text and telugu_letter_count(text) >= 200:
-                log(f"  digital Telugu text layer found "
+            if text and script_letter_count_lang(text) >= 200:
+                log(f"  digital text layer found "
                     f"({len(text)} chars); OCR skipped for this page")
             elif not config.ocr:
                 text = UNREADABLE
@@ -1335,9 +1382,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                         buf = _io.BytesIO()
                         img.save(buf, format="JPEG", quality=90)
                         texts.append(vision_llm.generate(
-                            "You transcribe printed Telugu pages exactly.",
+                            f"You transcribe printed {ocr_language} pages exactly.",
                             "Transcribe every line of this page exactly "
-                            "as printed, in Telugu, preserving line "
+                            "as printed, preserving line "
                             "breaks, headings, numbers and punctuation. "
                             "Do not translate, summarise, correct or "
                             "add anything. Output only the transcription.",
@@ -1351,9 +1398,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                     text = "\n\n".join(
                         ocr_image(part, config.ocr_langs)
                         for part in parts)
-                    if telugu_letter_count(text) < 300:
+                    if script_letter_count_lang(text) < 300:
                         log(f"  OCR yielded only "
-                            f"{telugu_letter_count(text)} Telugu "
+                            f"{script_letter_count_lang(text)} Telugu "
                             "letters; trying OCR fallback variants")
                         variants = [
                             ("preprocessed, psm 4", parts, 4),
@@ -1376,19 +1423,19 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                                 log(f"    {label}: failed ({exc})")
                                 continue
                             log(f"    {label}: "
-                                f"{telugu_letter_count(candidate)} "
-                                "Telugu letters")
-                            if (telugu_letter_count(candidate)
-                                    > telugu_letter_count(text)):
+                                f"{script_letter_count_lang(candidate)} "
+                                "script letters")
+                            if (script_letter_count_lang(candidate)
+                                    > script_letter_count_lang(text)):
                                 text = candidate
             text = clean_ocr_text(text)
-            if telugu_letter_count(text) < 3:
+            if script_letter_count_lang(text) < 3:
                 text = UNREADABLE
-                log(f"  page {page_no}: no readable Telugu text; "
+                log(f"  page {page_no}: no readable text; "
                     "marked unreadable, continuing")
             else:
                 log(f"  raw OCR page {page_no}: {len(text)} chars, "
-                    f"{telugu_letter_count(text)} Telugu letters")
+                    f"{script_letter_count_lang(text)} script letters")
             checkpoint.write_guarded_text(
                 name, text, source_fp, {"page": page_no})
             checkpoint.clear_failed(name)
@@ -1430,6 +1477,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             "model": correction_model if correction_on else None,
             "prompt_version": PROMPT_VERSION,
             "source_language": "telugu-text",
+            "scanned_ocr_language": ocr_language,
             "conversion_mode": "telugu-text",
         })
         cached = checkpoint.read_guarded_text(name, fp) \
@@ -1444,8 +1492,11 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             log(f"page {i}/{len(raw_pages)}: OCR correction")
             try:
                 corrected = clean_ocr_text(correct_ocr_page(
-                    llm, raw, log=log, source_language="telugu-text"))
-                if telugu_letter_count(corrected) < 3:
+                    llm, raw, log=log,
+                    source_language=("telugu-text" if ocr_language
+                                     in {"telugu", "telugu-english"}
+                                     else ocr_language)))
+                if script_letter_count_lang(corrected) < 3:
                     corrected = raw
             except LLMUnavailableError:
                 raise
@@ -1477,7 +1528,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             title_translation=f"పేజీ {page_no}",
             source_page=page_no)
         chapters.append(chapter)
-        for block in split_blocks(text):
+        for block in split_blocks(text, ocr_language):
             index += 1
             unreadable = block["kind"] == "unreadable"
             verses.append(Verse(
@@ -1503,6 +1554,57 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         edited_pages.append((page_no, "\n\n".join(
             (v.translation or v.source_text) for v in own
             if not v.is_unreadable)))
+    # Optional scanned features (defaults preserve prior output).
+    from . import scanned_features as _sf
+    detected_language = _sf.detect_language_from_pages(
+        [{"page": n, "text": t} for n, t in edited_pages])
+    if ocr_language == "auto":
+        log(f"Auto-detected language: {detected_language}")
+    removed_blank, removed_duplicates = [], []
+    if config.scanned_remove_header_footer:
+        _cleaned, _removed_hf = \
+            _sf.strip_headers_footers_watermarks(
+                [{"page": n, "text": t} for n, t in edited_pages],
+                return_report=True)
+        edited_pages = [(d["page_no"], d["text"]) for d in _cleaned]
+        log(f"Header/footer/watermark repeated lines removed: "
+            f"{_removed_hf}")
+    else:
+        _removed_hf = []
+    if config.scanned_remove_blank:
+        kept = []
+        for n, t in edited_pages:
+            if _sf.is_blank_page(t):
+                removed_blank.append(n)
+            else:
+                kept.append((n, t))
+        if kept:
+            edited_pages = kept
+        log(f"Blank pages removed: {removed_blank or 'none'}")
+    duplicate_pages = _sf.find_duplicate_pages(
+        [{"page": n, "text": t} for n, t in edited_pages])
+    if config.scanned_remove_duplicates and duplicate_pages:
+        drop = {page for d in duplicate_pages
+                for page in (d.get("pages") or [])[1:]}
+        drop.discard(None)
+        kept = [(n, t) for n, t in edited_pages if n not in drop]
+        if kept:
+            removed_duplicates = sorted(drop)
+            edited_pages = kept
+        log(f"Duplicate pages removed: {removed_duplicates or 'none'}")
+    detected_chapters = _sf.detect_chapters(
+        [{"page": n, "text": t} for n, t in edited_pages])
+    printed_numbers = {str(n): _sf.detect_printed_page_number(t)
+                       for n, t in edited_pages}
+    suggested_title = _sf.suggest_title(
+        [{"page": n, "text": t} for n, t in edited_pages],
+        fallback=config.book_title)
+    spellcheck = (_sf.check_telugu_spelling(
+        "\n".join(t for _n, t in edited_pages))[:200]
+        if config.scanned_spellcheck else [])
+    if spellcheck:
+        log(f"Telugu spell-check flagged {len(spellcheck)} word(s) "
+            "(report only; text unchanged)")
     checkpoint.write_json(
         {"chapters": [c.to_dict() for c in chapters],
          "verses": [v.to_dict() for v in verses]},
@@ -1513,20 +1615,171 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     log(f"Segmentation: {len(chapters)} page(s), {len(verses)} "
         "paragraph(s)/heading(s)")
 
-    # Output: ONE searchable PDF (same look as original scan,
-    # compressed smaller, line-positioned invisible Telugu text) plus
-    # a small plain TXT.  No secondary plain-text PDF and no Word file:
-    # Sarat found the secondary PDF useless/confusing, so stale copies
-    # from older builds are removed on Resume as well.
-    txt_path = config.output_dir / f"{config.output_name}.txt"
-    for stale in (config.output_dir / f"{config.output_name}.pdf",
-                  config.output_dir / f"{config.output_name}.docx"):
-        if stale.exists():
-            stale.unlink()
-    txt_path.write_text(plain_text(edited_pages), encoding="utf-8")
-    log(f"Plain text written: {txt_path}")
-    overlay_path = (config.output_dir
-                    / f"{config.output_name}-searchable-scan.pdf")
+    # Outputs: the searchable PDF (same look as original scan,
+    # compressed smaller, line-positioned invisible text) is ALWAYS
+    # generated and is the one primary download.  TXT is on by
+    # default; Word/EPUB/plain-text PDF/page images are opt-in only
+    # (plain-text PDF reflows text and loses the original look, so it
+    # is never a default).  Unselected outputs from earlier runs are
+    # removed so Downloads never shows confusing stale files.
+    out = config.output_dir
+    name = config.output_name
+    txt_path = out / f"{name}.txt"
+    docx_path = out / f"{name}.docx"
+    plain_pdf_path = out / f"{name}-plain-text.pdf"
+    epub_path = out / f"{name}.epub"
+    images_zip_path = out / f"{name}-page-images.zip"
+    markdown_path = out / f"{name}.md"
+    html_path = out / f"{name}.html"
+    audio_zip_path = out / f"{name}-audio.zip"
+    chapters_zip_path = out / f"{name}-chapters.zip"
+    # Legacy secondary plain PDF name from older builds: always stale.
+    legacy_plain = out / f"{name}.pdf"
+    if legacy_plain.exists():
+        legacy_plain.unlink()
+    for key, path in (("txt", txt_path), ("docx", docx_path),
+                      ("plain_pdf", plain_pdf_path),
+                      ("epub", epub_path),
+                      ("page_images", images_zip_path),
+                      ("markdown", markdown_path), ("html", html_path),
+                      ("audio", audio_zip_path),
+                      ("chapters", chapters_zip_path)):
+        if key not in outputs and path.exists():
+            path.unlink()
+    output_errors: dict[str, str] = {}
+    if "txt" in outputs:
+        txt_path.write_text(plain_text(edited_pages, ocr_language),
+                            encoding="utf-8")
+        log(f"Plain text written: {txt_path}")
+    if "docx" in outputs or "plain_pdf" in outputs:
+        # Plain-text PDF is DOCX-first (LibreOffice) for correct
+        # Telugu shaping; when Word itself was not selected the DOCX
+        # is a temporary intermediate and is removed afterwards.
+        docx_target = (docx_path if "docx" in outputs
+                       else out / f".{name}.plain.tmp.docx")
+        try:
+            build_text_docx(edited_pages, docx_target,
+                            config.book_title,
+                            subtitle=config.subtitle or "",
+                            source_note=config.source_note or "",
+                            telugu_font=config.telugu_font,
+                            language=ocr_language)
+            if "docx" in outputs:
+                log(f"Word document written: {docx_path}")
+            if "plain_pdf" in outputs:
+                convert_docx_to_pdf(docx_target, plain_pdf_path,
+                                    config.telugu_font)
+                log(f"Plain-text PDF written (optional, reflowed "
+                    f"text): {plain_pdf_path}")
+        except Exception as exc:
+            output_errors["docx/plain_pdf"] = str(exc)
+            log(f"Optional Word/plain-text PDF failed ({exc}); "
+                "searchable PDF is unaffected")
+            for path in (docx_path, plain_pdf_path):
+                if path.exists():
+                    path.unlink()
+        finally:
+            if "docx" not in outputs and docx_target.exists():
+                docx_target.unlink()
+    if "epub" in outputs:
+        try:
+            from .epub_book import write_epub
+            epub_lang = {"telugu": "te", "telugu-english": "te",
+                         "english": "en", "hindi": "hi",
+                         "sanskrit": "sa", "auto": "te"}.get(
+                             ocr_language, "te")
+            write_epub(chapters, verses, epub_path,
+                       title=config.book_title,
+                       subtitle=config.subtitle or "",
+                       source_note=config.source_note or "",
+                       source_language="english", language=epub_lang)
+            log(f"EPUB written: {epub_path}")
+        except Exception as exc:
+            output_errors["epub"] = str(exc)
+            log(f"Optional EPUB failed ({exc}); searchable PDF is "
+                "unaffected")
+            if epub_path.exists():
+                epub_path.unlink()
+    if "page_images" in outputs:
+        try:
+            import io as _io
+            import zipfile as _zipfile
+            with _zipfile.ZipFile(images_zip_path, "w",
+                                  _zipfile.ZIP_DEFLATED) as zf:
+                for page_no, _text in edited_pages:
+                    image = render_page(config.input_pdf, page_no,
+                                        config.dpi).convert("RGB")
+                    buf = _io.BytesIO()
+                    image.save(buf, format="JPEG", quality=85)
+                    zf.writestr(f"page-{page_no:04d}.jpg",
+                                buf.getvalue())
+            log(f"Page images ZIP written: {images_zip_path}")
+        except Exception as exc:
+            output_errors["page_images"] = str(exc)
+            log(f"Optional page images failed ({exc}); searchable "
+                "PDF is unaffected")
+            if images_zip_path.exists():
+                images_zip_path.unlink()
+    if "markdown" in outputs:
+        try:
+            markdown_path.write_text(_sf.pages_to_markdown(
+                [{"page": n, "text": t} for n, t in edited_pages],
+                title=config.book_title),
+                encoding="utf-8")
+            log(f"Markdown written: {markdown_path}")
+        except Exception as exc:
+            output_errors["markdown"] = str(exc)
+    if "html" in outputs:
+        try:
+            html_path.write_text(_sf.pages_to_html(
+                [{"page": n, "text": t} for n, t in edited_pages],
+                title=config.book_title), encoding="utf-8")
+            log(f"HTML written: {html_path}")
+        except Exception as exc:
+            output_errors["html"] = str(exc)
+    if "chapters" in outputs:
+        try:
+            import zipfile as _zf
+            parts = _sf.detect_chapters(
+                [{"page": n, "text": t} for n, t in edited_pages])
+            with _zf.ZipFile(chapters_zip_path, "w",
+                             _zf.ZIP_DEFLATED) as zf:
+                for i, part in enumerate(parts, 1):
+                    title = part.get("title") or f"Chapter {i}"
+                    zf.writestr(
+                        f"{i:02d}-{_sf.safe_filename(title)}.txt",
+                        part.get("text") or "")
+            log(f"Chapter-wise ZIP written: {chapters_zip_path} "
+                f"({len(parts)} part(s))")
+        except Exception as exc:
+            output_errors["chapters"] = str(exc)
+            log(f"Optional chapter ZIP failed ({exc})")
+    if "audio" in outputs:
+        try:
+            import zipfile as _zf
+            from .audio import synthesize_chapter, tts_status
+            status = tts_status()
+            if not status.get("available"):
+                raise RuntimeError(status.get("detail") or
+                                   "No local Telugu TTS voice available")
+            audio_dir = out / "audio"
+            audio_dir.mkdir(exist_ok=True)
+            parts = _sf.detect_chapters(
+                [{"page": n, "text": t} for n, t in edited_pages])
+            with _zf.ZipFile(audio_zip_path, "w",
+                             _zf.ZIP_DEFLATED) as zf:
+                for i, part in enumerate(parts, 1):
+                    wav = audio_dir / f"scanned-chapter-{i:02d}.wav"
+                    synthesize_chapter(part.get("text") or "", wav)
+                    zf.write(wav, wav.name)
+            log(f"Audio narration ZIP written: {audio_zip_path}")
+        except Exception as exc:
+            output_errors["audio"] = str(exc)
+            log(f"Optional audio failed ({exc}); searchable PDF "
+                "is unaffected")
+            if audio_zip_path.exists():
+                audio_zip_path.unlink()
+    overlay_path = out / f"{name}-searchable-scan.pdf"
     overlay_note = ""
     searchable_stats = {}
     input_size = (config.input_pdf.stat().st_size
@@ -1543,9 +1796,33 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
               "lines": boxes_by_page.get(n) or []}
              for n, t in edited_pages],
             overlay_path, quality=config.scanned_pdf_quality,
-            target_bytes=target_bytes, log=log)
+            target_bytes=target_bytes, log=log,
+            cleanup=config.scanned_cleanup,
+            crop_margins=config.scanned_crop_margins,
+            deskew=config.scanned_deskew)
+        if config.scanned_bookmarks and detected_chapters:
+            try:
+                from .scanned_tools import add_outline
+                page_index = {n: i + 1 for i, (n, _t)
+                              in enumerate(edited_pages)}
+                outline = [(1, c.get("title") or "Chapter",
+                            page_index.get(c.get("start_page"), 1))
+                           for c in detected_chapters if c.get("title")]
+                _tmp_outline = overlay_path.with_suffix(".outline.pdf")
+                add_outline(overlay_path, _tmp_outline, outline)
+                _tmp_outline.replace(overlay_path)
+                log(f"PDF bookmarks/outline added: {len(outline)}")
+            except Exception as exc:
+                log(f"PDF outline failed ({exc}); searchable PDF kept")
+        if config.scanned_rename_by_title and suggested_title:
+            renamed = out / (_sf.safe_filename(suggested_title)
+                             + "-searchable-scan.pdf")
+            if renamed != overlay_path:
+                renamed.write_bytes(overlay_path.read_bytes())
+                overlay_path = renamed
+                log(f"Searchable PDF renamed by title: {overlay_path.name}")
         log(f"Searchable PDF written: {overlay_path} (same look as "
-            "original scan, compressed; Telugu text selectable/copyable "
+            "original scan, compressed; text selectable/copyable "
             "in reading order)")
     except Exception as exc:
         overlay_path = None
@@ -1554,20 +1831,22 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             "Resume this job to regenerate the searchable PDF; "
             "finished OCR checkpoints are reused.")
         log(f"ERROR: {overlay_note}")
-    stale_epub = config.output_dir / f"{config.output_name}.epub"
-    if stale_epub.exists():
-        stale_epub.unlink()
     unreadable_pages = sum(
         1 for _n, t in edited_pages if t.strip() == UNREADABLE)
     def _bytes(path):
         return path.stat().st_size if path and Path(path).is_file() else None
     input_bytes = _bytes(config.input_pdf)
     searchable_bytes = _bytes(overlay_path)
-    saved_bytes = (input_bytes - searchable_bytes
-                   if input_bytes is not None
+    # Compare against the processed share of the source, not the
+    # whole book: a 5-page sample is not "98% smaller" in any
+    # useful sense.
+    comparison_bytes = target_bytes or input_bytes
+    saved_bytes = (comparison_bytes - searchable_bytes
+                   if comparison_bytes is not None
                    and searchable_bytes is not None else None)
-    reduction = (round(saved_bytes / input_bytes * 100, 1)
-                 if saved_bytes is not None and input_bytes else None)
+    reduction = (round(saved_bytes / comparison_bytes * 100, 1)
+                 if saved_bytes is not None and comparison_bytes
+                 else None)
     def _fmt_size(n):
         return (f"{n / 1e6:.1f} MB" if n and n >= 1_000_000
                 else f"{round((n or 0) / 1024)} KB")
@@ -1575,7 +1854,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         change = (f"{reduction}% smaller" if reduction and reduction > 0
                   else f"{abs(reduction)}% larger"
                   if reduction and reduction < 0 else "same size")
-        partial = (f" for {len(pages)}/{total_pages} pages"
+        partial = (f" for {len(pages)}/{total_pages} pages; "
+                   f"scanned share ~{_fmt_size(comparison_bytes)}"
                    if len(pages) < total_pages else "")
         log(f"File size: scanned PDF {_fmt_size(input_bytes)} -> "
             f"searchable PDF (same look) {_fmt_size(searchable_bytes)} "
@@ -1584,10 +1864,13 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     report = {
         "build": APP_BUILD,
         "title": config.book_title,
-        "source_language": "telugu",
+        "source_language": ocr_language,
         "conversion_mode": "telugu-text",
         "source_type": "pdf",
         "pages_processed": pages,
+        "processed_page_count": len(pages),
+        "total_pages": total_pages,
+        "comparison_input_bytes": comparison_bytes,
         "chapters": len(chapters),
         "verses_found": len(verses),
         "paragraphs_found": len(verses),
@@ -1600,14 +1883,72 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         "images_regenerated": 0,
         "images_skipped": 0,
         "ocr_langs": config.ocr_langs,
+        "scanned_ocr_language": ocr_language,
+        "scanned_outputs": list(outputs),
+        "detected_language": detected_language,
+        "detected_chapters": detected_chapters,
+        "printed_page_numbers": printed_numbers,
+        "suggested_title": suggested_title,
+        "spellcheck": spellcheck,
+        "duplicate_pages": duplicate_pages,
+        "removed_blank_pages": removed_blank,
+        "removed_duplicate_pages": removed_duplicates,
+        "removed_header_footer": _removed_hf,
+        "vision_model": config.vision_model,
+        "markdown": str(markdown_path) if "markdown" in outputs
+                    and markdown_path.is_file() else "",
+        "html": str(html_path) if "html" in outputs
+                and html_path.is_file() else "",
+        "audio_zip": str(audio_zip_path) if "audio" in outputs
+                     and audio_zip_path.is_file() else "",
+        "chapters_zip": str(chapters_zip_path)
+                        if "chapters" in outputs
+                        and chapters_zip_path.is_file() else "",
+        "output_errors": output_errors,
+        "preview_text": (edited_pages[0][1][:600]
+                         if edited_pages else ""),
+        "page_status": [
+            {"page": n,
+             "status": ("unreadable" if t.strip() == UNREADABLE
+                        else "done"),
+             "chars": len(t),
+             "printed_page_number": printed_numbers.get(str(n)),
+             "mean_confidence": (
+                 round(sum(c for c in (
+                     line.get("confidence")
+                     for line in boxes_by_page.get(n) or [])
+                     if c is not None) / max(1, sum(
+                     1 for line in boxes_by_page.get(n) or []
+                     if line.get("confidence") is not None)), 1)
+                 if any(line.get("confidence") is not None
+                        for line in boxes_by_page.get(n) or [])
+                 else None),
+             "low_confidence_lines": sum(
+                 1 for line in boxes_by_page.get(n) or []
+                 if line.get("confidence") is not None
+                 and line["confidence"] < 60)}
+            for n, t in edited_pages],
         "ocr_correction": bool(config.ocr_correction),
-        "docx": "", "pdf": str(overlay_path) if overlay_path else "",
-        "txt": str(txt_path),
+        "docx": str(docx_path) if "docx" in outputs
+                and docx_path.is_file() else "",
+        "plain_pdf": str(plain_pdf_path) if "plain_pdf" in outputs
+                     and plain_pdf_path.is_file() else "",
+        "epub": str(epub_path) if "epub" in outputs
+                and epub_path.is_file() else "",
+        "page_images_zip": str(images_zip_path)
+                           if "page_images" in outputs
+                           and images_zip_path.is_file() else "",
+        "pdf": str(overlay_path) if overlay_path else "",
+        "txt": str(txt_path) if "txt" in outputs else "",
         "searchable_scan_pdf": str(overlay_path) if overlay_path else "",
         "input_pdf_bytes": input_bytes,
-        "text_pdf_bytes": None,
-        "docx_bytes": None,
-        "txt_bytes": _bytes(txt_path),
+        "text_pdf_bytes": _bytes(plain_pdf_path)
+                          if "plain_pdf" in outputs else None,
+        "docx_bytes": _bytes(docx_path) if "docx" in outputs else None,
+        "epub_bytes": _bytes(epub_path) if "epub" in outputs else None,
+        "page_images_bytes": _bytes(images_zip_path)
+                             if "page_images" in outputs else None,
+        "txt_bytes": _bytes(txt_path) if "txt" in outputs else None,
         "searchable_scan_pdf_bytes": searchable_bytes,
         "searchable_pdf_bytes": searchable_bytes,
         "searchable_size_reduction_percent": reduction,
@@ -2343,6 +2684,29 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # not appear in the introduction summary, TOC, or as a blank chapter.
     retained_chapters = {v.chapter_index for v in verses}
     chapters = [c for c in chapters if c.index in retained_chapters]
+    # Book Studio segmentation editor override (merge/split/move/rename/
+    # renumber saved from Web UI). Applied on Resume/rebuild; changed or
+    # new verses regenerate via fingerprint, unchanged checkpoints reuse.
+    try:
+        _override = checkpoint.read_json("studio-segmentation.json")
+    except Exception:
+        _override = None
+    if isinstance(_override, dict) and _override.get("chapters"):
+        try:
+            _nested = _override["chapters"]
+            _chapters = [Chapter.from_dict({k: v for k, v in c.items()
+                                           if k != "verses"})
+                         for c in _nested]
+            _verses = []
+            for _c in _nested:
+                for _v in _c.get("verses") or []:
+                    _verses.append(Verse.from_dict(_v))
+            if _chapters and _verses:
+                chapters, verses = _chapters, _verses
+                log("Book Studio segmentation override applied "
+                    f"({len(chapters)} chapter(s), {len(verses)} verse(s))")
+        except Exception as _exc:
+            log(f"Book Studio segmentation override ignored: {_exc}")
     per_chapter = "/".join(
         str(sum(1 for v in verses if v.chapter_index == c.index))
         for c in chapters)
