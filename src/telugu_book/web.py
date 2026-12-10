@@ -42,6 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -56,7 +57,7 @@ from .pipeline import PipelineCancelled, run_pipeline
 from .audio import build_chapter_text, synthesize_chapter, tts_status
 from .book_tools import NotesStore, build_glossary, search_book
 from .epub_book import write_epub
-from .job_queue import JobQueue
+from .job_queue import QUEUED as _QUEUE_QUEUED, RUNNING as _QUEUE_RUNNING, JobQueue
 from .models import Chapter, Verse
 from .precheck import (analyze_pdf, analyze_website_blocks,
                        analyze_youtube_metadata, estimate_time)
@@ -994,10 +995,26 @@ class JobManager:
         self._subscribers: dict[str, list[queue.Queue]] = {}
         self.job_queue = JobQueue(self.data_dir)
         self._queue_worker: threading.Thread | None = None
+        self._queue_worker_lock = threading.Lock()
+        # Job this process is actually running right now (set by the
+        # queue loop around _process). A persisted "running" queue
+        # entry that is not this job is stale -- left behind by a
+        # previous server process -- and must be recovered, not
+        # honoured, or Resume queues forever behind a dead entry.
+        self._active_job_id: str | None = None
+        self._active_lock = threading.Lock()
+        # Resume/start requested for the job that is still running in
+        # this process (previous run unwinding): enqueue() dedupes
+        # against the running entry, so remember to re-queue it the
+        # moment the current run finishes instead of losing the Resume.
+        self._pending_reruns: set[str] = set()
         self._audio_stop: dict[str, threading.Event] = {}
         self._load_existing()
-        # Restart survival: queued jobs stay queued and resume in order.
-        self.job_queue.prune(set(self.jobs))
+        # Restart survival + stale-running recovery: queued jobs stay
+        # queued and resume in order; a running entry from a dead
+        # process is re-queued (Resume was requested) or removed
+        # (job interrupted, awaiting Resume) -- never left blocking.
+        self._reconcile_queue_on_startup()
         if auto_start_queue and self.job_queue.queued_ids():
             self._ensure_queue_worker()
 
@@ -1023,14 +1040,112 @@ class JobManager:
             except Exception:
                 job["options"] = job.get("options") or {}
             job.setdefault("operation", "process")
-            if job.get("status") == "queued" and \
-                    job["id"] in self.job_queue.queued_ids():
-                job["detail"] = "Queued (waiting its turn)"
-            elif job.get("status") in {"queued", "running", "downloading"}:
-                job["status"] = "interrupted"
-                job["detail"] = ("Server restarted during processing. "
-                                 "Press Resume to continue from checkpoints.")
+            # Status is left exactly as saved here; whether a queued /
+            # running job is genuinely queued, interrupted, or blocked
+            # behind a stale running queue entry can only be decided
+            # together with the persisted queue, which
+            # _reconcile_queue_on_startup() does next.
             self.jobs[job["id"]] = job
+
+    # -- queue recovery ----------------------------------------------------
+    def _get_active_job_id(self) -> str | None:
+        with self._active_lock:
+            return self._active_job_id
+
+    def _set_active_job_id(self, job_id: str | None) -> None:
+        with self._active_lock:
+            self._active_job_id = job_id
+
+    def _reconcile_queue_on_startup(self) -> None:
+        """Make persisted queue entries and job statuses agree.
+
+        This process has just started, so no queue entry is backed by
+        a live worker. In particular a ``running`` entry is stale:
+        previously it survived relaunch, ``enqueue`` deduped Resume
+        against it, ``next_queued`` skipped it, and the job sat at
+        "Queued" forever (Productivity showed Queued: 0).
+        """
+        self.job_queue.prune(set(self.jobs))
+        states = {e["job_id"]: e["state"]
+                  for e in self.job_queue.entries()}
+        for job in list(self.jobs.values()):
+            state = states.get(job["id"])
+            status = job.get("status")
+            if state is None:
+                if status in {"queued", "running", "downloading"}:
+                    job["status"] = "interrupted"
+                    self.emit(
+                        job, "status",
+                        "Server restarted during processing. Press "
+                        "Resume to continue from checkpoints.",
+                        stage="queued", progress=job.get("progress", 0))
+                continue
+            if status in {"done", "failed"}:
+                # Outcome already recorded; the entry is leftover.
+                self.job_queue.mark_finished(job["id"])
+                continue
+            if state == _QUEUE_RUNNING and status != "queued":
+                # Was mid-run when the previous server stopped: the
+                # job is interrupted and awaits Resume, and the dead
+                # running entry must not block the queue meanwhile.
+                self.job_queue.mark_finished(job["id"])
+                job["status"] = "interrupted"
+                self.emit(
+                    job, "status",
+                    "Recovered stale queue entry from the previous "
+                    "server run; job is interrupted. Press Resume to "
+                    "continue from checkpoints.",
+                    stage="queued", progress=job.get("progress", 0))
+            elif state == _QUEUE_RUNNING:
+                # Resume/start was requested (status queued) but the
+                # entry still says running from the dead process:
+                # re-queue it in place so it starts automatically.
+                self.job_queue.recover_stale_running(job["id"])
+                job["status"] = "queued"
+                self.emit(
+                    job, "status",
+                    "Recovered stale queue entry from the previous "
+                    "server run; job re-queued and will start "
+                    "automatically from checkpoints -- no need to "
+                    "click Resume again.",
+                    stage="queued", progress=job.get("progress", 0))
+            else:  # queued entry: genuinely waiting its turn
+                if status != "queued":
+                    job["status"] = "queued"
+                    self.emit(
+                        job, "status",
+                        "Recovered queued job from the previous "
+                        "server run; it will start automatically "
+                        "from checkpoints.",
+                        stage="queued", progress=job.get("progress", 0))
+                else:
+                    job["detail"] = "Queued (waiting its turn)"
+
+    def _recover_stale_running(self) -> str | None:
+        """Re-queue a persisted running entry no live worker owns.
+
+        Returns the recovered job id, or None when there is no running
+        entry or this process is genuinely running it (one heavy job
+        at a time is preserved).
+        """
+        running = self.job_queue.running_id()
+        if running is None or running == self._get_active_job_id():
+            return None
+        recovered = self.job_queue.recover_stale_running(running)
+        if recovered is None:
+            return None
+        job = self.jobs.get(recovered)
+        if job is not None:
+            if job.get("status") not in {"done", "failed"}:
+                job["status"] = "queued"
+            self.emit(
+                job, "status",
+                "Recovered stale queue entry (no live worker was "
+                "running it); job re-queued and will start "
+                "automatically from checkpoints -- no need to click "
+                "Resume again.",
+                stage="queued", progress=job.get("progress", 0))
+        return recovered
 
     def _save(self, job: dict) -> None:
         path = self.job_dir(job["id"]) / "job.json"
@@ -1335,26 +1450,90 @@ class JobManager:
         if uploaded_bytes is not None:
             (self.job_dir(job["id"]) / "input.pdf").write_bytes(uploaded_bytes)
         job["status"] = "queued"
+        # A persisted running entry with no live worker behind it
+        # (previous server process) must not dedupe this Resume into
+        # oblivion: recover it to queued first, then enqueue is a
+        # harmless no-op for the recovered job itself.
+        self._recover_stale_running()
+        if self._get_active_job_id() == job["id"]:
+            # This very job is still running/unwinding in this
+            # process. enqueue() would dedupe against its running
+            # entry and the Resume would be lost when that entry is
+            # removed on finish, so remember to re-queue it then.
+            with self._active_lock:
+                self._pending_reruns.add(job["id"])
+            self._save(job)
+            self.emit(
+                job, "status",
+                "Waiting for the previous run of this job to finish "
+                "releasing it; Resume will then start automatically "
+                "from checkpoints -- do not click Stop/Resume again.",
+                stage="queued", progress=job.get("progress", 0))
+            self._ensure_queue_worker()
+            return
         self.job_queue.enqueue(job["id"])
         self._save(job)
         self._ensure_queue_worker()
 
+    @contextmanager
+    def _run_slot(self, job: dict):
+        """One heavy job at a time, with the wait made visible.
+
+        A Resume can be picked up by the queue (so Productivity shows
+        Queued: 0) while the previous run is still unwinding -- its
+        parallel correction workers may hold this lock for minutes.
+        Blocking silently there left the job showing only "Queued"
+        with no log line, indistinguishable from a stuck queue.
+        """
+        if not self._run_lock.acquire(blocking=False):
+            self.emit(
+                job, "status",
+                "Waiting for the previous run to finish releasing "
+                "the job before starting; checkpoints are safe and "
+                "this starts automatically -- do not click "
+                "Stop/Resume again.",
+                stage="queued", progress=job.get("progress", 0))
+            self._run_lock.acquire()
+        try:
+            yield
+        finally:
+            self._run_lock.release()
+
     def _ensure_queue_worker(self) -> None:
-        if self._queue_worker is not None and self._queue_worker.is_alive():
-            return
-        self._queue_worker = threading.Thread(
-            target=self._queue_loop, daemon=True)
-        self._queue_worker.start()
+        with self._queue_worker_lock:
+            if self._queue_worker is not None \
+                    and self._queue_worker.is_alive():
+                return
+            self._queue_worker = threading.Thread(
+                target=self._queue_loop, daemon=True)
+            self._queue_worker.start()
 
     def _queue_loop(self) -> None:
         while True:
+            # Never let a stale running entry (dead previous process,
+            # or a worker that died outside _process) block the queue.
+            self._recover_stale_running()
             # Productivity: pause-all / overnight window / very low disk
             # hold queued work (running job is never interrupted).
+            held_notice: tuple[str, str] | None = None
             while self.job_queue.next_queued():
                 gate = self.queue_gate()
                 if gate.get("can_run", True):
                     break
+                waiting_id = self.job_queue.next_queued()
+                reason = str(gate.get("reason") or "queue paused")
+                if waiting_id and held_notice != (waiting_id, reason):
+                    held_notice = (waiting_id, reason)
+                    waiting_job = self.jobs.get(waiting_id)
+                    if waiting_job is not None:
+                        self.emit(
+                            waiting_job, "status",
+                            f"Queued but held: {reason}. It will start "
+                            "automatically when the queue can run.",
+                            stage="queued",
+                            progress=waiting_job.get("progress", 0))
                 time.sleep(20)
+                self._recover_stale_running()
             job_id = self.job_queue.next_queued()
             if not job_id:
                 return
@@ -1362,12 +1541,49 @@ class JobManager:
             if job is None:
                 self.job_queue.cancel(job_id)
                 continue
+            # Claim active ownership before mark_started so a
+            # concurrent start()/recovery can tell this running entry
+            # is genuinely live and must not be recovered.
+            self._set_active_job_id(job_id)
             if self.job_queue.mark_started(job_id) != job_id:
-                return
+                self._set_active_job_id(None)
+                # Do not silently exit (that left queued jobs stuck
+                # with no worker): recover a stale running entry if
+                # that is the blocker, otherwise say why and retry.
+                if self._recover_stale_running() is not None:
+                    continue
+                running = self.job_queue.running_id()
+                self.emit(
+                    job, "status",
+                    "Queue could not start this job yet"
+                    + (f" (another job is marked running: {running})"
+                       if running else "")
+                    + "; will retry automatically -- do not click "
+                    "Stop/Resume again.",
+                    stage="queued", progress=job.get("progress", 0))
+                time.sleep(5)
+                continue
             try:
                 self._process(job, None)
             finally:
                 self.job_queue.mark_finished(job_id)
+                self._set_active_job_id(None)
+                with self._active_lock:
+                    rerun = job_id in self._pending_reruns
+                    self._pending_reruns.discard(job_id)
+                if rerun and job_id in self.jobs:
+                    # Resume was requested while the previous run was
+                    # still unwinding; honour it now instead of
+                    # dropping it with the finished queue entry. (The
+                    # finishing run overwrites job status, so the
+                    # pending flag itself is the signal.)
+                    job["status"] = "queued"
+                    self.job_queue.enqueue(job_id)
+                    self.emit(
+                        job, "status",
+                        "Previous run finished; starting the queued "
+                        "Resume now from checkpoints.",
+                        stage="queued", progress=job.get("progress", 0))
 
     def queue_status(self) -> dict:
         return {"queued": self.job_queue.queued_ids(),
@@ -2840,6 +3056,8 @@ class JobManager:
         """
         if job["status"] not in {"queued", "running", "downloading"}:
             raise ValueError("Job is not running")
+        with self._active_lock:
+            self._pending_reruns.discard(job["id"])
         if job["status"] == "queued" and self.job_queue.cancel(job["id"]):
             job["status"] = "interrupted"
             self.emit(job, "status",
@@ -2879,7 +3097,7 @@ class JobManager:
         job_dir = self.job_dir(job["id"])
         input_pdf = job_dir / "input.pdf"
         try:
-            with self._run_lock:
+            with self._run_slot(job):
                 if job.get("operation") == "regenerate-bhavam":
                     job["status"] = "running"
                     self.emit(job, "progress",
@@ -7372,7 +7590,7 @@ function renderProdOverview(){const d=prodOverview;if(!d)return;
  loadQuality();
  const inbox=d.inbox||{};$('inboxStatus').innerHTML=`Inbox folder: <b>${esc(inbox.folder||'web-data/inbox')}</b><br>${inbox.total??0} PDF(s), <b>${inbox.new_count??0} new</b> waiting.`;
  const gate=d.queue_gate||{};$('queueGate').innerHTML=(gate.can_run?'Queue can run now.':'<b>Queue held:</b> '+esc(gate.reason||'paused/schedule'))+
-  (gate.low_disk_warning?`<br><b>⚠ ${esc(gate.low_disk_warning)}</b>`:'')+`<br>Queued: ${((d.queue||{}).queued||[]).length}`;
+  (gate.low_disk_warning?`<br><b>⚠ ${esc(gate.low_disk_warning)}</b>`:'')+`<br>Queued: ${((d.queue||{}).queued||[]).length} · Running: ${(d.queue||{}).running?1:0}`;
  renderResources(d.resources);
  const ab=d.autobackup||{};$('abEnabled').checked=!!ab.enabled;$('abHours').value=ab.interval_hours||24;$('abKeep').value=ab.keep||7;
  $('autobackupStatus').innerHTML=`${ab.enabled?'Enabled':'Disabled'} · every ${ab.interval_hours||24}h · keep ${ab.keep||7} · ${(ab.backups||[]).length} backup(s) stored locally.`}

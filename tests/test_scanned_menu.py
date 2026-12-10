@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedMenuTests(unittest.TestCase):
     def test_build_marker_bumped(self):
-        self.assertEqual(APP_BUILD, "2026-12-09.7-book-studio-3")
+        self.assertEqual(APP_BUILD, "2026-12-10.3-queue-recovery")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_separate_sidebar_and_mobile_menu(self):

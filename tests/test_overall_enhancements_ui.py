@@ -144,7 +144,7 @@ class OverallEnhancementsUiTests(unittest.TestCase):
 
     # -- build / UI strings -------------------------------------------
     def test_build_bumped_and_shown(self):
-        self.assertEqual(APP_BUILD, "2026-12-09.7-book-studio-3")
+        self.assertEqual(APP_BUILD, "2026-12-10.3-queue-recovery")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_library_ui_present(self):

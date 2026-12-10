@@ -282,3 +282,227 @@ class PrecheckWebsiteAndTimeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RunSlotWaitingVisibilityTests(unittest.TestCase):
+    def test_waiting_for_previous_run_is_logged_not_silent(self):
+        # Regression (2026-12-10): Resume was picked up by the queue
+        # (Productivity showed Queued: 0) while the previous run still
+        # held the run lock, so the job sat at "Queued" with no log.
+        import threading
+        from telugu_book.web import JobManager
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = JobManager(Path(tmp), auto_start_queue=False)
+            job = manager.create_job({}, {"type": "upload",
+                                          "name": "book.pdf"})
+            job["progress"] = 38
+            manager._run_lock.acquire()  # previous run still unwinding
+            entered = threading.Event()
+
+            def take_slot():
+                with manager._run_slot(job):
+                    entered.set()
+
+            worker = threading.Thread(target=take_slot)
+            worker.start()
+            try:
+                # The wait is announced before the slot is granted.
+                for _ in range(100):
+                    if "Waiting for the previous run" in job["detail"]:
+                        break
+                    threading.Event().wait(0.01)
+                self.assertIn("Waiting for the previous run",
+                              job["detail"])
+                self.assertIn("do not click Stop/Resume again",
+                              job["detail"])
+                self.assertFalse(entered.is_set())
+            finally:
+                manager._run_lock.release()
+            worker.join(timeout=5)
+            self.assertTrue(entered.is_set())
+
+
+class StaleQueueRecoveryTests(unittest.TestCase):
+    """Regression (2026-12-10): 713-page job Resume queued twice and
+    never started. A persisted "running" queue entry survived server
+    quit; enqueue() deduped Resume against it, next_queued() skipped
+    it, Productivity showed Queued: 0, and the queue loop exited
+    silently on mark_started mismatch."""
+
+    def _manager_with_job(self, tmp, runner=None, title="Book",
+                          auto_start=False):
+        from telugu_book.web import JobManager
+        manager = JobManager(Path(tmp), pipeline_runner=runner,
+                             auto_start_queue=auto_start)
+        job = manager.create_job({"title": title},
+                                 {"type": "upload", "name": "book.pdf"})
+        (manager.job_dir(job["id"]) / "input.pdf").write_bytes(b"%PDF-fake")
+        return manager, job
+
+    @staticmethod
+    def _wait_for(predicate, timeout=10.0):
+        import time
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+    def test_queue_recover_stale_running_preserves_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = JobQueue(Path(tmp))
+            queue.enqueue("a")
+            queue.enqueue("b")
+            self.assertEqual(queue.mark_started("a"), "a")
+            self.assertIsNone(queue.recover_stale_running("b"))
+            self.assertEqual(queue.recover_stale_running(), "a")
+            self.assertEqual(queue.queued_ids(), ["a", "b"])
+            self.assertIsNone(queue.running_id())
+            self.assertIsNone(queue.recover_stale_running())
+
+    def test_restart_stale_running_queued_job_auto_starts(self):
+        from telugu_book.web import JobManager
+        ran = []
+
+        def runner(config, progress_callback=None):
+            ran.append(config.title)
+            return {"verses_found": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, job = self._manager_with_job(tmp, runner)
+            manager.job_queue.enqueue(job["id"])
+            self.assertEqual(
+                manager.job_queue.mark_started(job["id"]), job["id"])
+            job["status"] = "queued"  # Resume requested, then quit
+            manager._save(job)
+            # Relaunch: fresh manager, queue auto-start on.
+            manager2 = JobManager(Path(tmp), pipeline_runner=runner)
+            job2 = manager2.jobs[job["id"]]
+            self.assertTrue(
+                self._wait_for(lambda: job2["status"] == "done"),
+                f"job stuck at {job2['status']}: {job2.get('detail')}")
+            self.assertEqual(ran, ["Book"])  # exactly once
+            self.assertEqual(len(manager2.job_queue), 0)
+            messages = [e["message"] for e in manager2.events(job["id"])]
+            self.assertTrue(any("Recovered stale queue entry" in m
+                                for m in messages), messages)
+
+    def test_restart_stale_running_interrupted_then_resume_works(self):
+        from telugu_book.web import JobManager
+        ran = []
+
+        def runner(config, progress_callback=None):
+            ran.append(config.title)
+            return {"verses_found": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, job = self._manager_with_job(tmp, runner)
+            manager.job_queue.enqueue(job["id"])
+            manager.job_queue.mark_started(job["id"])
+            job["status"] = "running"  # mid-run when server stopped
+            manager._save(job)
+            manager2 = JobManager(Path(tmp), pipeline_runner=runner,
+                                  auto_start_queue=False)
+            job2 = manager2.jobs[job["id"]]
+            self.assertEqual(job2["status"], "interrupted")
+            self.assertEqual(len(manager2.job_queue), 0)  # not blocking
+            manager2.resume(job2)
+            self.assertTrue(
+                self._wait_for(lambda: job2["status"] == "done"),
+                f"job stuck at {job2['status']}: {job2.get('detail')}")
+            self.assertEqual(ran, ["Book"])
+
+    def test_resume_repairs_stale_running_in_same_process(self):
+        ran = []
+
+        def runner(config, progress_callback=None):
+            ran.append(config.title)
+            return {"verses_found": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, job = self._manager_with_job(tmp, runner)
+            manager.job_queue.enqueue(job["id"])
+            manager.job_queue.mark_started(job["id"])
+            job["status"] = "interrupted"
+            manager._save(job)
+            # Exact stuck state: Resume -> start() -> enqueue() used
+            # to dedupe against the dead running entry and do nothing.
+            manager.resume(job)
+            self.assertTrue(
+                self._wait_for(lambda: job["status"] == "done"),
+                f"job stuck at {job['status']}: {job.get('detail')}")
+            self.assertEqual(ran, ["Book"])
+            messages = [e["message"] for e in manager.events(job["id"])]
+            self.assertTrue(any("Recovered stale queue entry" in m
+                                for m in messages), messages)
+
+    def test_stale_running_does_not_block_job_queued_behind_it(self):
+        ran = []
+
+        def runner(config, progress_callback=None):
+            ran.append(config.title)
+            return {"verses_found": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, first = self._manager_with_job(tmp, runner,
+                                                    title="First")
+            second = manager.create_job({"title": "Second"},
+                                        {"type": "upload",
+                                         "name": "book.pdf"})
+            (manager.job_dir(second["id"]) / "input.pdf").write_bytes(
+                b"%PDF-fake")
+            manager.job_queue.enqueue(first["id"])
+            manager.job_queue.enqueue(second["id"])
+            manager.job_queue.mark_started(first["id"])
+            first["status"] = "queued"
+            second["status"] = "interrupted"
+            manager._save(first)
+            manager._save(second)
+            manager.start(second)
+            self.assertTrue(
+                self._wait_for(lambda: second["status"] == "done"),
+                f"second stuck at {second['status']}")
+            self.assertEqual(ran, ["First", "Second"])  # order kept
+
+    def test_live_running_job_not_double_started_pending_rerun(self):
+        import threading
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        concurrent = {"now": 0, "max": 0}
+        lock = threading.Lock()
+
+        def runner(config, progress_callback=None):
+            with lock:
+                calls.append(config.title)
+                concurrent["now"] += 1
+                concurrent["max"] = max(concurrent["max"],
+                                        concurrent["now"])
+                first = len(calls) == 1
+            if first:
+                entered.set()
+                release.wait(timeout=10)
+            with lock:
+                concurrent["now"] -= 1
+            return {"verses_found": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager, job = self._manager_with_job(tmp, runner)
+            manager.start(job)
+            self.assertTrue(entered.wait(timeout=10))
+            self.assertEqual(manager.job_queue.running_id(), job["id"])
+            # Resume/start again while genuinely running: must not
+            # recover the live entry or start a second copy, and the
+            # request must not be lost when the run finishes.
+            manager.start(job)
+            self.assertEqual(manager.job_queue.running_id(), job["id"])
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Waiting for the previous run", job["detail"])
+            release.set()
+            self.assertTrue(
+                self._wait_for(
+                    lambda: len(calls) == 2
+                    and job["status"] == "done"),
+                f"calls={calls} status={job['status']}")
+            self.assertEqual(concurrent["max"], 1)  # one heavy job

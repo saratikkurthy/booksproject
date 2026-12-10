@@ -31,7 +31,7 @@ class Studio2Tests(unittest.TestCase):
     def action(self,a,p=None,role=None):
         return self.req("POST","/api/studio/action",{"job_id":self.job["id"],"action":a,"payload":p or {}},role=role)
     def test_ui_build(self):
-        self.assertEqual(APP_BUILD,"2026-12-09.7-book-studio-3")
+        self.assertEqual(APP_BUILD,"2026-12-10.3-queue-recovery")
         for t in ("EPUB / DOCX / text","importFile","Versions &amp; editorial",
                   "Proof &amp; Sanskrit","Matter &amp; profiles","Image prompts",
                   "Save version snapshot","Export parallel Markdown","Apply export profile"):

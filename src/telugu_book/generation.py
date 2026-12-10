@@ -29,7 +29,8 @@ import re
 from typing import Callable
 
 from . import prompts
-from .llm import LLMUnavailableError, generate_local, parse_json_response
+from .llm import (LLMRepeatLimitError, LLMUnavailableError, generate_local,
+                  parse_json_response)
 from .models import UNREADABLE, Verse, WordMeaning
 from .prose_text import (
     clean_telugu_transcript, clean_transcript_text, dominant_script,
@@ -122,9 +123,11 @@ def _apply_correction_edits(raw_text: str, data) -> str:
     return "\n".join(lines)
 
 
-def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
-                     log: Callable[[str], None] | None = None,
-                     source_language: str = "sanskrit") -> str:
+def _correct_ocr_page_once(llm, raw_text: str, max_chars: int = 6000,
+                           log: Callable[[str], None] | None = None,
+                           source_language: str = "sanskrit",
+                           temperature: float = 0.1,
+                           repeat_penalty: float | None = None) -> str:
     """Correct one page, chunking long pages at paragraph boundaries.
 
     The model returns only changed lines; unchanged lines are copied
@@ -143,7 +146,7 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             system, prompt = prompts.ocr_correction(raw_text, source_language)
             corrected = generate_local(
                 llm, system, prompt,
-                temperature=0.1,
+                temperature=temperature, repeat_penalty=repeat_penalty,
                 max_tokens=3000,
                 context_tokens=8192,
             )
@@ -157,7 +160,7 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             response = generate_local(
                 llm, system, prompt,
                 json_mode=True,
-                temperature=0.1,
+                temperature=temperature, repeat_penalty=repeat_penalty,
                 # Changed lines only: normally far below a full-page rewrite.
                 max_tokens=min(1800, max(500, len(raw_text))),
                 context_tokens=8192,
@@ -165,9 +168,10 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             corrected = _apply_correction_edits(
                 raw_text, parse_json_response(response))
             return _correction_guardrail(raw_text, corrected, source_language)
-        except LLMUnavailableError:
-            # Ollama infrastructure failure is not malformed content:
-            # do not make another doomed fallback call.
+        except (LLMUnavailableError, LLMRepeatLimitError):
+            # Infrastructure failure / repetition abort is not malformed
+            # content: do not make another doomed fallback call here;
+            # the wrapper retries this page split with safer settings.
             raise
         except Exception as exc:
             # One full-page fallback preserves the correction stage when a
@@ -178,7 +182,7 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             system, prompt = prompts.ocr_correction(raw_text, source_language)
             corrected = generate_local(
                 llm, system, prompt,
-                temperature=0.1,
+                temperature=temperature, repeat_penalty=repeat_penalty,
                 max_tokens=3000,
                 context_tokens=8192,
             )
@@ -192,9 +196,112 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
             current = f"{current}\n{para}" if current else para
     if current:
         chunks.append(current)
-    return "\n".join(correct_ocr_page(
-        llm, c, max_chars, log=log, source_language=source_language)
-        for c in chunks)
+    parts, errors = [], []
+    for chunk in chunks:
+        text, error = correct_ocr_page_with_status(
+            llm, chunk, max_chars, log=log,
+            source_language=source_language,
+            temperature=temperature, repeat_penalty=repeat_penalty)
+        parts.append(text)
+        if error:
+            errors.append(error)
+    if errors:
+        raise _OcrFallbackError("\n".join(parts), "; ".join(errors))
+    return "\n".join(parts)
+
+
+
+class _OcrFallbackError(Exception):
+    """Corrected text where some chunk(s) fell back to raw OCR."""
+    def __init__(self, text: str, detail: str):
+        super().__init__(detail)
+        self.text = text
+        self.detail = detail
+
+
+def _correct_lines_safer(llm, lines, max_chars, log, source_language):
+    """Correct lines at temp 0 + repeat penalty, splitting on repeat.
+
+    Returns (text, error_or_None); a chunk that still repeats at small
+    size falls back to its raw OCR lines, order preserved.
+    """
+    raw = "\n".join(lines)
+    try:
+        return _correct_ocr_page_once(
+            llm, raw, max_chars, log=log, source_language=source_language,
+            temperature=0.0, repeat_penalty=1.3), None
+    except _OcrFallbackError as exc:
+        return exc.text, exc.detail
+    except LLMRepeatLimitError as exc:
+        if len(lines) > 4:
+            mid = len(lines) // 2
+            left, left_error = _correct_lines_safer(
+                llm, lines[:mid], max_chars, log, source_language)
+            right, right_error = _correct_lines_safer(
+                llm, lines[mid:], max_chars, log, source_language)
+            errors = [e for e in (left_error, right_error) if e]
+            return left + "\n" + right, "; ".join(errors) or None
+        return raw, (f"token repeat limit persisted after split/safer "
+                     f"retry ({exc}); raw OCR used for these lines")
+
+
+def correct_ocr_page_with_status(
+        llm, raw_text: str, max_chars: int = 6000,
+        log: Callable[[str], None] | None = None,
+        source_language: str = "sanskrit",
+        temperature: float = 0.1,
+        repeat_penalty: float | None = None) -> tuple[str, str | None]:
+    """Correct one page; repeat-limit never stops the book.
+
+    On a token-repeat abort the page is retried split into halves at
+    temperature 0 with a repeat penalty (recursively split if needed).
+    Lines that still repeat keep raw OCR and the returned error marks
+    the page failed/flagged for Resume/retry-failed, while remaining
+    pages continue. True LLM unavailability still raises.
+    """
+    try:
+        return _correct_ocr_page_once(
+            llm, raw_text, max_chars, log=log,
+            source_language=source_language, temperature=temperature,
+            repeat_penalty=repeat_penalty), None
+    except _OcrFallbackError as exc:
+        return exc.text, exc.detail
+    except LLMRepeatLimitError as exc:
+        if log:
+            log(f"  OCR correction token repeat limit on this page "
+                f"({exc}); retrying split into halves at temperature 0 "
+                "with repeat penalty, continuing (no Ollama restart "
+                "needed)")
+        lines = raw_text.split("\n")
+        if len(lines) >= 4:
+            mid = len(lines) // 2
+            left, left_error = _correct_lines_safer(
+                llm, lines[:mid], max_chars, log, source_language)
+            right, right_error = _correct_lines_safer(
+                llm, lines[mid:], max_chars, log, source_language)
+            corrected = left + "\n" + right
+            errors = [e for e in (left_error, right_error) if e]
+            error = "; ".join(errors) or None
+        else:
+            corrected, error = _correct_lines_safer(
+                llm, lines, max_chars, log, source_language)
+        corrected = _correction_guardrail(raw_text, corrected,
+                                          source_language)
+        if log:
+            log("  OCR correction recovered after repeat limit by "
+                "split/safer retry; continuing" if not error else
+                f"  OCR correction repeat limit: {error}; page marked "
+                "failed/flagged with raw-OCR fallback, continuing with "
+                "remaining pages")
+        return corrected, error
+
+
+def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
+                     log: Callable[[str], None] | None = None,
+                     source_language: str = "sanskrit") -> str:
+    text, _error = correct_ocr_page_with_status(
+        llm, raw_text, max_chars, log=log, source_language=source_language)
+    return text
 
 
 def _apply_verse_token_edits(text: str, data) -> str:
@@ -250,6 +357,20 @@ def correct_verse_text(llm, text: str, context: str = "") -> str:
                 current, parse_json_response(response))
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError:
+            # One safer retry (repeat penalty); then keep page text.
+            try:
+                response = generate_local(
+                    llm, system, prompt, json_mode=True, temperature=0.0,
+                    repeat_penalty=1.3,
+                    max_tokens=min(700, max(200, len(text))),
+                    context_tokens=8192)
+                corrected = _apply_verse_token_edits(
+                    current, parse_json_response(response))
+            except LLMUnavailableError:
+                raise
+            except Exception:
+                break
         except Exception:
             break  # keep the safer page-corrected text
         if corrected == current:
@@ -475,6 +596,9 @@ def _pratipadartha_for_chunk(
                 raise
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            raise GenerationError(
+                f"{label} token repeat limit; falling back: {exc}") from exc
         except Exception as exc:  # malformed local-model output: re-ask
             last = ValueError(f"{exc}; response={response[:200]!r}") \
                 if response else exc
@@ -582,6 +706,12 @@ def ensure_tatparyam(llm, verse: Verse, attempts: int = 3,
             return
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            last = exc
+            if progress:
+                progress(f"tatparyam token repeat limit; using best-effort "
+                         "fallback for this verse only, continuing")
+            break
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:
@@ -666,6 +796,12 @@ def ensure_summary(
             return
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            last = exc
+            if progress:
+                progress("vivaranam token repeat limit; using best-effort "
+                         "fallback for this verse only, continuing")
+            break
         except Exception as exc:
             last = exc
             if "words <=" not in str(exc) and "mostly copies" not in str(exc):
@@ -760,6 +896,12 @@ def ensure_bhavam(llm, verse: Verse, attempts: int = 3,
             return
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            last = exc
+            if progress:
+                progress(f"bhavam token repeat limit; using best-effort "
+                         "fallback for this verse only, continuing")
+            break
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:
@@ -954,6 +1096,12 @@ def _single_call_verse(
             _validate_bhavam_text(tatparyam, bhavam, vivaranam)
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            last = exc
+            if progress:
+                progress("single-call token repeat limit; falling back "
+                         "to per-field generation for this verse")
+            break
         except Exception as exc:
             last = exc
             if progress and attempt < 2:
@@ -1117,6 +1265,12 @@ def _translate_chunk(llm, chunk, language, context, cleanup_transcript,
             return text, False
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            last = exc
+            if progress:
+                progress("translation token repeat limit; splitting/"
+                         "best-effort fallback for this chunk only")
+            break
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:
@@ -1198,6 +1352,9 @@ def _cleanup_telugu_chunk(llm, chunk, context, attempts, progress):
             return text
         except LLMUnavailableError:
             raise
+        except LLMRepeatLimitError as exc:
+            last = exc
+            break
         except Exception as exc:
             last = exc
             if progress and attempt < attempts:

@@ -5,14 +5,12 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-09.7-book-studio-3"
+APP_BUILD = "2026-12-10.3-queue-recovery"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
-    "(overall enhancements: unified Library with tags/collections/"
-    "favourites/duplicates/bulk export-delete, dashboard analytics/"
-    "storage/ETA, diagnostics, backup/restore, cleanup, model manager/"
-    "test, presets + remembered settings, dark mode/accessibility, "
-    "notifications, keyboard shortcuts, searchable help)")
+    "(repeat-limit recovery, waiting visibility, and stale queue "
+    "recovery: a running queue entry left by a previous server run "
+    "no longer leaves Resume stuck at Queued)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation
 # checkpoints are still reused on Resume (same fields/gates), so
