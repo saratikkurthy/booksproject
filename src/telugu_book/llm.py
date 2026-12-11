@@ -32,6 +32,22 @@ class LLMUnavailableError(LLMError):
     """
 
 
+class LLMRepeatLimitError(LLMError):
+    """One request aborted for token repetition; Ollama is still up.
+
+    Deliberately NOT an LLMUnavailableError: neighbouring pages/verses
+    can succeed (Sarat's page 74 aborted while 75-77 completed), so
+    callers retry that unit with safer settings or fall back for that
+    unit only and continue the book. No Ollama restart is needed.
+    """
+
+
+def is_repeat_limit_detail(detail: str) -> bool:
+    text = (detail or "").lower()
+    return ("token repeat limit" in text or "repeat limit reached" in text
+            or ("prediction aborted" in text and "repeat" in text))
+
+
 def estimate_model_memory_gb(model: str) -> float | None:
     """Rough resident size from the model name, for the fit warning."""
     match = re.search(r"(\d+(?:\.\d+)?)\s*b\b", model.lower())
@@ -81,8 +97,12 @@ def parse_json_response(text: str):
             except json.JSONDecodeError:
                 continue
     decoder = json.JSONDecoder()
-    # Salvage complete indexed pratipadartha triples from truncated JSON:
-    # {"w": [[token_number, "word", "meaning"], ...]}
+    # Salvage complete indexed triples from truncated JSON. These are
+    # either pratipadartha entries {"w": [[token_number, "word",
+    # "meaning"], ...]} or compact OCR token edits {"edits":
+    # [[line_number, "original", "corrected"], ...]} -- the latter may
+    # legitimately contain an empty string (delete line/token), so the
+    # "edits" key decides the shape and empties are kept there.
     triples = []
     for match in re.finditer(r"\[\s*\d+\s*,", cleaned):
         try:
@@ -91,10 +111,14 @@ def parse_json_response(text: str):
             continue
         if (isinstance(obj, list) and len(obj) == 3
                 and isinstance(obj[0], int)
-                and all(isinstance(x, str) and x.strip() for x in obj[1:])):
+                and all(isinstance(x, str) for x in obj[1:])):
             triples.append(obj)
     if triples:
-        return {"w": triples}
+        if '"edits"' in cleaned:
+            return {"edits": triples}
+        triples = [t for t in triples if t[1].strip() and t[2].strip()]
+        if triples:
+            return {"w": triples}
     # Salvage complete compact pairs from truncated JSON. In a verse
     # correction reply these are token edits; otherwise legacy
     # pratipadartha pairs.
@@ -148,9 +172,9 @@ def generate_local(llm, system: str, prompt: str, **kwargs) -> str:
         params = inspect.signature(llm.generate).parameters
     except (TypeError, ValueError):
         params = {}
-    if "context_tokens" not in params and not any(
+    if params and not any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        kwargs.pop("context_tokens", None)
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
     return llm.generate(system, prompt, **kwargs)
 
 
@@ -218,6 +242,14 @@ class LocalLLM:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", "replace")[:1000]
+                if is_repeat_limit_detail(body):
+                    # Per-request repetition abort, not an outage:
+                    # retrying the identical request only burns minutes
+                    # reproducing the loop. Caller retries safer/falls back.
+                    raise LLMRepeatLimitError(
+                        f"Local LLM token repeat limit reached for this "
+                        f"request (HTTP {exc.code}: {body}); Ollama is "
+                        "still running, no restart needed") from exc
                 if exc.code < 500:
                     raise LLMError(f"Local LLM HTTP {exc.code}: {body}") from exc
                 last_error = exc
@@ -272,6 +304,7 @@ class LocalLLM:
         max_tokens: int | None = None,
         context_tokens: int = 8192,
         images: list[str] | None = None,
+        repeat_penalty: float | None = None,
     ) -> str:
         user_message: dict = {"role": "user", "content": prompt}
         if images:
@@ -298,6 +331,8 @@ class LocalLLM:
                             # batch did not prove stable with many
                             # long real-book prompts in parallel.
                             "num_batch": 512,
+                            **({"repeat_penalty": repeat_penalty}
+                               if repeat_penalty else {}),
                             **({"num_predict": max_tokens + (2048 if self.think else 0)} if max_tokens else {})},
             }
             if json_mode:
@@ -309,6 +344,8 @@ class LocalLLM:
                 "model": self.model,
                 "messages": messages,
                 "temperature": temperature,
+                **({"repeat_penalty": repeat_penalty}
+                   if repeat_penalty else {}),
                 **({"max_tokens": max_tokens} if max_tokens else {}),
             }
             if json_mode:

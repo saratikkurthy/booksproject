@@ -42,6 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -56,7 +57,7 @@ from .pipeline import PipelineCancelled, run_pipeline
 from .audio import build_chapter_text, synthesize_chapter, tts_status
 from .book_tools import NotesStore, build_glossary, search_book
 from .epub_book import write_epub
-from .job_queue import JobQueue
+from .job_queue import QUEUED as _QUEUE_QUEUED, RUNNING as _QUEUE_RUNNING, JobQueue
 from .models import Chapter, Verse
 from .precheck import (analyze_pdf, analyze_website_blocks,
                        analyze_youtube_metadata, estimate_time)
@@ -73,6 +74,7 @@ from .pdf_pages import telugu_ocr_status
 from . import productive as _prod
 from . import productive_ops as _pops
 from . import book_studio as _studio
+from . import studio3 as _studio3
 from . import book_processing as _bproc
 from . import book_design as _bdesign
 from . import book_analysis as _banalysis
@@ -993,10 +995,26 @@ class JobManager:
         self._subscribers: dict[str, list[queue.Queue]] = {}
         self.job_queue = JobQueue(self.data_dir)
         self._queue_worker: threading.Thread | None = None
+        self._queue_worker_lock = threading.Lock()
+        # Job this process is actually running right now (set by the
+        # queue loop around _process). A persisted "running" queue
+        # entry that is not this job is stale -- left behind by a
+        # previous server process -- and must be recovered, not
+        # honoured, or Resume queues forever behind a dead entry.
+        self._active_job_id: str | None = None
+        self._active_lock = threading.Lock()
+        # Resume/start requested for the job that is still running in
+        # this process (previous run unwinding): enqueue() dedupes
+        # against the running entry, so remember to re-queue it the
+        # moment the current run finishes instead of losing the Resume.
+        self._pending_reruns: set[str] = set()
         self._audio_stop: dict[str, threading.Event] = {}
         self._load_existing()
-        # Restart survival: queued jobs stay queued and resume in order.
-        self.job_queue.prune(set(self.jobs))
+        # Restart survival + stale-running recovery: queued jobs stay
+        # queued and resume in order; a running entry from a dead
+        # process is re-queued (Resume was requested) or removed
+        # (job interrupted, awaiting Resume) -- never left blocking.
+        self._reconcile_queue_on_startup()
         if auto_start_queue and self.job_queue.queued_ids():
             self._ensure_queue_worker()
 
@@ -1022,14 +1040,112 @@ class JobManager:
             except Exception:
                 job["options"] = job.get("options") or {}
             job.setdefault("operation", "process")
-            if job.get("status") == "queued" and \
-                    job["id"] in self.job_queue.queued_ids():
-                job["detail"] = "Queued (waiting its turn)"
-            elif job.get("status") in {"queued", "running", "downloading"}:
-                job["status"] = "interrupted"
-                job["detail"] = ("Server restarted during processing. "
-                                 "Press Resume to continue from checkpoints.")
+            # Status is left exactly as saved here; whether a queued /
+            # running job is genuinely queued, interrupted, or blocked
+            # behind a stale running queue entry can only be decided
+            # together with the persisted queue, which
+            # _reconcile_queue_on_startup() does next.
             self.jobs[job["id"]] = job
+
+    # -- queue recovery ----------------------------------------------------
+    def _get_active_job_id(self) -> str | None:
+        with self._active_lock:
+            return self._active_job_id
+
+    def _set_active_job_id(self, job_id: str | None) -> None:
+        with self._active_lock:
+            self._active_job_id = job_id
+
+    def _reconcile_queue_on_startup(self) -> None:
+        """Make persisted queue entries and job statuses agree.
+
+        This process has just started, so no queue entry is backed by
+        a live worker. In particular a ``running`` entry is stale:
+        previously it survived relaunch, ``enqueue`` deduped Resume
+        against it, ``next_queued`` skipped it, and the job sat at
+        "Queued" forever (Productivity showed Queued: 0).
+        """
+        self.job_queue.prune(set(self.jobs))
+        states = {e["job_id"]: e["state"]
+                  for e in self.job_queue.entries()}
+        for job in list(self.jobs.values()):
+            state = states.get(job["id"])
+            status = job.get("status")
+            if state is None:
+                if status in {"queued", "running", "downloading"}:
+                    job["status"] = "interrupted"
+                    self.emit(
+                        job, "status",
+                        "Server restarted during processing. Press "
+                        "Resume to continue from checkpoints.",
+                        stage="queued", progress=job.get("progress", 0))
+                continue
+            if status in {"done", "failed"}:
+                # Outcome already recorded; the entry is leftover.
+                self.job_queue.mark_finished(job["id"])
+                continue
+            if state == _QUEUE_RUNNING and status != "queued":
+                # Was mid-run when the previous server stopped: the
+                # job is interrupted and awaits Resume, and the dead
+                # running entry must not block the queue meanwhile.
+                self.job_queue.mark_finished(job["id"])
+                job["status"] = "interrupted"
+                self.emit(
+                    job, "status",
+                    "Recovered stale queue entry from the previous "
+                    "server run; job is interrupted. Press Resume to "
+                    "continue from checkpoints.",
+                    stage="queued", progress=job.get("progress", 0))
+            elif state == _QUEUE_RUNNING:
+                # Resume/start was requested (status queued) but the
+                # entry still says running from the dead process:
+                # re-queue it in place so it starts automatically.
+                self.job_queue.recover_stale_running(job["id"])
+                job["status"] = "queued"
+                self.emit(
+                    job, "status",
+                    "Recovered stale queue entry from the previous "
+                    "server run; job re-queued and will start "
+                    "automatically from checkpoints -- no need to "
+                    "click Resume again.",
+                    stage="queued", progress=job.get("progress", 0))
+            else:  # queued entry: genuinely waiting its turn
+                if status != "queued":
+                    job["status"] = "queued"
+                    self.emit(
+                        job, "status",
+                        "Recovered queued job from the previous "
+                        "server run; it will start automatically "
+                        "from checkpoints.",
+                        stage="queued", progress=job.get("progress", 0))
+                else:
+                    job["detail"] = "Queued (waiting its turn)"
+
+    def _recover_stale_running(self) -> str | None:
+        """Re-queue a persisted running entry no live worker owns.
+
+        Returns the recovered job id, or None when there is no running
+        entry or this process is genuinely running it (one heavy job
+        at a time is preserved).
+        """
+        running = self.job_queue.running_id()
+        if running is None or running == self._get_active_job_id():
+            return None
+        recovered = self.job_queue.recover_stale_running(running)
+        if recovered is None:
+            return None
+        job = self.jobs.get(recovered)
+        if job is not None:
+            if job.get("status") not in {"done", "failed"}:
+                job["status"] = "queued"
+            self.emit(
+                job, "status",
+                "Recovered stale queue entry (no live worker was "
+                "running it); job re-queued and will start "
+                "automatically from checkpoints -- no need to click "
+                "Resume again.",
+                stage="queued", progress=job.get("progress", 0))
+        return recovered
 
     def _save(self, job: dict) -> None:
         path = self.job_dir(job["id"]) / "job.json"
@@ -1334,26 +1450,90 @@ class JobManager:
         if uploaded_bytes is not None:
             (self.job_dir(job["id"]) / "input.pdf").write_bytes(uploaded_bytes)
         job["status"] = "queued"
+        # A persisted running entry with no live worker behind it
+        # (previous server process) must not dedupe this Resume into
+        # oblivion: recover it to queued first, then enqueue is a
+        # harmless no-op for the recovered job itself.
+        self._recover_stale_running()
+        if self._get_active_job_id() == job["id"]:
+            # This very job is still running/unwinding in this
+            # process. enqueue() would dedupe against its running
+            # entry and the Resume would be lost when that entry is
+            # removed on finish, so remember to re-queue it then.
+            with self._active_lock:
+                self._pending_reruns.add(job["id"])
+            self._save(job)
+            self.emit(
+                job, "status",
+                "Waiting for the previous run of this job to finish "
+                "releasing it; Resume will then start automatically "
+                "from checkpoints -- do not click Stop/Resume again.",
+                stage="queued", progress=job.get("progress", 0))
+            self._ensure_queue_worker()
+            return
         self.job_queue.enqueue(job["id"])
         self._save(job)
         self._ensure_queue_worker()
 
+    @contextmanager
+    def _run_slot(self, job: dict):
+        """One heavy job at a time, with the wait made visible.
+
+        A Resume can be picked up by the queue (so Productivity shows
+        Queued: 0) while the previous run is still unwinding -- its
+        parallel correction workers may hold this lock for minutes.
+        Blocking silently there left the job showing only "Queued"
+        with no log line, indistinguishable from a stuck queue.
+        """
+        if not self._run_lock.acquire(blocking=False):
+            self.emit(
+                job, "status",
+                "Waiting for the previous run to finish releasing "
+                "the job before starting; checkpoints are safe and "
+                "this starts automatically -- do not click "
+                "Stop/Resume again.",
+                stage="queued", progress=job.get("progress", 0))
+            self._run_lock.acquire()
+        try:
+            yield
+        finally:
+            self._run_lock.release()
+
     def _ensure_queue_worker(self) -> None:
-        if self._queue_worker is not None and self._queue_worker.is_alive():
-            return
-        self._queue_worker = threading.Thread(
-            target=self._queue_loop, daemon=True)
-        self._queue_worker.start()
+        with self._queue_worker_lock:
+            if self._queue_worker is not None \
+                    and self._queue_worker.is_alive():
+                return
+            self._queue_worker = threading.Thread(
+                target=self._queue_loop, daemon=True)
+            self._queue_worker.start()
 
     def _queue_loop(self) -> None:
         while True:
+            # Never let a stale running entry (dead previous process,
+            # or a worker that died outside _process) block the queue.
+            self._recover_stale_running()
             # Productivity: pause-all / overnight window / very low disk
             # hold queued work (running job is never interrupted).
+            held_notice: tuple[str, str] | None = None
             while self.job_queue.next_queued():
                 gate = self.queue_gate()
                 if gate.get("can_run", True):
                     break
+                waiting_id = self.job_queue.next_queued()
+                reason = str(gate.get("reason") or "queue paused")
+                if waiting_id and held_notice != (waiting_id, reason):
+                    held_notice = (waiting_id, reason)
+                    waiting_job = self.jobs.get(waiting_id)
+                    if waiting_job is not None:
+                        self.emit(
+                            waiting_job, "status",
+                            f"Queued but held: {reason}. It will start "
+                            "automatically when the queue can run.",
+                            stage="queued",
+                            progress=waiting_job.get("progress", 0))
                 time.sleep(20)
+                self._recover_stale_running()
             job_id = self.job_queue.next_queued()
             if not job_id:
                 return
@@ -1361,12 +1541,49 @@ class JobManager:
             if job is None:
                 self.job_queue.cancel(job_id)
                 continue
+            # Claim active ownership before mark_started so a
+            # concurrent start()/recovery can tell this running entry
+            # is genuinely live and must not be recovered.
+            self._set_active_job_id(job_id)
             if self.job_queue.mark_started(job_id) != job_id:
-                return
+                self._set_active_job_id(None)
+                # Do not silently exit (that left queued jobs stuck
+                # with no worker): recover a stale running entry if
+                # that is the blocker, otherwise say why and retry.
+                if self._recover_stale_running() is not None:
+                    continue
+                running = self.job_queue.running_id()
+                self.emit(
+                    job, "status",
+                    "Queue could not start this job yet"
+                    + (f" (another job is marked running: {running})"
+                       if running else "")
+                    + "; will retry automatically -- do not click "
+                    "Stop/Resume again.",
+                    stage="queued", progress=job.get("progress", 0))
+                time.sleep(5)
+                continue
             try:
                 self._process(job, None)
             finally:
                 self.job_queue.mark_finished(job_id)
+                self._set_active_job_id(None)
+                with self._active_lock:
+                    rerun = job_id in self._pending_reruns
+                    self._pending_reruns.discard(job_id)
+                if rerun and job_id in self.jobs:
+                    # Resume was requested while the previous run was
+                    # still unwinding; honour it now instead of
+                    # dropping it with the finished queue entry. (The
+                    # finishing run overwrites job status, so the
+                    # pending flag itself is the signal.)
+                    job["status"] = "queued"
+                    self.job_queue.enqueue(job_id)
+                    self.emit(
+                        job, "status",
+                        "Previous run finished; starting the queued "
+                        "Resume now from checkpoints.",
+                        stage="queued", progress=job.get("progress", 0))
 
     def queue_status(self) -> dict:
         return {"queued": self.job_queue.queued_ids(),
@@ -1748,6 +1965,59 @@ class JobManager:
                              "subtitle": (job.get("options") or {}).get("subtitle") or "",
                              "source_note": (job.get("options") or {}).get("source_note") or ""}}
 
+
+    @staticmethod
+    def _studio3_compact(value, _depth=0):
+        """Cap a studio3 result to a small JSON summary for the overview."""
+        if isinstance(value, dict):
+            out = {}
+            for key, item in list(value.items())[:12]:
+                if isinstance(item, (list, tuple)):
+                    out[str(key)] = {"count": len(item)}
+                elif isinstance(item, dict) and _depth < 2:
+                    out[str(key)] = JobManager._studio3_compact(item, _depth + 1)
+                elif isinstance(item, (str, int, float, bool)) or item is None:
+                    out[str(key)] = item[:160] if isinstance(item, str) else item
+            return out
+        if isinstance(value, (list, tuple)):
+            return {"count": len(value)}
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value[:160] if isinstance(value, str) else value
+        return {"count": 0}
+
+    def _studio3_overview(self, chapters, raw_pages, corrected):
+        """Lazy-action companion: compact counts only, never the full reports.
+
+        Each report is computed defensively; a failure (or a very large
+        book, for the pairwise duplicate scan) degrades to a note instead
+        of breaking the whole Book Studio overview. Full detail is behind
+        the studio_action actions below.
+        """
+        summary = {}
+        if not chapters:
+            return summary
+        verse_total = sum(len(c.get("verses") or []) for c in chapters)
+        checks = [
+            ("confidence", lambda: _studio3.field_confidence_dashboard(chapters)),
+            ("separation", lambda: _studio3.separation_report(chapters)),
+            ("readability", lambda: _studio3.readability_report(chapters)),
+            ("tables_figures", lambda: _studio3.table_figure_report(
+                {page: corrected.get(page) or raw_pages.get(page) or ""
+                 for page in sorted(set(raw_pages) | set(corrected))[:500]})),
+        ]
+        if verse_total <= 1500:
+            checks.append(("duplicates", lambda: _studio3.duplicate_verses(
+                chapters, 0.85)))
+        else:
+            summary["duplicates"] = {"skipped": "large book; use the "
+                                     "Duplicates tab"}
+        for name, run in checks:
+            try:
+                summary[name] = self._studio3_compact(run())
+            except Exception as exc:  # studio3 must not break the overview
+                summary[name] = {"error": str(exc)[:200]}
+        return summary
+
     def studio_overview(self, job):
         state = self._studio_state(job)
         try:
@@ -1831,6 +2101,7 @@ class JobManager:
             "export_profiles": _banalysis.export_profiles(),
             "export_profile": state.get("export_profile") or "",
             "image_prompts": state.get("image_prompts") or {},
+            "studio3": self._studio3_overview(chapters, raw_pages, corrected),
             "image_prompt_consistency": _banalysis.check_image_prompt_consistency(
                 [{"prompt": (state.get("image_prompts") or {}).get(im.get("id")) or im.get("prompt") or "",
                   "verse_id": im.get("id"), "label": im.get("label")} for im in images if ((state.get("image_prompts") or {}).get(im.get("id")) or im.get("prompt"))]),
@@ -2110,6 +2381,144 @@ class JobManager:
             target = checkpoint/"images"/f"{image_id}.png"
             tmp = target.with_suffix(".tmp"); tmp.write_bytes(data); tmp.replace(target)
             return {"message": "Your image replaced this scene/cover image. Resume/rebuild to rebuild Word/PDF with it."}
+
+        if action in {"confidence", "repair_plan", "ocr_compare",
+                      "separation", "separation_override", "summaries",
+                      "study_questions", "transliteration", "concordance",
+                      "duplicates", "readability", "tables_figures",
+                      "audio_manifest", "pronunciation_glossary"}:
+            # Viewer read-only is enforced at /api/studio/action: every
+            # action here except separation_override is in its read_actions
+            # allowlist; separation_override falls through to
+            # require_editor("edit") there, like seg_* edits.
+            def _num(key, default):
+                try:
+                    return float(payload.get(key))
+                except (TypeError, ValueError):
+                    return default
+            def _wrap(result):
+                return result if isinstance(result, dict) else {"result": result}
+            if action == "confidence":
+                return _wrap(_studio3.field_confidence_dashboard(need_chapters()))
+            if action == "repair_plan":
+                return _wrap(_studio3.auto_repair_plan(
+                    need_chapters(), threshold=_num("threshold", 70)))
+            if action == "ocr_compare":
+                raw_pages = self._page_texts(job, "raw-ocr.txt")
+                corrected = self._page_texts(job, "corrected.txt")
+                digital = {}
+                for suffix in ("source.txt", "digital.txt", "extracted.txt"):
+                    digital = self._page_texts(job, suffix)
+                    if digital:
+                        break
+                page = payload.get("page")
+                def _sample(pages):
+                    if page not in (None, ""):
+                        return pages.get(int(page), "")[:60000]
+                    return "\n".join(pages[k] for k in sorted(pages)[:20])[:60000]
+                samples = {}
+                if raw_pages:
+                    samples["raw_ocr"] = _sample(raw_pages)
+                if corrected:
+                    samples["corrected"] = _sample(corrected)
+                if digital:
+                    samples["digital"] = _sample(digital)
+                else:
+                    # No digital text layer file: the verses' source text
+                    # is the closest digital/source sample available.
+                    source = "\n".join(
+                        str(v.get("devanagari") or v.get("source_text") or "")
+                        for c in need_chapters()
+                        for v in c.get("verses") or [])[:60000]
+                    if source.strip():
+                        samples["digital"] = source
+                vision = str(payload.get("vision_text") or "").strip()
+                if vision:
+                    samples["vision"] = vision[:60000]
+                if len(samples) < 2:
+                    raise ValueError("Need at least two OCR/text samples to "
+                                     "compare (raw OCR, corrected, digital/"
+                                     "source, or paste vision-model text)")
+                return _wrap(_studio3.ocr_engine_compare(samples))
+            if action == "separation":
+                return _wrap(_studio3.separation_report(need_chapters()))
+            if action == "separation_override":
+                verse_id = str(payload.get("verse_id") or "").strip()
+                kind = str(payload.get("kind") or "").strip()
+                if not verse_id or not kind:
+                    raise ValueError("Give the verse id and its kind "
+                                     "(for example verse, speaker, colophon)")
+                updated = _studio3.separation_override(
+                    need_chapters(), verse_id, kind,
+                    speaker=str(payload.get("speaker") or ""))
+                self._save_segmentation_override(job, updated)
+                result = {"message": "Separation override saved. Resume the "
+                                     "book to rebuild Word/PDF; unchanged "
+                                     "checkpoints are reused."}
+                try:
+                    result["separation"] = _studio3.separation_report(updated)
+                except Exception:
+                    pass
+                return result
+            if action == "summaries":
+                return _wrap(_studio3.summary_levels(need_chapters()))
+            if action == "study_questions":
+                try:
+                    per_chapter = int(payload.get("per_chapter") or 5)
+                except (TypeError, ValueError):
+                    per_chapter = 5
+                questions = _studio3.study_questions(
+                    need_chapters(), per_chapter=max(1, min(20, per_chapter)))
+                fmt = str(payload.get("format") or "").strip()
+                if fmt:
+                    exported = _studio3.quiz_export(questions, fmt)
+                    if isinstance(exported, dict):
+                        return {"format": fmt, "questions": questions,
+                                **exported}
+                    return {"format": fmt, "text": str(exported),
+                            "questions": questions}
+                return _wrap(questions)
+            if action == "transliteration":
+                text = str(payload.get("text") or "")
+                if text.strip() and not payload.get("export"):
+                    return _wrap(_studio3.transliterate_schemes(text))
+                scheme = str(payload.get("scheme") or "iast").strip() or "iast"
+                fmt = str(payload.get("format") or "text").strip() or "text"
+                exported = _studio3.transliteration_export(
+                    need_chapters(), scheme, fmt)
+                if isinstance(exported, dict):
+                    return {"scheme": scheme, "format": fmt, **exported}
+                return {"scheme": scheme, "format": fmt,
+                        "text": str(exported)}
+            if action == "concordance":
+                return _wrap(_studio3.concordance(need_chapters()))
+            if action == "duplicates":
+                other_books = []
+                for other in self.jobs.values():
+                    if other.get("id") == job.get("id"):
+                        continue
+                    try:
+                        other_chapters = self.studio_chapters(other)
+                    except Exception:
+                        continue
+                    if other_chapters:
+                        other_books.append({"title": other.get("title") or "Other book", "chapters": other_chapters})
+                    if len(other_books) >= 20:
+                        break
+                return _wrap(_studio3.duplicate_verses(
+                    need_chapters(), _num("threshold", 0.85),
+                    other_books=other_books or None))
+            if action == "readability":
+                return _wrap(_studio3.readability_report(need_chapters()))
+            if action == "tables_figures":
+                raw_pages = self._page_texts(job, "raw-ocr.txt")
+                corrected = self._page_texts(job, "corrected.txt")
+                pages = {page: corrected.get(page) or raw_pages.get(page) or ""
+                         for page in sorted(set(raw_pages) | set(corrected))[:500]}
+                return _wrap(_studio3.table_figure_report(pages))
+            if action == "audio_manifest":
+                return _wrap(_studio3.audio_sync_manifest(need_chapters()))
+            return _wrap(_studio3.pronunciation_glossary(need_chapters()))
         raise ValueError(f"Unknown Book Studio action: {action}")
 
     # -- scanned features: history/search/editor/tools --------------------
@@ -2647,6 +3056,8 @@ class JobManager:
         """
         if job["status"] not in {"queued", "running", "downloading"}:
             raise ValueError("Job is not running")
+        with self._active_lock:
+            self._pending_reruns.discard(job["id"])
         if job["status"] == "queued" and self.job_queue.cancel(job["id"]):
             job["status"] = "interrupted"
             self.emit(job, "status",
@@ -2686,7 +3097,7 @@ class JobManager:
         job_dir = self.job_dir(job["id"])
         input_pdf = job_dir / "input.pdf"
         try:
-            with self._run_lock:
+            with self._run_slot(job):
                 if job.get("operation") == "regenerate-bhavam":
                     job["status"] = "running"
                     self.emit(job, "progress",
@@ -4894,7 +5305,17 @@ class WebApp:
                                         "incremental_plan", "version_diff",
                                         "annotations_export", "change_list",
                                         "proofread", "sanskrit_analysis",
-                                        "parallel_export"}
+                                        "parallel_export",
+                                        # studio3 read-only reports; its one
+                                        # mutation, separation_override, is
+                                        # editor-only like the seg_* edits.
+                                        "confidence", "repair_plan",
+                                        "ocr_compare", "separation",
+                                        "summaries", "study_questions",
+                                        "transliteration", "concordance",
+                                        "duplicates", "readability",
+                                        "tables_figures", "audio_manifest",
+                                        "pronunciation_glossary"}
                         if action not in read_actions and not self.require_editor("edit"):
                             return
                         self.send_json(manager.studio_action(
@@ -5818,6 +6239,16 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <button type="button" data-studio-tab="analysis" aria-selected="false">Proof &amp; Sanskrit</button>
    <button type="button" data-studio-tab="matter" aria-selected="false">Matter &amp; profiles</button>
    <button type="button" data-studio-tab="imageprompts" aria-selected="false">Image prompts</button>
+   <button type="button" data-studio-tab="confidence" aria-selected="false">Confidence &amp; repair</button>
+   <button type="button" data-studio-tab="ocrcompare" aria-selected="false">OCR compare</button>
+   <button type="button" data-studio-tab="separation" aria-selected="false">Separation</button>
+   <button type="button" data-studio-tab="summaries" aria-selected="false">Summaries &amp; quiz</button>
+   <button type="button" data-studio-tab="transliteration" aria-selected="false">Transliteration</button>
+   <button type="button" data-studio-tab="concordance" aria-selected="false">Concordance</button>
+   <button type="button" data-studio-tab="duplicates" aria-selected="false">Duplicates</button>
+   <button type="button" data-studio-tab="readability" aria-selected="false">Readability</button>
+   <button type="button" data-studio-tab="tablesfigures" aria-selected="false">Tables &amp; figures</button>
+   <button type="button" data-studio-tab="audiosync" aria-selected="false">Audio sync</button>
   </div>
   <div data-studio-pane="preflight">
    <div id="studioPreflight" class="muted">Load a processed book.</div>
@@ -5960,6 +6391,75 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <label>Replace with your own image</label><input id="imageReplaceFile" type="file" accept="image/png,image/jpeg,image/webp">
    <p data-editor-only><button type="button" id="imageReplaceBtn">Upload replacement image</button></p>
    <div id="imagePromptResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="confidence" hidden>
+   <p class="muted">Per-field confidence for every verse, and an auto-repair plan for fields below the threshold. Reports only — nothing is changed here.</p>
+   <div id="s3Overview" class="muted"></div>
+   <div class="row"><label>Repair threshold <input id="s3RepairThreshold" type="number" value="70" min="0" max="100"></label>
+   <button type="button" data-s3="confidence" data-s3-target="s3ConfidenceResult">Field confidence</button>
+   <button type="button" class="secondary" id="s3RepairBtn">Auto-repair plan</button></div>
+   <div id="s3ConfidenceResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="ocrcompare" hidden>
+   <p class="muted">Compare raw OCR, corrected text and digital/source text. Optionally paste vision-model text for the same page.</p>
+   <div class="row"><label>Page (blank = first pages) <input id="s3OcrPage" type="number" min="1"></label></div>
+   <label>Vision-model text (optional)</label><textarea id="s3VisionText" rows="4"></textarea>
+   <p><button type="button" id="s3OcrCompareBtn">Compare OCR engines</button></p>
+   <div id="s3OcrCompareResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="separation" hidden>
+   <p class="muted">How verses, speaker lines, colophons and other blocks were separated. Editors can override one verse's kind/speaker; Resume rebuilds Word/PDF reusing unchanged checkpoints.</p>
+   <p><button type="button" data-s3="separation" data-s3-target="s3SeparationResult">Separation report</button></p>
+   <div class="row" data-editor-only><label>Verse id <input id="s3SepVerseId" placeholder="verse id"></label>
+   <label>Kind <input id="s3SepKind" list="s3SepKinds" placeholder="verse / speaker / colophon"><datalist id="s3SepKinds"><option value="verse"></option><option value="speaker"></option><option value="colophon"></option><option value="heading"></option><option value="prose"></option><option value="note"></option></datalist></label>
+   <label>Speaker <input id="s3SepSpeaker" placeholder="optional"></label>
+   <button type="button" id="s3SepOverrideBtn">Save separation override</button></div>
+   <div id="s3SeparationResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="summaries" hidden>
+   <p class="muted">Chapter/book summaries at several lengths, plus study questions you can export as a quiz.</p>
+   <div class="row"><label>Questions per chapter <input id="s3PerChapter" type="number" value="5" min="1" max="20"></label>
+   <div><label>Quiz export format</label><select id="s3QuizFormat"><option value="markdown">Markdown</option><option value="json">JSON</option><option value="csv">CSV</option></select></div></div>
+   <p><button type="button" data-s3="summaries" data-s3-target="s3SummariesResult">Summary levels</button>
+   <button type="button" class="secondary" id="s3QuestionsBtn">Study questions</button>
+   <button type="button" class="secondary" id="s3QuizExportBtn">Export quiz</button></p>
+   <div id="s3SummariesResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="transliteration" hidden>
+   <p class="muted">Convert a line into every transliteration scheme, or export the whole book in one scheme.</p>
+   <label>Text</label><textarea id="s3TranslitText" rows="3" placeholder="धर्मक्षेत्रे कुरुक्षेत्रे"></textarea>
+   <div class="row"><div><label>Scheme</label><select id="s3TranslitScheme"><option value="iast">IAST</option><option value="pronunciation">English pronunciation</option><option value="devanagari">Devanagari</option><option value="telugu">Telugu</option></select></div>
+   <div><label>Export format</label><select id="s3TranslitFormat"><option value="text">Text</option><option value="markdown">Markdown</option></select></div></div>
+   <p><button type="button" id="s3TranslitBtn">Convert text</button>
+   <button type="button" class="secondary" id="s3TranslitExportBtn">Export book</button></p>
+   <div id="s3TranslitResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="concordance" hidden>
+   <p class="muted">Every word and where it occurs in this book.</p>
+   <p><button type="button" data-s3="concordance" data-s3-target="s3ConcordanceResult">Build concordance</button></p>
+   <div id="s3ConcordanceResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="duplicates" hidden>
+   <p class="muted">Repeated/near-duplicate verses in this book and across your other books.</p>
+   <div class="row"><label>Similarity threshold <input id="s3DupThreshold" type="number" value="0.85" min="0" max="1" step="0.01"></label>
+   <button type="button" id="s3DuplicatesBtn">Find duplicates</button></div>
+   <div id="s3DuplicatesResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="readability" hidden>
+   <p class="muted">Telugu readability of the translation fields, per chapter and overall.</p>
+   <p><button type="button" data-s3="readability" data-s3-target="s3ReadabilityResult">Readability report</button></p>
+   <div id="s3ReadabilityResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="tablesfigures" hidden>
+   <p class="muted">Tables, figures and captions detected in the page text.</p>
+   <p><button type="button" data-s3="tables_figures" data-s3-target="s3TablesResult">Tables &amp; figures report</button></p>
+   <div id="s3TablesResult" class="muted"></div>
+  </div>
+  <div data-studio-pane="audiosync" hidden>
+   <p class="muted">Audio sync manifest (verse order/timing cues for narration) and a pronunciation glossary.</p>
+   <p><button type="button" data-s3="audio_manifest" data-s3-target="s3AudioResult">Audio sync manifest</button>
+   <button type="button" class="secondary" data-s3="pronunciation_glossary" data-s3-target="s3AudioResult">Pronunciation glossary</button></p>
+   <div id="s3AudioResult" class="muted"></div>
   </div>
  </div>
 </section>
@@ -7090,7 +7590,7 @@ function renderProdOverview(){const d=prodOverview;if(!d)return;
  loadQuality();
  const inbox=d.inbox||{};$('inboxStatus').innerHTML=`Inbox folder: <b>${esc(inbox.folder||'web-data/inbox')}</b><br>${inbox.total??0} PDF(s), <b>${inbox.new_count??0} new</b> waiting.`;
  const gate=d.queue_gate||{};$('queueGate').innerHTML=(gate.can_run?'Queue can run now.':'<b>Queue held:</b> '+esc(gate.reason||'paused/schedule'))+
-  (gate.low_disk_warning?`<br><b>⚠ ${esc(gate.low_disk_warning)}</b>`:'')+`<br>Queued: ${((d.queue||{}).queued||[]).length}`;
+  (gate.low_disk_warning?`<br><b>⚠ ${esc(gate.low_disk_warning)}</b>`:'')+`<br>Queued: ${((d.queue||{}).queued||[]).length} · Running: ${(d.queue||{}).running?1:0}`;
  renderResources(d.resources);
  const ab=d.autobackup||{};$('abEnabled').checked=!!ab.enabled;$('abHours').value=ab.interval_hours||24;$('abKeep').value=ab.keep||7;
  $('autobackupStatus').innerHTML=`${ab.enabled?'Enabled':'Disabled'} · every ${ab.interval_hours||24}h · keep ${ab.keep||7} · ${(ab.backups||[]).length} backup(s) stored locally.`}
@@ -7251,7 +7751,8 @@ function renderStudio(){const d=studioData;if(!d)return;$('studioStatus').textCo
  $('matterDedication').value=secText('dedication');$('matterAck').value=secText('acknowledgements');$('matterColophon').value=secText('colophon');
  if(d.export_profile)$('exportProfile').value=d.export_profile;
  $('imagePromptConsistency').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.image_prompt_consistency,null,1).slice(0,3000))+'</pre>';
- if(d.preferred_model)$('preferredModel').value=d.preferred_model;}
+ if(d.preferred_model)$('preferredModel').value=d.preferred_model;
+ const s3=d.studio3||{};$('s3Overview').innerHTML=Object.keys(s3).length?'<h3>At a glance</h3><pre style="white-space:pre-wrap">'+esc(JSON.stringify(s3,null,1).slice(0,3000))+'</pre>':'';}
 window.studioImage=async(id,action)=>{try{const r=await studioAction(action,{image_id:id});toast(r.message||'Saved');loadStudio()}catch(e){alert(e.message)}};
 document.querySelectorAll('[data-studio-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-studio-tab]').forEach(x=>x.setAttribute('aria-selected',x===b));document.querySelectorAll('[data-studio-pane]').forEach(p=>p.hidden=p.dataset.studioPane!==b.dataset.studioTab)});
 $('studioLoad').onclick=loadStudio;$('studioBook').onchange=loadStudio;
@@ -7297,6 +7798,21 @@ $('matterSave').onclick=async()=>{try{const r=await studioAction('front_back_sav
 $('exportProfileApply').onclick=async()=>{try{const r=await studioAction('export_profile_apply',{profile:$('exportProfile').value});$('matterResult').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(r,null,1).slice(0,4000))+'</pre>';toast(r.message)}catch(e){alert(e.message)}};
 $('imagePromptSave').onclick=async()=>{try{const r=await studioAction('image_prompt_save',{image_id:$('imagePromptId').value,prompt:$('imagePromptText').value});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
 $('imageReplaceBtn').onclick=async()=>{const f=$('imageReplaceFile').files[0];if(!f){alert('Choose an image file');return}try{const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);for(let i=0;i<bytes.length;i+=8192)bin+=String.fromCharCode(...bytes.subarray(i,i+8192));const r=await studioAction('image_replace_upload',{image_id:$('imagePromptId').value,data_base64:btoa(bin)});toast(r.message);loadStudio()}catch(e){alert(e.message)}};
+
+
+// -- Book Studio studio3 reports (read-only except separation override) --
+function showS3(id,r){const el=$(id);if(!el)return;const body=(r&&typeof r.text==='string'&&r.text)?r.text:JSON.stringify(r,null,1);
+ el.innerHTML='<pre style="white-space:pre-wrap">'+esc(String(body??'').slice(0,12000))+'</pre>'}
+async function runS3(id,action,payload={}){try{showS3(id,await studioAction(action,payload))}catch(e){alert(e.message)}}
+document.querySelectorAll('[data-s3]').forEach(b=>b.onclick=()=>runS3(b.dataset.s3Target,b.dataset.s3));
+$('s3RepairBtn').onclick=()=>runS3('s3ConfidenceResult','repair_plan',{threshold:+$('s3RepairThreshold').value||70});
+$('s3OcrCompareBtn').onclick=()=>runS3('s3OcrCompareResult','ocr_compare',{page:$('s3OcrPage').value?+$('s3OcrPage').value:null,vision_text:$('s3VisionText').value});
+$('s3SepOverrideBtn').onclick=async()=>{try{const r=await studioAction('separation_override',{verse_id:$('s3SepVerseId').value,kind:$('s3SepKind').value,speaker:$('s3SepSpeaker').value});toast(r.message||'Separation override saved');showS3('s3SeparationResult',r.separation||r);loadStudio()}catch(e){alert(e.message)}};
+$('s3QuestionsBtn').onclick=()=>runS3('s3SummariesResult','study_questions',{per_chapter:+$('s3PerChapter').value||5});
+$('s3QuizExportBtn').onclick=()=>runS3('s3SummariesResult','study_questions',{per_chapter:+$('s3PerChapter').value||5,format:$('s3QuizFormat').value});
+$('s3TranslitBtn').onclick=()=>runS3('s3TranslitResult','transliteration',{text:$('s3TranslitText').value});
+$('s3TranslitExportBtn').onclick=()=>runS3('s3TranslitResult','transliteration',{export:true,scheme:$('s3TranslitScheme').value,format:$('s3TranslitFormat').value});
+$('s3DuplicatesBtn').onclick=()=>runS3('s3DuplicatesResult','duplicates',{threshold:+$('s3DupThreshold').value||0.85});
 
 showView(location.hash.slice(1)||'dashboard');
 updateSummary();health();loadJobs();loadAccess();

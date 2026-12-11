@@ -38,7 +38,7 @@ from .checkpoint import CheckpointStore, fingerprint, sha256_file
 from .config import Config
 from .docx_book import LBL_INTRO, build_docx, chapter_label, convert_docx_to_pdf, pdf_outline_pages
 from .generation import (
-    correct_ocr_page, correct_verse_text, ensure_bhavam, generate_verse,
+    correct_ocr_page, correct_ocr_page_with_status, correct_verse_text, ensure_bhavam, generate_verse,
     translate_paragraph)
 from .images import (
     IMAGE_QUALITY_VERSION,
@@ -1482,6 +1482,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         })
         cached = checkpoint.read_guarded_text(name, fp) \
             if config.resume else None
+        if cached is not None and config.retry_failed \
+                and checkpoint.is_failed(name):
+            cached = None
         if cached is not None:
             log(f"page {i}/{len(raw_pages)}: correction checkpoint reused")
             corrected_pages.append((page_no, cached))
@@ -1490,20 +1493,31 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             corrected = raw
         else:
             log(f"page {i}/{len(raw_pages)}: OCR correction")
+            correction_error = None
             try:
-                corrected = clean_ocr_text(correct_ocr_page(
+                corrected, correction_error = correct_ocr_page_with_status(
                     llm, raw, log=log,
                     source_language=("telugu-text" if ocr_language
                                      in {"telugu", "telugu-english"}
-                                     else ocr_language)))
+                                     else ocr_language))
+                corrected = clean_ocr_text(corrected)
                 if script_letter_count_lang(corrected) < 3:
                     corrected = raw
             except LLMUnavailableError:
                 raise
             except Exception as exc:
+                correction_error = str(exc)
                 log(f"  correction failed for page {page_no}: {exc}; "
-                    "keeping raw OCR text")
+                    "keeping raw OCR text, continuing")
                 corrected = raw
+            if correction_error:
+                log(f"  page {page_no}: OCR correction repeat-limit/"
+                    f"fallback ({correction_error}); marked failed/"
+                    "flagged, raw OCR kept, continuing")
+                checkpoint.mark_failed(name, "ocr-correction",
+                                       correction_error)
+            else:
+                checkpoint.clear_failed(name)
         checkpoint.write_guarded_text(
             name, corrected, fp, {"page": page_no})
         log(f"page {i}/{len(raw_pages)}: correction complete")
@@ -2609,9 +2623,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 stats_before = _llm_stats_snapshot(correction_llm)
                 error: Exception | None = None
                 try:
-                    corrected = correct_ocr_page(
-                        correction_llm, raw, log=log,
-                        source_language=config.source_language)
+                    corrected, correction_error = \
+                        correct_ocr_page_with_status(
+                            correction_llm, raw, log=log,
+                            source_language=config.source_language)
+                    if correction_error:
+                        error = RuntimeError(correction_error)
                     _log_llm_stats(log, "OCR correction", stats_before, correction_llm)
                 except LLMUnavailableError as exc:
                     correction_stop.set()
@@ -2626,7 +2643,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     page_no = entry["page_no"]
                     if error is not None:
                         log(f"  FAILED correction page {page_no}: {error} "
-                            "(using raw OCR, marked)")
+                            "(raw-OCR fallback for this page only, marked "
+                            "failed/flagged for Resume/retry-failed, "
+                            "continuing with remaining pages)")
                         checkpoint.mark_failed(
                             entry["name"], "ocr-correction", str(error))
                     else:

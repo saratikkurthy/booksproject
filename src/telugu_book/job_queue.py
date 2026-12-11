@@ -18,6 +18,14 @@ running (one heavy job at a time, matching JobManager's run lock);
 ``mark_started`` refuses to start a second job while one is running.
 Finished/failed/cancelled entries are removed, not kept as history --
 job.json already records the outcome.
+
+A ``running`` entry is only meaningful while the process that started
+it is alive. If the server is quit/killed mid-job the entry survives on
+disk with no live worker behind it; left alone it blocks the queue
+forever (``enqueue`` dedupes against it, ``next_queued`` skips it, and
+``mark_started`` refuses everything else). The coordinator therefore
+calls :meth:`JobQueue.recover_stale_running` on startup -- and before
+enqueueing -- whenever it knows no live worker owns the running entry.
 """
 from __future__ import annotations
 
@@ -245,6 +253,32 @@ class JobQueue:
                     entry["started_at"] = _now()
                     self._save(entries)
                     return target
+            return None
+
+    def recover_stale_running(self, job_id: str | None = None) -> str | None:
+        """Reset a stale ``running`` entry back to ``queued`` in place.
+
+        Queue order is preserved (the recovered job keeps its slot, so
+        it runs before jobs queued behind it). Returns the recovered
+        job id, or None if there is no running entry (or it does not
+        match ``job_id`` when given).
+
+        The caller must know no live worker owns the running entry --
+        e.g. a fresh server process, or a coordinator whose in-process
+        active-job tracking says nothing is running. Recovering a job
+        that is genuinely running would break the one-heavy-job rule.
+        """
+        with self._lock:
+            entries = self._load()
+            for entry in entries:
+                if entry["state"] != RUNNING:
+                    continue
+                if job_id is not None and entry["job_id"] != job_id:
+                    return None
+                entry["state"] = QUEUED
+                entry["started_at"] = ""
+                self._save(entries)
+                return entry["job_id"]
             return None
 
     def mark_finished(self, job_id: str) -> bool:
