@@ -300,6 +300,7 @@ class LocalLLM:
         system: str,
         prompt: str,
         json_mode: bool = False,
+        json_schema: dict | None = None,
         temperature: float = 0.2,
         max_tokens: int | None = None,
         context_tokens: int = 8192,
@@ -335,7 +336,11 @@ class LocalLLM:
                                if repeat_penalty else {}),
                             **({"num_predict": max_tokens + (2048 if self.think else 0)} if max_tokens else {})},
             }
-            if json_mode:
+            if json_schema:
+                # Ollama structured output: constrain decoding to the
+                # schema (e.g. compact OCR edits, maxItems bounded).
+                payload["format"] = json_schema
+            elif json_mode:
                 payload["format"] = "json"
             data = self._request("POST", "/api/chat", payload)
             text = (data.get("message") or {}).get("content", "")
@@ -348,7 +353,12 @@ class LocalLLM:
                    if repeat_penalty else {}),
                 **({"max_tokens": max_tokens} if max_tokens else {}),
             }
-            if json_mode:
+            if json_schema:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"name": "response",
+                                    "schema": json_schema}}
+            elif json_mode:
                 payload["response_format"] = {"type": "json_object"}
             data = self._request("POST", "/v1/chat/completions", payload)
             choices = data.get("choices") or []

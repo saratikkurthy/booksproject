@@ -2806,7 +2806,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 try:
                     corrected = correct_verse_text(
                         correction_llm, leader.devanagari,
-                        correction_context.get(leader.id, ""))
+                        correction_context.get(leader.id, ""),
+                        log=log, source_language=config.source_language)
                 except LLMUnavailableError:
                     raise
                 except Exception as exc:

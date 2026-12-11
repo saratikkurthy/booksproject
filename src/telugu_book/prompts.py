@@ -93,14 +93,20 @@ def ocr_correction_edits(numbered_lines: str,
     for text almost identical to the raw OCR. Token edits
     [line, original, corrected] keep the reply to the few words that
     actually change, and unchanged text stays byte-identical locally.
+    Only deterministically suspicious lines are sent (clean lines are
+    copied locally, no LLM call), keeping their original page line
+    numbers; the reply is capped at 10 edits / 120 output tokens.
     """
     language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
-    return _system_for(source_language), f"""Correct OCR errors in these numbered {language} lines.
+    return _system_for(source_language), f"""Correct OCR errors in these numbered {language} lines. Only lines that look OCR-damaged are shown; their numbers are the original page line numbers. Edit only these lines.
 
 Return ONLY compact JSON token edits:
 {{"edits": [[line_number, "original", "corrected"]]}}
 
 Rules:
+- At most 10 edits, the most obvious OCR errors only. If a word is
+  merely doubtful or readable, leave it: do not list it. Stop after
+  10 edits even if more could be made.
 - Include ONLY a token or short phrase that must change. "original"
   must be copied exactly as a substring of that numbered line;
   "corrected" is its replacement. Never return a complete line and
@@ -170,6 +176,7 @@ Return ONLY JSON token edits:
 {{"edits": [["original_token", "corrected_token"]]}}
 
 Rules:
+- At most 10 edits: the most obvious OCR errors only.
 - Include ONLY tokens that must change. Copy each original_token exactly
   as it appears in the verse, without punctuation. Never rewrite the
   whole verse: unchanged words must stay byte-for-byte identical.

@@ -7,10 +7,12 @@ multi-call fallback. Quality review runs only for mechanically flagged
 verses unless full review is chosen. The multi-call path remains for
 fallback, partial checkpoints, and explicit generation_mode="multi".
 
-Muse-style notes (prompt version 5): OCR correction asks only for compact
-token edits [line, original, corrected] capped at 400 output tokens
-(complete-line replies cost ~1000 tokens/page on the 713-page book for
-near-identical text), pratipadartha uses compact JSON pairs, prompts avoid repeating a
+Muse-style notes (prompt version 5): OCR correction first prefilters
+lines deterministically and sends only suspicious lines to the LLM for
+compact token edits [line, original, corrected] capped at 120 output
+tokens / 10 edits (complete-line replies cost ~1000 tokens/page on the
+713-page book for near-identical text, and the model filled even a
+300-token cap on clean pages), pratipadartha uses compact JSON pairs, prompts avoid repeating a
 verse in two scripts, one uniform context size is used for every call,
 and vivaranam targets ~18% longer than tatparyam before the prompt aim.
 All required stages/fields remain. Pratipadartha chunks are kept small
@@ -28,10 +30,12 @@ import difflib
 import json
 import math
 import re
+import unicodedata
 from typing import Callable
 
 from . import prompts
-from .llm import (LLMRepeatLimitError, LLMUnavailableError, generate_local,
+from .llm import (LLMError, LLMRepeatLimitError, LLMUnavailableError,
+                  generate_local,
                   parse_json_response)
 from .models import UNREADABLE, Verse, WordMeaning
 from .prose_text import (
@@ -107,13 +111,197 @@ class _OcrFallbackError(Exception):
 
 # Compact token edits normally need far fewer output tokens than the
 # ~1000-token complete-line replies seen on Sarat's 713-page book.
-# The cap bounds a runaway reply; complete edits are salvaged and the
-# uncorrected tail is retried instead of rewriting the whole page.
-_OCR_EDIT_MAX_TOKENS = 400
+# Bounded correction (build .5): ONE call per page normally. A reply
+# truncated at the cap, or carrying invalid edits, is salvaged and
+# ACCEPTED -- build .4 retried the tail/split lines and the extra
+# calls (each re-paying prompt evaluation) negated the speedup on
+# Sarat's pages 389-395. Split retry is reserved for malformed JSON
+# with zero salvageable edits and for repeat-limit recovery.
+# Suspicious-line prefilter (build .6): even bounded, the model
+# filled the whole 300-token cap on a clean page (0 applied, 2
+# invalid, 2m01s for page 396). So clean lines are now never sent:
+# a deterministic detector selects only lines likely OCR-damaged,
+# and a page with none makes NO LLM call at all. The tighter
+# 120-token / 10-edit bound caps the pages that do call.
+_OCR_EDIT_MAX_TOKENS = 120
+_OCR_EDIT_MAX_EDITS = 10
+_OCR_EDIT_SCHEMA = {
+    "type": "object",
+    "properties": {"edits": {
+        "type": "array", "maxItems": _OCR_EDIT_MAX_EDITS,
+        "items": {"type": "array", "minItems": 3, "maxItems": 3,
+                  "items": {"anyOf": [{"type": "integer"},
+                                      {"type": "string"}]}}}},
+    "required": ["edits"],
+}
+
+# --- Suspicious-line prefilter -------------------------------------
+# Deterministic, script-aware, conservative: when uncertain, include
+# the line. It can only miss damage that looks like a perfectly
+# well-formed word in the right script (a wrong-but-readable letter);
+# verse-level correction later rechecks every verse token anyway.
+# Clean lines are copied byte-identical and never reach the LLM.
+#
+# Per-script codepoint sets: independent vowels, dependent vowel
+# signs (matras), virama/halant, and nasal/visarga signs.
+_SCRIPT_SETS = {
+    "devanagari": {
+        "range": (0x0900, 0x097F),
+        "vowels": set(range(0x0904, 0x0915)) | {0x0960, 0x0961},
+        "matras": (set(range(0x093E, 0x094D))
+                   | {0x094E, 0x094F, 0x0955, 0x0956, 0x0957,
+                      0x0962, 0x0963}),
+        "virama": 0x094D,
+        "signs": {0x0900, 0x0901, 0x0902, 0x0903},
+    },
+    "telugu": {
+        "range": (0x0C00, 0x0C7F),
+        "vowels": set(range(0x0C05, 0x0C15)) | {0x0C60, 0x0C61},
+        "matras": (set(range(0x0C3E, 0x0C4D))
+                   | {0x0C55, 0x0C56, 0x0C62, 0x0C63}),
+        "virama": 0x0C4D,
+        "signs": {0x0C00, 0x0C01, 0x0C02, 0x0C03, 0x0C04},
+    },
+}
+# Other Indic scripts appearing in a Devanagari/Telugu book are OCR
+# garbage (or a misread glyph), never book text.
+_OTHER_INDIC_RANGES = (
+    (0x0980, 0x09FF), (0x0A00, 0x0A7F), (0x0A80, 0x0AFF),
+    (0x0B00, 0x0B7F), (0x0B80, 0x0BFF), (0x0C80, 0x0CFF),
+    (0x0D00, 0x0D7F))
+
+
+def _expected_script(source_language: str) -> str | None:
+    language = (source_language or "").strip().lower()
+    if language in {"telugu", "telugu-text", "te"}:
+        return "telugu"
+    if language in {"sanskrit", "hindi", "sa", "hi"}:
+        return "devanagari"
+    return None  # english / unknown: generic checks only
+
+
+def _ocr_line_suspicious(line: str, source_language: str,
+                         edge: bool = False) -> bool:
+    """True if this OCR line looks damaged enough to send to the LLM.
+
+    ``edge`` marks the first/last non-empty line of the page, where
+    running headers, footers and printed page numbers live.
+    """
+    text = line.strip()
+    if not text:
+        return False
+    # Garbage glyphs anywhere: replacement char, private use (font
+    # glyphs OCR could not map), controls, zero-width joiners that
+    # scanned OCR only emits around broken conjuncts.
+    for char in text:
+        code = ord(char)
+        if (char == "\ufffd" or 0xE000 <= code <= 0xF8FF
+                or code in (0x200C, 0x200D)
+                or unicodedata.category(char) == "Cc"):
+            return True
+    # Repeated characters / tokens / punctuation: OCR stutter.
+    if re.search(r"(.)\1{3,}", text):
+        return True
+    tokens = text.split()
+    if any(tokens[i] == tokens[i + 1] == tokens[i + 2]
+           for i in range(len(tokens) - 2)):
+        return True
+    # Very short fragments and bare numbers: page-number, header or
+    # broken-line candidates. (Speaker headings land here too; they
+    # are one short line in the prompt, cheap insurance.)
+    if len(text) <= 8:
+        return True
+    if re.fullmatch(r"[०-९౦-౯0-9\s।॥|.,:;()\-–—]+", text):
+        return True
+    if edge and len(text) <= 40 and re.search(r"[०-९౦-౯0-9]", text):
+        return True  # header/footer carrying a page number
+    # Symbol-heavy lines are scan noise, not text.
+    symbols = sum(1 for char in text
+                  if not char.isalnum() and not char.isspace()
+                  and unicodedata.category(char)[0] not in "LM")
+    if symbols > max(4, len(text) * 0.3):
+        return True
+    # Over-long unspaced tokens: words merged by OCR.
+    if any(len(token) > 28 for token in tokens):
+        return True
+    # Isolated combining marks: a matra/virama separated from its
+    # consonant by a space or punctuation is a broken conjunct.
+    if any(unicodedata.category(token[0]).startswith("M")
+           for token in tokens if token):
+        return True
+
+    script = _expected_script(source_language)
+    if script is None:
+        # English/unknown: non-ASCII letters or digit-letter mixes
+        # are the generic damage signals.
+        if any(ord(char) > 127 and char.isalpha() for char in text):
+            return True
+        return any(re.search(r"[A-Za-z][0-9]|[0-9][A-Za-z]", token)
+                   for token in tokens)
+
+    sets = _SCRIPT_SETS[script]
+    low, high = sets["range"]
+    other = _SCRIPT_SETS[
+        "telugu" if script == "devanagari" else "devanagari"]
+    in_script = sum(1 for char in text if low <= ord(char) <= high)
+    if in_script == 0:
+        return True  # no book-script text at all on this line
+    # Mixed scripts: Latin or the other Indic script inside book
+    # text, or any other Indic script glyph.
+    if len(re.findall(r"[A-Za-z]", text)) >= 2:
+        return True
+    olow, ohigh = other["range"]
+    if sum(1 for char in text if olow <= ord(char) <= ohigh) >= 2:
+        return True
+    if any(lo <= ord(char) <= hi for char in text
+           for lo, hi in _OTHER_INDIC_RANGES):
+        return True
+    # Impossible Indic sequences.
+    codes = [ord(char) for char in text]
+    for prev, code in zip(codes, codes[1:]):
+        if code == sets["virama"] and (
+                prev in sets["vowels"] or prev in sets["matras"]
+                or prev in sets["signs"] or prev == sets["virama"]):
+            return True  # halant after vowel/matra/sign/halant
+        if code in sets["matras"] and (
+                prev in sets["vowels"] or prev in sets["matras"]
+                or prev == sets["virama"]):
+            return True  # matra after independent vowel/matra/halant
+        if code in sets["signs"] and prev == sets["virama"]:
+            return True
+    # Broken conjunct split by a space: a lone consonant+virama
+    # token, or a token ending in virama followed by a one-letter
+    # token, is a conjunct OCR tore apart.
+    for index, token in enumerate(tokens):
+        core = token.strip("।॥|.,;:!?()[]{}\"'")
+        if len(core) == 2 and ord(core[1]) == sets["virama"]:
+            return True
+        if (core and ord(core[-1]) == sets["virama"]
+                and index + 1 < len(tokens)
+                and len(tokens[index + 1].strip(
+                    "।॥|.,;:!?()[]{}\"'")) == 1):
+            return True
+    return False
+
+
+def _suspicious_ocr_line_numbers(lines: list[str],
+                                 source_language: str) -> list[int]:
+    """1-based numbers of lines to send to the correction LLM."""
+    nonempty = [i for i, line in enumerate(lines) if line.strip()]
+    edges = {nonempty[0], nonempty[-1]} if nonempty else set()
+    numbers = []
+    for index, line in enumerate(lines):
+        duplicate = (index > 0 and line.strip()
+                     and line.strip() == lines[index - 1].strip())
+        if duplicate or _ocr_line_suspicious(
+                line, source_language, edge=index in edges):
+            numbers.append(index + 1)
+    return numbers
 
 
 def _apply_correction_edits_with_stats(
-        raw_text: str, data) -> tuple[str, int, int, int]:
+        raw_text: str, data,
+        allowed_lines: set[int] | None = None) -> tuple[str, int, int, int]:
     """Apply validated compact OCR token edits to raw OCR.
 
     Edit shape: [line_number, original, corrected], where original is
@@ -133,13 +321,17 @@ def _apply_correction_edits_with_stats(
     lines = raw_text.split("\n")
     applied = invalid = last_line = 0
     seen: set[tuple] = set()
-    for edit in data["edits"]:
+    for edit in data["edits"][:_OCR_EDIT_MAX_EDITS]:
         if not isinstance(edit, (list, tuple)) or len(edit) not in (2, 3):
             invalid += 1
             continue
         line_no = edit[0]
         if (not isinstance(line_no, int) or isinstance(line_no, bool)
-                or line_no < 1 or line_no > len(lines)):
+                or line_no < 1 or line_no > len(lines)
+                or (allowed_lines is not None
+                    and line_no not in allowed_lines)):
+            # Edits to lines never sent (clean lines) are invalid:
+            # the model cannot have seen them.
             invalid += 1
             continue
         key = tuple(edit)
@@ -214,7 +406,7 @@ def _parse_correction_response(response: str) -> tuple[object, bool]:
 
     A reply cut off at the token cap still contains complete edits
     that parse_json_response salvages; the caller applies those and
-    retries only the remaining tail lines.
+    accepts the page (no tail retry).
     """
     text = (response or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text,
@@ -250,47 +442,86 @@ def _correct_split_halves(llm, lines, log, source_language,
 def _correct_compact_lines(llm, lines, log, source_language,
                            temperature, repeat_penalty,
                            depth: int = 0,
-                           retry_feedback: str = "") -> str:
-    """One compact token-edit correction call over numbered lines.
+                           retry_feedback: str = "",
+                           use_schema: bool = True) -> str:
+    """Bounded compact token-edit correction: at most one call.
 
-    Malformed or truncated replies retry compact on split/tail lines;
-    there is no full-page rewrite fallback (that was the 4-5 minute
-    path). A chunk that stays unusable falls back to its raw OCR via
-    _OcrFallbackError so the page is flagged and the book continues.
-    Context stays 8192, uniform with every other call on the same
-    model, so Ollama never reloads between correction/generation.
+    Only deterministically suspicious lines are sent (build .6
+    prefilter); clean lines are copied byte-identical, and a page
+    with no suspicious lines makes no LLM call at all. Sent lines
+    keep their original page line numbers, and edits naming any
+    other line are invalid. Truncated replies salvage their complete valid edits and are
+    accepted; invalid edits are skipped and accepted. Neither
+    triggers a tail/split retry (build .4 did, and the extra calls
+    each re-paid prompt evaluation, negating the speedup). Split
+    retry happens only for malformed JSON with zero salvageable
+    edits; repeat-limit recovery is the wrapper's job. There is no
+    full-page rewrite fallback. A chunk that stays unusable falls
+    back to its raw OCR via _OcrFallbackError so the page is flagged
+    and the book continues. Context stays 8192, uniform with every
+    other call on the same model, so Ollama never reloads between
+    correction/generation. Temperature is forced to 0: correction
+    is deterministic proofreading, and sampling only produced
+    invalid/runaway edit lists.
     """
     raw_text = "\n".join(lines)
+    suspicious = _suspicious_ocr_line_numbers(lines, source_language)
+    if not suspicious:
+        if log:
+            log("  OCR correction skipped: no suspicious lines "
+                f"({len(lines)} clean line(s) copied unchanged, "
+                "no LLM call)")
+        return raw_text
     numbered = "\n".join(
-        f"{index}|{line}" for index, line in enumerate(lines, 1))
+        f"{number}|{lines[number - 1]}" for number in suspicious)
     system, prompt = prompts.ocr_correction_edits(
         numbered, source_language, retry_feedback=retry_feedback)
     try:
         response = generate_local(
             llm, system, prompt,
             json_mode=True,
-            temperature=temperature, repeat_penalty=repeat_penalty,
+            json_schema=_OCR_EDIT_SCHEMA if use_schema else None,
+            temperature=0.0, repeat_penalty=repeat_penalty,
             max_tokens=_OCR_EDIT_MAX_TOKENS,
             context_tokens=8192,
         )
         stats = getattr(llm, "last_stats", None) or {}
         data, incomplete = _parse_correction_response(response)
-        corrected, applied, invalid, last_line = \
-            _apply_correction_edits_with_stats(raw_text, data)
+        corrected, applied, invalid, _last_line = \
+            _apply_correction_edits_with_stats(
+                raw_text, data, allowed_lines=set(suspicious))
     except (LLMUnavailableError, LLMRepeatLimitError):
         # Infrastructure failure / repetition abort is not malformed
         # content; the wrapper retries this page split with safer
         # settings. Never make another doomed call here.
         raise
+    except LLMError:
+        # e.g. an older Ollama rejecting the structured-output
+        # schema: one bounded retry in plain JSON mode, never a
+        # split-retry cascade repeating the same rejection.
+        if use_schema:
+            if log:
+                log("  OCR correction schema rejected; retrying once "
+                    "in plain JSON mode")
+            return _correct_compact_lines(
+                llm, lines, log, source_language, temperature,
+                repeat_penalty, depth, retry_feedback,
+                use_schema=False)
+        raise _OcrFallbackError(
+            raw_text, "compact OCR correction LLM error; raw OCR "
+            "used for these lines")
     except Exception as exc:
-        if len(lines) > 6 and depth < 2:
+        # Malformed JSON with zero salvageable edits (parse raised)
+        # or a reply with no edits list: the only content failure
+        # that still earns a split retry, and only once deep.
+        if len(lines) > 6 and depth < 1:
             if log:
                 log(f"  OCR compact-edit reply unusable ({exc}); "
                     "retrying compact on split lines")
             return _correct_split_halves(
                 llm, lines, log, source_language, temperature,
                 repeat_penalty, depth)
-        if depth == 0 and not retry_feedback:
+        if depth == 0 and not retry_feedback and len(lines) <= 6:
             return _correct_compact_lines(
                 llm, lines, log, source_language, temperature,
                 repeat_penalty, depth + 1,
@@ -310,52 +541,22 @@ def _correct_compact_lines(llm, lines, log, source_language,
         or int(stats.get("output_tokens") or 0) >= _OCR_EDIT_MAX_TOKENS)
     if log:
         note = f", {invalid} invalid skipped" if invalid else ""
-        note += ", reply truncated" if truncated else ""
-        log(f"  OCR correction compact edits: {applied} applied{note}")
-    if truncated and depth < 4:
-        corrected_lines = corrected.split("\n")
-        if last_line == 0:
-            if len(lines) > 4:
-                if log:
-                    log("  OCR correction truncated with no complete "
-                        "edits; retrying compact on split lines")
-                return _correct_split_halves(
-                    llm, lines, log, source_language, temperature,
-                    repeat_penalty, depth)
-        else:
-            # Salvaged edits are kept; only the last edited line
-            # onward is rechecked, since truncation may have cut
-            # further edits for that line and later lines.
-            if log:
-                log(f"  OCR correction truncated after line "
-                    f"{last_line}; salvaged edits kept, retrying "
-                    "remaining lines compactly")
-            head = corrected_lines[:last_line - 1]
-            try:
-                tail = _correct_compact_lines(
-                    llm, corrected_lines[last_line - 1:], log,
-                    source_language, temperature, repeat_penalty,
-                    depth + 1)
-            except _OcrFallbackError as exc:
-                raise _OcrFallbackError(
-                    "\n".join(head + exc.text.split("\n")),
-                    exc.detail) from exc
-            return "\n".join(head + tail.split("\n"))
-    if ((invalid >= 4 and invalid > applied // 2)
-            or applied + invalid > 50) and len(lines) > 6 and depth < 2:
-        if log:
-            log("  OCR correction returned too many/invalid edits; "
-                "retrying compact on split lines")
-        return _correct_split_halves(
-            llm, lines, log, source_language, temperature,
-            repeat_penalty, depth)
+        if truncated:
+            note += ", reply truncated, salvaged edits accepted"
+        elif invalid:
+            note += ", accepted"
+        log(f"  OCR correction compact edits: {applied} applied{note} "
+            f"({len(suspicious)}/{len(lines)} suspicious line(s) sent)")
+    # Accept as-is: no tail retry for truncation, no split retry for
+    # invalid/too-many edits. Uncorrected remainder keeps raw OCR,
+    # which verse-level correction later rechecks anyway.
     return corrected
 
 
 def _correct_ocr_page_once(llm, raw_text: str, max_chars: int = 6000,
                            log: Callable[[str], None] | None = None,
                            source_language: str = "sanskrit",
-                           temperature: float = 0.1,
+                           temperature: float = 0.0,
                            repeat_penalty: float | None = None) -> str:
     """Correct one page with compact token edits.
 
@@ -422,7 +623,7 @@ def correct_ocr_page_with_status(
         llm, raw_text: str, max_chars: int = 6000,
         log: Callable[[str], None] | None = None,
         source_language: str = "sanskrit",
-        temperature: float = 0.1,
+        temperature: float = 0.0,
         repeat_penalty: float | None = None) -> tuple[str, str | None]:
     """Correct one page; repeat-limit never stops the book.
 
@@ -477,18 +678,57 @@ def correct_ocr_page(llm, raw_text: str, max_chars: int = 6000,
     return text
 
 
-def _apply_verse_token_edits(text: str, data) -> str:
+# Verse correction bound (build .7): Sarat's 4137-verse book was at
+# 982/4081 verse corrections in 155m (~9/min aggregate, ~5.7h left)
+# because EVERY verse got up to two passes capped at 700 tokens.
+# Same lesson as page correction .6: clean verses make no call, and
+# suspicious verses get one bounded call (120 tokens / 10 edits).
+_VERSE_EDIT_MAX_TOKENS = 120
+_VERSE_EDIT_MAX_EDITS = 10
+_VERSE_EDIT_SCHEMA = {
+    "type": "object",
+    "properties": {"edits": {
+        "type": "array", "maxItems": _VERSE_EDIT_MAX_EDITS,
+        "items": {"type": "array", "minItems": 2, "maxItems": 2,
+                  "items": {"type": "string"}}}},
+    "required": ["edits"],
+}
+
+
+def _verse_suspicious(text: str, source_language: str = "sanskrit") -> bool:
+    """True if a verse looks OCR-damaged enough to send to the LLM.
+
+    Reuses the page-correction line detector (build .6) per verse
+    line, without the page-edge header rule (verse numbers are part
+    of the verse). Conservative: uncertain -> suspicious. It can
+    only miss a wrong-but-well-formed letter on a clean-looking
+    verse; page correction already had its pass at those lines.
+    """
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return False
+    for index, line in enumerate(lines):
+        if index and line.strip() == lines[index - 1].strip():
+            return True  # duplicated line: OCR stutter
+        if _ocr_line_suspicious(line, source_language, edge=False):
+            return True
+    return False
+
+
+def _apply_verse_token_edits_with_stats(text: str, data) -> tuple[str, int]:
     """Apply only validated [original, corrected] token edits.
 
     Full-verse rewrites caused regressions in clean words between runs.
     Edit-only correction makes unchanged tokens byte-identical by
     construction; hallucinated originals and implausible replacements are
-    ignored rather than copied into the book.
+    ignored rather than copied into the book. At most 10 edits apply.
+    Returns (text, applied_count).
     """
     if not isinstance(data, dict) or not isinstance(data.get("edits"), list):
         raise ValueError("verse correction JSON has no edits list")
     tokens = prompts.source_tokens(text)
-    max_edits = max(2, math.ceil(len(tokens) * 0.35))
+    max_edits = min(_VERSE_EDIT_MAX_EDITS,
+                    max(2, math.ceil(len(tokens) * 0.35)))
     current = text
     applied = 0
     for edit in data["edits"]:
@@ -512,43 +752,68 @@ def _apply_verse_token_edits(text: str, data) -> str:
             rf"(?![\u0900-\u097f])")
         current, count = pattern.subn(corrected, current, count=1)
         applied += count
-    return current
+    return current, applied
 
 
-def correct_verse_text(llm, text: str, context: str = "") -> str:
-    """Verse-level OCR correction: two edit-only proofread passes."""
+def _apply_verse_token_edits(text: str, data) -> str:
+    return _apply_verse_token_edits_with_stats(text, data)[0]
+
+
+def correct_verse_text(llm, text: str, context: str = "",
+                       log: Callable[[str], None] | None = None,
+                       source_language: str = "sanskrit") -> str:
+    """Verse-level OCR correction, bounded (build .7).
+
+    Clean verses (no suspicious line) make NO LLM call and are
+    returned byte-identical. Suspicious verses get ONE pass capped
+    at 120 output tokens / 10 edits with a JSON schema; truncated
+    replies salvage their complete edits (parse_json_response) and
+    are accepted. A second pass runs only if the first applied
+    edits AND the verse still looks suspicious. Repeat-limit gets
+    one safer retry; schema rejection one plain-JSON retry; other
+    failures keep the page-corrected text.
+    """
+    if not _verse_suspicious(text, source_language):
+        if log:
+            log("  verse correction skipped: no suspicious lines "
+                "(clean verse copied unchanged, no LLM call)")
+        return text
     current = text
-    for _ in range(2):
+    for _pass in range(2):
         system, prompt = prompts.verse_correction(current, context)
+
+        def _call(repeat_penalty=None, use_schema=True):
+            return generate_local(
+                llm, system, prompt, json_mode=True,
+                json_schema=_VERSE_EDIT_SCHEMA if use_schema else None,
+                temperature=0.0, repeat_penalty=repeat_penalty,
+                max_tokens=_VERSE_EDIT_MAX_TOKENS,
+                context_tokens=8192)
+
         try:
-            response = generate_local(
-                llm, system, prompt, json_mode=True, temperature=0.0,
-                max_tokens=min(700, max(200, len(text))),
-                context_tokens=8192,
-            )
-            corrected = _apply_verse_token_edits(
+            try:
+                response = _call()
+            except LLMRepeatLimitError:
+                response = _call(repeat_penalty=1.3)
+            except LLMUnavailableError:
+                raise
+            except LLMError:
+                # e.g. older Ollama rejecting structured output:
+                # one bounded retry in plain JSON mode. (Unavailable
+                # and repeat-limit are LLMError subclasses handled
+                # above / re-raised below, never swallowed here.)
+                response = _call(use_schema=False)
+            corrected, applied = _apply_verse_token_edits_with_stats(
                 current, parse_json_response(response))
         except LLMUnavailableError:
             raise
-        except LLMRepeatLimitError:
-            # One safer retry (repeat penalty); then keep page text.
-            try:
-                response = generate_local(
-                    llm, system, prompt, json_mode=True, temperature=0.0,
-                    repeat_penalty=1.3,
-                    max_tokens=min(700, max(200, len(text))),
-                    context_tokens=8192)
-                corrected = _apply_verse_token_edits(
-                    current, parse_json_response(response))
-            except LLMUnavailableError:
-                raise
-            except Exception:
-                break
         except Exception:
             break  # keep the safer page-corrected text
-        if corrected == current:
+        if not applied or corrected == current:
             break
         current = corrected
+        if not _verse_suspicious(current, source_language):
+            break  # second pass only if still suspicious
     return current
 
 

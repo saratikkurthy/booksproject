@@ -108,10 +108,13 @@ longer-summary layering and clickable TOC.
 No required stage is removed. The pack reduces tokens generated:
 
 - OCR correction returns only compact token edits
-  [line, original, corrected] as JSON, capped at 400 output tokens;
-  unchanged text is copied locally byte-identically. Truncated
-  replies salvage complete edits and retry only the remaining lines;
-  malformed replies retry compact on split lines. There is no
+  [line, original, corrected] as JSON, capped at 300 output tokens
+  / 30 edits, temperature 0, JSON-schema structured output;
+  unchanged text is copied locally byte-identically. Bounded: one
+  call per page normally -- truncated replies salvage complete
+  edits and are accepted, invalid edits are skipped and accepted,
+  neither retries; split retry only for malformed JSON with zero
+  salvage or repeat-limit recovery. There is no
   full-page rewrite fallback. Existing deletion/unreadable
   guardrails apply, and the prompt version/fingerprint is unchanged
   so completed correction checkpoints are reused on Resume.

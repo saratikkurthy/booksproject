@@ -477,7 +477,7 @@ use the download links in the UI for PDF/Word/report/text files.
   filled from another edition.
 - Speed on M2 Max with a dense 32B Q4 model is dominated by LLM output
   tokens. Prompt version 5 (Muse-style book) keeps every required stage but
-  asks OCR correction for compact token edits only ([line, original, corrected], capped at 400 output tokens; truncated replies salvage complete edits and retry the remaining lines, never a full-page rewrite), uses compact pratipadartha
+  prefilters OCR lines deterministically and sends only suspicious lines (broken conjuncts, isolated matras, garbage/mixed-script glyphs, repeats, fragments, page-number candidates) for compact token edits only ([line, original, corrected], capped at 120 output tokens / 10 edits, temperature 0, JSON-schema structured output; clean pages make no LLM call, at most one call per page, truncated/invalid replies salvage and are accepted with no retry, never a full-page rewrite), uses compact pratipadartha
   JSON pairs in small (~140-char) chunks — a chunk whose reply hits the token cap is split and redone so no tail words are dropped — avoids repeating verses in two scripts, uses one uniform 8192-token context (alternating context sizes makes Ollama reload the model), targets vivaranam at ~18% longer than tatparyam, and reuses
   identical corrected pages/segments within a run. Logs report output
   tokens and tokens/sec for correction and verse generation when Ollama
