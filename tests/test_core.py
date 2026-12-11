@@ -639,14 +639,16 @@ class GenerationTests(unittest.TestCase):
 
         raw = "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n" * 10
         self.assertEqual(correct_ocr_page(MarkerLLM(), raw), raw)
-    def test_correction_edits_only_changed_lines(self):
+    def test_correction_edits_only_changed_tokens(self):
         class EditLLM:
             def generate(self, system, prompt, json_mode=False,
                          temperature=0.2, max_tokens=None,
                          context_tokens=None):
                 self.context_tokens = context_tokens
+                self.max_tokens = max_tokens
+                self.prompt = prompt
                 return json.dumps(
-                    {"edits": [[2, "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ १ ॥"]]},
+                    {"edits": [[2, "सञजय", "सञ्जय"]]},
                     ensure_ascii=False)
 
         raw = ("धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
@@ -654,24 +656,29 @@ class GenerationTests(unittest.TestCase):
         llm = EditLLM()
         corrected = correct_ocr_page(llm, raw)
         self.assertIn("सञ्जय", corrected)
-        self.assertTrue(corrected.startswith("धर्मक्षेत्रे"))
+        # Unchanged line byte-identical; compact cap, uniform context.
+        self.assertEqual(corrected.split("\n")[0], raw.split("\n")[0])
         self.assertEqual(llm.context_tokens, 8192)
+        self.assertEqual(llm.max_tokens, 400)
+        self.assertIn("Never return a complete line", llm.prompt)
 
-    def test_dense_page_uses_full_correction_not_line_edits(self):
+    def test_dense_page_uses_compact_token_edits(self):
         class DenseLLM:
             def generate(self, system, prompt, json_mode=False,
                          temperature=0.2, max_tokens=None,
                          context_tokens=None):
                 self.json_mode = json_mode
-                return "धर्मक्षेत्रे कुरुक्षेत्रे ।\n" * 200
+                self.max_tokens = max_tokens
+                return json.dumps({"edits": []})
 
         raw = "धर्मक्षेत्रे कुरुक्षेत्रे ।\n" * 200
         llm = DenseLLM()
         self.assertEqual(correct_ocr_page(llm, raw), raw)
-        self.assertFalse(llm.json_mode)
+        self.assertTrue(llm.json_mode)
+        self.assertEqual(llm.max_tokens, 400)
 
-    def test_invalid_correction_edits_fall_back_to_full_page(self):
-        class FallbackLLM:
+    def test_invalid_correction_edit_ignored_no_full_page_fallback(self):
+        class InvalidLLM:
             def __init__(self):
                 self.calls = 0
 
@@ -679,16 +686,16 @@ class GenerationTests(unittest.TestCase):
                          temperature=0.2, max_tokens=None,
                          context_tokens=None):
                 self.calls += 1
-                if json_mode:
-                    return '{"edits": [[99, "धर्मः"]]}'
-                return "धर्मक्षेत्रे कुरुक्षेत्रे ।"
+                self.json_mode = json_mode
+                return '{"edits": [[99, "धर्मः", "धर्मम्"]]}'
 
-        llm = FallbackLLM()
+        llm = InvalidLLM()
         self.assertEqual(
             correct_ocr_page(llm, "धर्मक्षेत्रे कुरुक्षेत्रे ।"),
             "धर्मक्षेत्रे कुरुक्षेत्रे ।",
         )
-        self.assertEqual(llm.calls, 2)
+        self.assertEqual(llm.calls, 1)  # no full-page rewrite call
+        self.assertTrue(llm.json_mode)
     def test_llm_unavailable_is_not_retried_as_malformed_content(self):
         class UnavailableLLM:
             def __init__(self):

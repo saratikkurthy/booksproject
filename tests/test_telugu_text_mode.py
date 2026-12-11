@@ -118,7 +118,9 @@ class FakeLLM:
         self.prompts.append(prompt)
         if self.fail:
             raise RuntimeError("model exploded")
-        return PAGE1.replace("మొదటి పేరా", "సరిచేసిన పేరా")
+        return json.dumps(
+            {"edits": [[3, "మొదటి పేరా", "సరిచేసిన పేరా"]]},
+            ensure_ascii=False)
 
 
 def run_telugu_text(tmp, ocr_texts, correction=False, llm=None,

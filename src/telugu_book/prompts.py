@@ -83,33 +83,51 @@ BHAVAM_RULES = """detailed inner meaning/description in Telugu, aim
 
 
 def ocr_correction_edits(numbered_lines: str,
-                         source_language: str = "sanskrit") -> tuple[str, str]:
-    """Ask for line edits only, so unchanged OCR is not regenerated."""
+                         source_language: str = "sanskrit",
+                         retry_feedback: str = "") -> tuple[str, str]:
+    """Ask for compact token edits only.
+
+    The previous format returned the complete corrected line for every
+    changed line; on Sarat's 713-page book the model changed nearly
+    every line, so each page cost ~1000 output tokens (4-5 minutes)
+    for text almost identical to the raw OCR. Token edits
+    [line, original, corrected] keep the reply to the few words that
+    actually change, and unchanged text stays byte-identical locally.
+    """
     language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
     return _system_for(source_language), f"""Correct OCR errors in these numbered {language} lines.
 
-Rules:
-- Fix broken conjuncts, wrong characters and obvious OCR mistakes only.
-- Return ONLY JSON: {{"edits": [[line_number, "complete corrected line"]]}}
-- Include only changed lines; omit unchanged lines.
-- Do not translate, summarise, shorten, add, remove, merge, split or
-  reorder lines. Preserve punctuation, numbers and headings.
-- Keep imperfect text as-is rather than deleting it. Use exactly
-  [verse text not readable in source] ONLY for a line with no readable
-  words at all.
-- Preserve a doubtful printed reading exactly; do not silently emend it.
-- Remove running headers, footers and printed page numbers only,
-  unless the text is Telugu scanned-book text, where headings and
-  printed page numbers are part of the book and must be kept.
-- If nothing needs correction, return {{"edits": []}}.
+Return ONLY compact JSON token edits:
+{{"edits": [[line_number, "original", "corrected"]]}}
 
+Rules:
+- Include ONLY a token or short phrase that must change. "original"
+  must be copied exactly as a substring of that numbered line;
+  "corrected" is its replacement. Never return a complete line and
+  never repeat unchanged words: unchanged text is copied locally.
+- Fix broken conjuncts, wrong characters and obvious OCR mistakes
+  only. Do not edit a readable word, punctuation or spacing merely
+  to restyle it, and do not translate, summarise, shorten, merge,
+  split or reorder lines. Preserve numbers and headings.
+- To join or split words, make the short phrase the "original"
+  (for example ["शौन काद्या", "शौनकाद्या"] as one edit on its line).
+- Keep imperfect text as-is rather than deleting it. Preserve a
+  doubtful printed reading exactly; do not silently emend it.
+- Running header, footer or printed page-number line only: return
+  [line_number, "", ""] to delete that line, unless the text is
+  Telugu scanned-book text, where headings and printed page numbers
+  are part of the book and must be kept.
+- A line with no readable words at all: return
+  [line_number, "", "[verse text not readable in source]"].
+- If nothing needs correction, return {{"edits": []}}.
+{retry_feedback}
 Lines:
 {numbered_lines}"""
 
 
 def ocr_correction(raw_page_text: str,
                    source_language: str = "sanskrit") -> tuple[str, str]:
-    """Full-page correction fallback if line-edit JSON is unusable."""
+    """Full-page correction prompt (legacy; compact token edits are the live path)."""
     language = _LANGUAGE_NAMES.get(source_language, "Devanagari")
     return _system_for(source_language), f"""Correct OCR errors in this {language} page text.
 

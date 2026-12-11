@@ -107,11 +107,14 @@ longer-summary layering and clickable TOC.
 
 No required stage is removed. The pack reduces tokens generated:
 
-- OCR correction returns only changed numbered lines as JSON edits
-  on non-dense pages; dense pages (>3000 OCR chars) use full-page
-  correction because line edits tend to hit the token cap;
-  unchanged lines are copied locally. Invalid edits fall back once to
-  full-page correction, and existing deletion/unreadable guardrails apply.
+- OCR correction returns only compact token edits
+  [line, original, corrected] as JSON, capped at 400 output tokens;
+  unchanged text is copied locally byte-identically. Truncated
+  replies salvage complete edits and retry only the remaining lines;
+  malformed replies retry compact on split lines. There is no
+  full-page rewrite fallback. Existing deletion/unreadable
+  guardrails apply, and the prompt version/fingerprint is unchanged
+  so completed correction checkpoints are reused on Resume.
 - Pratipadartha returns compact `[word, meaning]` JSON pairs instead of
   repeating object keys for every word, in small (~140-char) chunks.
   A chunk whose reply hits the 900-token cap or arrives as truncated

@@ -97,8 +97,12 @@ def parse_json_response(text: str):
             except json.JSONDecodeError:
                 continue
     decoder = json.JSONDecoder()
-    # Salvage complete indexed pratipadartha triples from truncated JSON:
-    # {"w": [[token_number, "word", "meaning"], ...]}
+    # Salvage complete indexed triples from truncated JSON. These are
+    # either pratipadartha entries {"w": [[token_number, "word",
+    # "meaning"], ...]} or compact OCR token edits {"edits":
+    # [[line_number, "original", "corrected"], ...]} -- the latter may
+    # legitimately contain an empty string (delete line/token), so the
+    # "edits" key decides the shape and empties are kept there.
     triples = []
     for match in re.finditer(r"\[\s*\d+\s*,", cleaned):
         try:
@@ -107,10 +111,14 @@ def parse_json_response(text: str):
             continue
         if (isinstance(obj, list) and len(obj) == 3
                 and isinstance(obj[0], int)
-                and all(isinstance(x, str) and x.strip() for x in obj[1:])):
+                and all(isinstance(x, str) for x in obj[1:])):
             triples.append(obj)
     if triples:
-        return {"w": triples}
+        if '"edits"' in cleaned:
+            return {"edits": triples}
+        triples = [t for t in triples if t[1].strip() and t[2].strip()]
+        if triples:
+            return {"w": triples}
     # Salvage complete compact pairs from truncated JSON. In a verse
     # correction reply these are token edits; otherwise legacy
     # pratipadartha pairs.

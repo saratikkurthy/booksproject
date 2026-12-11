@@ -7,8 +7,10 @@ multi-call fallback. Quality review runs only for mechanically flagged
 verses unless full review is chosen. The multi-call path remains for
 fallback, partial checkpoints, and explicit generation_mode="multi".
 
-Muse-style notes (prompt version 5): OCR correction asks only for changed
-lines, pratipadartha uses compact JSON pairs, prompts avoid repeating a
+Muse-style notes (prompt version 5): OCR correction asks only for compact
+token edits [line, original, corrected] capped at 400 output tokens
+(complete-line replies cost ~1000 tokens/page on the 713-page book for
+near-identical text), pratipadartha uses compact JSON pairs, prompts avoid repeating a
 verse in two scripts, one uniform context size is used for every call,
 and vivaranam targets ~18% longer than tatparyam before the prompt aim.
 All required stages/fields remain. Pratipadartha chunks are kept small
@@ -95,32 +97,259 @@ def _correction_guardrail(raw_text: str, corrected: str,
     return corrected
 
 
-def _apply_correction_edits(raw_text: str, data) -> str:
-    """Apply validated [line_number, corrected_line] edits to raw OCR."""
+class _OcrFallbackError(Exception):
+    """Corrected text where some chunk(s) fell back to raw OCR."""
+    def __init__(self, text: str, detail: str):
+        super().__init__(detail)
+        self.text = text
+        self.detail = detail
+
+
+# Compact token edits normally need far fewer output tokens than the
+# ~1000-token complete-line replies seen on Sarat's 713-page book.
+# The cap bounds a runaway reply; complete edits are salvaged and the
+# uncorrected tail is retried instead of rewriting the whole page.
+_OCR_EDIT_MAX_TOKENS = 400
+
+
+def _apply_correction_edits_with_stats(
+        raw_text: str, data) -> tuple[str, int, int, int]:
+    """Apply validated compact OCR token edits to raw OCR.
+
+    Edit shape: [line_number, original, corrected], where original is
+    an exact substring of that line. [line, "", ""] deletes a header/
+    footer/page-number line and [line, "", UNREADABLE] marks a line
+    with no readable words. Legacy [line, corrected_line] edits are
+    still accepted if a model returns them. Unchanged lines -- and
+    unchanged parts of changed lines -- stay byte-identical because
+    they are copied locally, never regenerated.
+
+    Returns (text, applied, invalid, last_edited_line). Invalid edits
+    (hallucinated originals, implausible replacements, complete-line
+    rewrites) are counted and skipped, never applied.
+    """
     if not isinstance(data, dict) or not isinstance(data.get("edits"), list):
         raise ValueError("OCR correction JSON has no edits list")
     lines = raw_text.split("\n")
-    seen: set[int] = set()
+    applied = invalid = last_line = 0
+    seen: set[tuple] = set()
     for edit in data["edits"]:
-        if not isinstance(edit, list) or len(edit) != 2:
-            raise ValueError(f"invalid OCR edit: {edit!r}")
-        line_no, corrected = edit
-        if not isinstance(line_no, int) or isinstance(line_no, bool):
-            raise ValueError(f"invalid OCR edit line number: {line_no!r}")
-        if line_no < 1 or line_no > len(lines) or line_no in seen:
-            raise ValueError(f"OCR edit line out of range/duplicate: {line_no}")
-        if not isinstance(corrected, str) or "\n" in corrected:
-            raise ValueError(f"invalid corrected OCR line: {corrected!r}")
-        original = lines[line_no - 1]
-        if original.strip() and not corrected.strip():
-            raise ValueError("OCR edit deletes a non-empty line")
-        # A corrected line should be recognisably the same line, not a
-        # hallucinated expansion.
-        if len(corrected) > max(len(original) * 3 + 50, len(original) + 200):
-            raise ValueError("OCR edit expands a line implausibly")
-        seen.add(line_no)
-        lines[line_no - 1] = corrected
-    return "\n".join(lines)
+        if not isinstance(edit, (list, tuple)) or len(edit) not in (2, 3):
+            invalid += 1
+            continue
+        line_no = edit[0]
+        if (not isinstance(line_no, int) or isinstance(line_no, bool)
+                or line_no < 1 or line_no > len(lines)):
+            invalid += 1
+            continue
+        key = tuple(edit)
+        if key in seen:
+            continue
+        seen.add(key)
+        original_line = lines[line_no - 1]
+        if len(edit) == 2:
+            # Legacy complete-line edit.
+            corrected = edit[1]
+            if (not isinstance(corrected, str) or "\n" in corrected
+                    or (original_line.strip() and not corrected.strip())
+                    or len(corrected) > max(len(original_line) * 3 + 50,
+                                            len(original_line) + 200)):
+                invalid += 1
+                continue
+            if corrected != original_line:
+                lines[line_no - 1] = corrected
+                applied += 1
+                last_line = max(last_line, line_no)
+            continue
+        original, corrected = edit[1], edit[2]
+        if (not isinstance(original, str)
+                or not isinstance(corrected, str)
+                or "\n" in original or "\n" in corrected):
+            invalid += 1
+            continue
+        if original == "":
+            if corrected == "":
+                if original_line.strip():
+                    lines[line_no - 1] = ""
+                    applied += 1
+                    last_line = max(last_line, line_no)
+                continue
+            if corrected == UNREADABLE:
+                if original_line.strip() != UNREADABLE:
+                    lines[line_no - 1] = UNREADABLE
+                    applied += 1
+                    last_line = max(last_line, line_no)
+                continue
+            invalid += 1
+            continue
+        if (original == corrected
+                or len(original) > 80 or len(corrected) > 100
+                or len(original.split()) > 6
+                or len(corrected.split()) > 8
+                or original not in original_line):
+            invalid += 1
+            continue
+        if corrected and len(original) > 2:
+            # A correction should recognisably be the same token/phrase,
+            # not a hallucinated replacement. Short tokens (punctuation,
+            # one wrong letter) are exempt: similarity is meaningless.
+            ratio = len(corrected) / len(original)
+            if not 0.3 <= ratio <= 2.2 or difflib.SequenceMatcher(
+                    None, original, corrected).ratio() < 0.35:
+                invalid += 1
+                continue
+        lines[line_no - 1] = original_line.replace(original, corrected, 1)
+        applied += 1
+        last_line = max(last_line, line_no)
+    return "\n".join(lines), applied, invalid, last_line
+
+
+def _apply_correction_edits(raw_text: str, data) -> str:
+    """Apply validated OCR edits to raw OCR (see stats variant)."""
+    return _apply_correction_edits_with_stats(raw_text, data)[0]
+
+
+def _parse_correction_response(response: str) -> tuple[object, bool]:
+    """Parse edit JSON; also report whether it looks truncated.
+
+    A reply cut off at the token cap still contains complete edits
+    that parse_json_response salvages; the caller applies those and
+    retries only the remaining tail lines.
+    """
+    text = (response or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text,
+                     flags=re.MULTILINE).strip()
+    try:
+        return json.loads(cleaned), False
+    except json.JSONDecodeError:
+        pass
+    data = parse_json_response(response)  # salvages complete edits
+    incomplete = not cleaned.endswith(("}", "]"))
+    return data, incomplete
+
+
+def _correct_split_halves(llm, lines, log, source_language,
+                          temperature, repeat_penalty, depth) -> str:
+    """Retry compact correction on each half; combine in order."""
+    mid = len(lines) // 2
+    parts, errors = [], []
+    for half in (lines[:mid], lines[mid:]):
+        try:
+            parts.append(_correct_compact_lines(
+                llm, half, log, source_language, temperature,
+                repeat_penalty, depth + 1))
+        except _OcrFallbackError as exc:
+            parts.append(exc.text)
+            errors.append(exc.detail)
+    text = "\n".join(parts)
+    if errors:
+        raise _OcrFallbackError(text, "; ".join(errors))
+    return text
+
+
+def _correct_compact_lines(llm, lines, log, source_language,
+                           temperature, repeat_penalty,
+                           depth: int = 0,
+                           retry_feedback: str = "") -> str:
+    """One compact token-edit correction call over numbered lines.
+
+    Malformed or truncated replies retry compact on split/tail lines;
+    there is no full-page rewrite fallback (that was the 4-5 minute
+    path). A chunk that stays unusable falls back to its raw OCR via
+    _OcrFallbackError so the page is flagged and the book continues.
+    Context stays 8192, uniform with every other call on the same
+    model, so Ollama never reloads between correction/generation.
+    """
+    raw_text = "\n".join(lines)
+    numbered = "\n".join(
+        f"{index}|{line}" for index, line in enumerate(lines, 1))
+    system, prompt = prompts.ocr_correction_edits(
+        numbered, source_language, retry_feedback=retry_feedback)
+    try:
+        response = generate_local(
+            llm, system, prompt,
+            json_mode=True,
+            temperature=temperature, repeat_penalty=repeat_penalty,
+            max_tokens=_OCR_EDIT_MAX_TOKENS,
+            context_tokens=8192,
+        )
+        stats = getattr(llm, "last_stats", None) or {}
+        data, incomplete = _parse_correction_response(response)
+        corrected, applied, invalid, last_line = \
+            _apply_correction_edits_with_stats(raw_text, data)
+    except (LLMUnavailableError, LLMRepeatLimitError):
+        # Infrastructure failure / repetition abort is not malformed
+        # content; the wrapper retries this page split with safer
+        # settings. Never make another doomed call here.
+        raise
+    except Exception as exc:
+        if len(lines) > 6 and depth < 2:
+            if log:
+                log(f"  OCR compact-edit reply unusable ({exc}); "
+                    "retrying compact on split lines")
+            return _correct_split_halves(
+                llm, lines, log, source_language, temperature,
+                repeat_penalty, depth)
+        if depth == 0 and not retry_feedback:
+            return _correct_compact_lines(
+                llm, lines, log, source_language, temperature,
+                repeat_penalty, depth + 1,
+                retry_feedback=(
+                    "\nYour previous reply was not valid compact JSON "
+                    "token edits. Return ONLY "
+                    '{"edits": [[line_number, "original", '
+                    '"corrected"]]} with original copied exactly '
+                    "from its line, or {\"edits\": []}.\n"))
+        raise _OcrFallbackError(
+            raw_text,
+            f"compact OCR correction unusable ({exc}); raw OCR used "
+            "for these lines") from exc
+    truncated = bool(
+        incomplete
+        or stats.get("done_reason") == "length"
+        or int(stats.get("output_tokens") or 0) >= _OCR_EDIT_MAX_TOKENS)
+    if log:
+        note = f", {invalid} invalid skipped" if invalid else ""
+        note += ", reply truncated" if truncated else ""
+        log(f"  OCR correction compact edits: {applied} applied{note}")
+    if truncated and depth < 4:
+        corrected_lines = corrected.split("\n")
+        if last_line == 0:
+            if len(lines) > 4:
+                if log:
+                    log("  OCR correction truncated with no complete "
+                        "edits; retrying compact on split lines")
+                return _correct_split_halves(
+                    llm, lines, log, source_language, temperature,
+                    repeat_penalty, depth)
+        else:
+            # Salvaged edits are kept; only the last edited line
+            # onward is rechecked, since truncation may have cut
+            # further edits for that line and later lines.
+            if log:
+                log(f"  OCR correction truncated after line "
+                    f"{last_line}; salvaged edits kept, retrying "
+                    "remaining lines compactly")
+            head = corrected_lines[:last_line - 1]
+            try:
+                tail = _correct_compact_lines(
+                    llm, corrected_lines[last_line - 1:], log,
+                    source_language, temperature, repeat_penalty,
+                    depth + 1)
+            except _OcrFallbackError as exc:
+                raise _OcrFallbackError(
+                    "\n".join(head + exc.text.split("\n")),
+                    exc.detail) from exc
+            return "\n".join(head + tail.split("\n"))
+    if ((invalid >= 4 and invalid > applied // 2)
+            or applied + invalid > 50) and len(lines) > 6 and depth < 2:
+        if log:
+            log("  OCR correction returned too many/invalid edits; "
+                "retrying compact on split lines")
+        return _correct_split_halves(
+            llm, lines, log, source_language, temperature,
+            repeat_penalty, depth)
+    return corrected
 
 
 def _correct_ocr_page_once(llm, raw_text: str, max_chars: int = 6000,
@@ -128,65 +357,18 @@ def _correct_ocr_page_once(llm, raw_text: str, max_chars: int = 6000,
                            source_language: str = "sanskrit",
                            temperature: float = 0.1,
                            repeat_penalty: float | None = None) -> str:
-    """Correct one page, chunking long pages at paragraph boundaries.
+    """Correct one page with compact token edits.
 
-    The model returns only changed lines; unchanged lines are copied
-    locally instead of being regenerated token by token. If the edit JSON
-    is unusable, fall back once to full-page correction. Guardrail: if the
-    model deletes most Devanagari or replaces it with unreadable markers,
-    keep the raw OCR instead.
+    Unchanged text is copied locally instead of being regenerated
+    token by token. Long pages chunk at line boundaries. Guardrail:
+    if correction deletes most source letters or invents unreadable
+    gaps, keep the raw OCR instead.
     """
     if len(raw_text) <= max_chars:
-        if len(raw_text) > 3000:
-            # Dense pages: the model tends to edit nearly every line, hit
-            # the edit-token cap, and leave later lines uncorrected. One
-            # full-page correction is more predictable for these pages.
-            if log:
-                log("  dense page: using full-page OCR correction")
-            system, prompt = prompts.ocr_correction(raw_text, source_language)
-            corrected = generate_local(
-                llm, system, prompt,
-                temperature=temperature, repeat_penalty=repeat_penalty,
-                max_tokens=3000,
-                context_tokens=8192,
-            )
-            return _correction_guardrail(raw_text, corrected, source_language)
-        numbered = "\n".join(
-            f"{index}|{line}"
-            for index, line in enumerate(raw_text.split("\n"), 1)
-        )
-        system, prompt = prompts.ocr_correction_edits(numbered, source_language)
-        try:
-            response = generate_local(
-                llm, system, prompt,
-                json_mode=True,
-                temperature=temperature, repeat_penalty=repeat_penalty,
-                # Changed lines only: normally far below a full-page rewrite.
-                max_tokens=min(1800, max(500, len(raw_text))),
-                context_tokens=8192,
-            )
-            corrected = _apply_correction_edits(
-                raw_text, parse_json_response(response))
-            return _correction_guardrail(raw_text, corrected, source_language)
-        except (LLMUnavailableError, LLMRepeatLimitError):
-            # Infrastructure failure / repetition abort is not malformed
-            # content: do not make another doomed fallback call here;
-            # the wrapper retries this page split with safer settings.
-            raise
-        except Exception as exc:
-            # One full-page fallback preserves the correction stage when a
-            # model cannot follow the compact edit format.
-            if log:
-                log(f"  OCR line-edit correction unusable ({exc}); "
-                    "falling back to full-page correction")
-            system, prompt = prompts.ocr_correction(raw_text, source_language)
-            corrected = generate_local(
-                llm, system, prompt,
-                temperature=temperature, repeat_penalty=repeat_penalty,
-                max_tokens=3000,
-                context_tokens=8192,
-            )
-            return _correction_guardrail(raw_text, corrected, source_language)
+        corrected = _correct_compact_lines(
+            llm, raw_text.split("\n"), log, source_language,
+            temperature, repeat_penalty)
+        return _correction_guardrail(raw_text, corrected, source_language)
     chunks, current = [], ""
     for para in raw_text.split("\n"):
         if len(current) + len(para) + 1 > max_chars and current:
@@ -208,15 +390,6 @@ def _correct_ocr_page_once(llm, raw_text: str, max_chars: int = 6000,
     if errors:
         raise _OcrFallbackError("\n".join(parts), "; ".join(errors))
     return "\n".join(parts)
-
-
-
-class _OcrFallbackError(Exception):
-    """Corrected text where some chunk(s) fell back to raw OCR."""
-    def __init__(self, text: str, detail: str):
-        super().__init__(detail)
-        self.text = text
-        self.detail = detail
 
 
 def _correct_lines_safer(llm, lines, max_chars, log, source_language):
