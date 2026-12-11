@@ -652,14 +652,14 @@ class GenerationTests(unittest.TestCase):
                     ensure_ascii=False)
 
         raw = ("धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n"
-               "मामकाः पाण्डवाश्चैव किमकुर्वत सञजय ॥ १ ॥")
+               "मामकाः पाण्डवाश्चैव किमकुर्वत सञजय � ॥ १ ॥")
         llm = EditLLM()
         corrected = correct_ocr_page(llm, raw)
         self.assertIn("सञ्जय", corrected)
         # Unchanged line byte-identical; compact cap, uniform context.
         self.assertEqual(corrected.split("\n")[0], raw.split("\n")[0])
         self.assertEqual(llm.context_tokens, 8192)
-        self.assertEqual(llm.max_tokens, 400)
+        self.assertEqual(llm.max_tokens, 120)
         self.assertIn("Never return a complete line", llm.prompt)
 
     def test_dense_page_uses_compact_token_edits(self):
@@ -675,7 +675,7 @@ class GenerationTests(unittest.TestCase):
         llm = DenseLLM()
         self.assertEqual(correct_ocr_page(llm, raw), raw)
         self.assertTrue(llm.json_mode)
-        self.assertEqual(llm.max_tokens, 400)
+        self.assertEqual(llm.max_tokens, 120)
 
     def test_invalid_correction_edit_ignored_no_full_page_fallback(self):
         class InvalidLLM:
@@ -691,8 +691,8 @@ class GenerationTests(unittest.TestCase):
 
         llm = InvalidLLM()
         self.assertEqual(
-            correct_ocr_page(llm, "धर्मक्षेत्रे कुरुक्षेत्रे ।"),
-            "धर्मक्षेत्रे कुरुक्षेत्रे ।",
+            correct_ocr_page(llm, "धर्मक्षेत्रे कुरुक्षेत्रे � ।"),
+            "धर्मक्षेत्रे कुरुक्षेत्रे � ।",
         )
         self.assertEqual(llm.calls, 1)  # no full-page rewrite call
         self.assertTrue(llm.json_mode)
@@ -705,7 +705,7 @@ class GenerationTests(unittest.TestCase):
                 self.calls += 1
                 raise LLMUnavailableError("HTTP 500: runner crashed")
 
-        raw = "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।\n" * 8
+        raw = "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः � ।\n" * 8
         llm = UnavailableLLM()
         with self.assertRaises(LLMUnavailableError):
             correct_ocr_page(llm, raw)
@@ -856,10 +856,12 @@ class GenerationTests(unittest.TestCase):
                     ]}, ensure_ascii=False)
                 return json.dumps({"edits": []})
 
+        # Garbage glyph makes the verse suspicious, so the bounded
+        # correction pass runs (clean verses make no call, build .7).
         corrected = correct_verse_text(
-            EditLLM(), "नमो व्ययाय नित्याय व्यापिने सर्वमुक्तये")
+            EditLLM(), "नमो व्ययाय नित्याय व्यापिने सर्वमुक्तये �")
         self.assertEqual(
-            corrected, "नमो अव्ययाय नित्याय व्यापिने सर्वमुक्तये")
+            corrected, "नमो अव्ययाय नित्याय व्यापिने सर्वमुक्तये �")
 
     def test_pratipadartha_coverage_and_tautology_are_reasked(self):
         class CoverageLLM:

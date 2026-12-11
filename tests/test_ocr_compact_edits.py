@@ -3,9 +3,11 @@
 Sarat's log: correction alternated 7-token empty-edit replies with
 ~1000-token complete-line replies at 3.2-4 tok/s (4-5 min/page),
 72/559 pages in 67 minutes. The model must now return only
-[line, original, corrected] token edits, capped at 400 output
-tokens, with truncation salvage + tail retry and no full-page
-rewrite fallback. Completed correction checkpoints must still be
+[line, original, corrected] token edits, capped at 120 output
+tokens / 10 edits. Build .5 bounded correction: truncated or
+invalid-edit replies are salvaged and accepted with NO tail/split
+retry (build .4 retries negated the speedup on pages 389-395);
+split retry only for malformed JSON with zero salvage. Completed correction checkpoints must still be
 reused on Resume (prompt version / fingerprint unchanged).
 """
 import json
@@ -18,11 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from telugu_book import LEGACY_PROMPT_VERSION, PROMPT_VERSION
 from telugu_book.checkpoint import CheckpointStore, fingerprint
-from telugu_book.generation import correct_ocr_page_with_status
+from telugu_book.generation import (
+    _ocr_line_suspicious, correct_ocr_page_with_status)
 from telugu_book.llm import parse_json_response
 from telugu_book.models import UNREADABLE
 
-RAW_LINES = [f"पङ्क्तिः{i} सञजय धर्मक्षेत्रे कुरुक्षेत्रे ।"
+# Each raw line carries a replacement glyph so the suspicious-line
+# prefilter sends it; clean lines are covered separately below.
+RAW_LINES = [f"पङ्क्तिः{i} सञजय धर्मक्षेत्रे कुरुक्षेत्रे � ।"
              for i in range(1, 11)]
 RAW = "\n".join(RAW_LINES)
 
@@ -46,8 +51,8 @@ class CompactEditTests(unittest.TestCase):
                 ]}, ensure_ascii=False)
 
         raw = "\n".join(
-            ["श्री शङ्कर विजयम्"] + RAW_LINES[:2]
-            + ["शौन काद्या धर्मः ।"] + RAW_LINES[3:6])
+            ["श्री शङ्कर विजयम् ३९६"] + RAW_LINES[:2]
+            + ["शौन काद्या धर्मः � ।"] + RAW_LINES[3:6])
         llm = EditLLM()
         logs = []
         text, error = correct_ocr_page_with_status(
@@ -57,9 +62,14 @@ class CompactEditTests(unittest.TestCase):
         self.assertEqual(lines[0], "")
         self.assertEqual(lines[1], RAW_LINES[0])  # byte-identical
         self.assertIn("सञ्जय", lines[2])
-        self.assertEqual(lines[3], "शौनकाद्या धर्मः ।")
+        self.assertEqual(lines[3], "शौनकाद्या धर्मः � ।")
         self.assertEqual(lines[4], RAW_LINES[3])  # invalid edit skipped
-        self.assertEqual(llm.kwargs["max_tokens"], 400)
+        self.assertEqual(llm.kwargs["max_tokens"], 120)
+        self.assertEqual(llm.kwargs["temperature"], 0.0)
+        self.assertEqual(
+            llm.kwargs["json_schema"]["properties"]["edits"]["maxItems"],
+            10)
+        self.assertIn("At most 10 edits", llm.prompt)
         self.assertEqual(llm.kwargs["context_tokens"], 8192)
         self.assertTrue(llm.kwargs["json_mode"])
         self.assertIn("Never return a complete line", llm.prompt)
@@ -78,41 +88,49 @@ class CompactEditTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(text.split("\n")[1], UNREADABLE)
 
-    def test_truncated_reply_salvages_edits_and_retries_tail(self):
+    def test_truncated_reply_salvages_and_accepts_no_retry(self):
         class TruncatingLLM:
             def __init__(self):
                 self.calls = []
-                self.last_stats = {}
+                self.last_stats = {"output_tokens": 120,
+                                   "done_reason": "length"}
 
             def generate(self, system, prompt, **kwargs):
                 self.calls.append(prompt)
-                if len(self.calls) == 1:
-                    self.last_stats = {"output_tokens": 400,
-                                       "done_reason": "length"}
-                    # Cut off mid-edit at the token cap.
-                    return ('{"edits": [[1, "सञजय", "सञ्जय"], '
-                            '[2, "सञजय", "सञ्जय"], [3, "सञ')
-                self.last_stats = {"output_tokens": 60,
-                                   "done_reason": "stop"}
-                # Tail retry is renumbered from the last edited line
-                # (line 2, already corrected) onward: relative lines
-                # 2-9 are original lines 3-10.
-                return json.dumps({"edits": [
-                    [i, "सञजय", "सञ्जय"] for i in range(2, 10)]},
-                    ensure_ascii=False)
+                # Cut off mid-edit at the token cap.
+                return ('{"edits": [[1, "सञजय", "सञ्जय"], '
+                        '[2, "सञजय", "सञ्जय"], [3, "सञ')
 
         llm = TruncatingLLM()
         logs = []
         text, error = correct_ocr_page_with_status(
             llm, RAW, log=logs.append)
         self.assertIsNone(error)
-        self.assertNotIn("सञजय", text)
-        self.assertEqual(text.count("सञ्जय"), 10)
-        self.assertEqual(len(llm.calls), 2)
-        # Tail retry does not resend the already-corrected first line.
-        self.assertNotIn("पङ्क्तिः1 ", llm.calls[1])
-        self.assertIn("पङ्क्तिः10", llm.calls[1])
-        self.assertTrue(any("salvaged edits kept" in line
+        self.assertEqual(len(llm.calls), 1)  # NO tail/split retry
+        self.assertEqual(text.count("सञ्जय"), 2)  # salvaged only
+        self.assertEqual(text.count("सञजय"), 8)   # rest raw, accepted
+        self.assertTrue(any("truncated, salvaged edits accepted" in line
+                            for line in logs))
+
+    def test_many_invalid_edits_accepted_no_retry(self):
+        class InvalidLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def generate(self, system, prompt, **kwargs):
+                self.calls += 1
+                return json.dumps({"edits":
+                    [[i, "नास्ति", "अस्ति"] for i in range(1, 11)]
+                    + [[1, "सञजय", "सञ्जय"]] * 40},
+                    ensure_ascii=False)
+
+        llm = InvalidLLM()
+        logs = []
+        text, error = correct_ocr_page_with_status(
+            llm, RAW, log=logs.append)
+        self.assertIsNone(error)
+        self.assertEqual(llm.calls, 1)  # invalid edits: no split retry
+        self.assertTrue(any("invalid skipped, accepted" in line
                             for line in logs))
 
     def test_parse_salvages_truncated_token_edits(self):
@@ -143,6 +161,91 @@ class CompactEditTests(unittest.TestCase):
                             for prompt in llm.prompts))
         self.assertTrue(any("retrying compact on split lines" in line
                             for line in logs))
+
+    def test_clean_page_makes_no_llm_call(self):
+        # Build .5 log: clean page 396 still burned the full
+        # 300-token cap (0 applied). Prefilter: no call at all.
+        class ExplodingLLM:
+            def generate(self, *args, **kwargs):
+                raise AssertionError("clean page must not call LLM")
+
+        raw = "\n".join([
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।",
+            "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ १ ॥",
+            "श्री शङ्कर विजयम् अथ प्रथमोऽध्यायः प्रारभ्यते ।",
+        ])
+        logs = []
+        text, error = correct_ocr_page_with_status(
+            ExplodingLLM(), raw, log=logs.append)
+        self.assertIsNone(error)
+        self.assertEqual(text, raw)  # byte-identical
+        self.assertTrue(any("no suspicious lines" in line
+                            and "no LLM call" in line for line in logs))
+
+    def test_only_suspicious_lines_sent_original_numbers(self):
+        class EditLLM:
+            def __init__(self):
+                self.prompt = ""
+                self.kwargs = None
+
+            def generate(self, system, prompt, **kwargs):
+                self.prompt = prompt
+                self.kwargs = kwargs
+                return json.dumps({"edits": [
+                    [3, "सञजय", "सञ्जय"],
+                    # Edit to a clean line never sent: invalid.
+                    [2, "सञ्जय", "सञजय"],
+                ]}, ensure_ascii=False)
+
+        clean = "मामकाः पाण्डवाश्चैव किमकुर्वत सञ्जय ॥ १ ॥"
+        raw = "\n".join([
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।",
+            clean,
+            "किमकुर्वत सञजय धर्मक्षेत्रे � कुरुक्षेत्रे ।",
+            "श्री शङ्कर विजयम् अथ प्रथमोऽध्यायः प्रारभ्यते ।",
+        ])
+        llm = EditLLM()
+        logs = []
+        text, error = correct_ocr_page_with_status(
+            llm, raw, log=logs.append)
+        self.assertIsNone(error)
+        # Only line 3 sent, under its original page number.
+        self.assertIn("3|किमकुर्वत सञजय", llm.prompt)
+        self.assertNotIn(clean, llm.prompt)
+        self.assertNotIn("1|धर्मक्षेत्रे", llm.prompt)
+        lines = text.split("\n")
+        self.assertEqual(lines[1], clean)  # unsent edit rejected
+        self.assertIn("सञ्जय", lines[2])
+        self.assertEqual(llm.kwargs["max_tokens"], 120)
+        self.assertEqual(
+            llm.kwargs["json_schema"]["properties"]["edits"]["maxItems"],
+            10)
+        self.assertTrue(any("1/4 suspicious line(s) sent" in line
+                            for line in logs))
+
+    def test_suspicious_detector_cases(self):
+        suspicious = [
+            "धर्म े क्षेत्रे कुरुक्षेत्रे समवेता ।",      # isolated matra
+            "क् षत्रे धर्मक्षेत्रे समवेता युयुत्सवः ।",  # broken conjunct
+            "धर्मक्षेत्रे � कुरुक्षेत्रे समवेता ।",        # garbage glyph
+            "धर्मक्षेत्रे abc कुरुक्षेत्रे समवेता ।",      # Latin mixed in
+            "धर्मक्षेत्रे कुरुक्षेत्रेेेे समवेता ।",        # repeated char
+            "अा धर्मक्षेत्रे कुरुक्षेत्रे समवेता ।",       # matra after vowel
+            "के् धर्मक्षेत्रे कुरुक्षेत्रे समवेता ।",       # virama after matra
+            "उवाच",                                       # short fragment
+            "३९६",                                        # page number
+        ]
+        for line in suspicious:
+            self.assertTrue(
+                _ocr_line_suspicious(line, "sanskrit"), line)
+        self.assertFalse(_ocr_line_suspicious(
+            "धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः ।", "sanskrit"))
+        self.assertFalse(_ocr_line_suspicious(
+            "ధర్మక్షేత్రే కురుక్షేత్రే సమవేతా యుయుత్సవః ।", "telugu"))
+        self.assertTrue(_ocr_line_suspicious(
+            "క్ షత్రే ధర్మక్షేత్రే సమవేతా ।", "telugu"))
+        self.assertFalse(_ocr_line_suspicious(
+            "The quick brown fox jumps over the lazy dog.", "english"))
 
     def test_completed_correction_checkpoint_still_reused(self):
         # CRITICAL Resume compatibility: the compact-edit change must

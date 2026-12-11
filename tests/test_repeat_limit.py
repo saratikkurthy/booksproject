@@ -15,7 +15,7 @@ from telugu_book.llm import (
     LLMRepeatLimitError, LLMUnavailableError, LocalLLM)
 
 RAW = "\n".join(
-    f"धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः पङ्क्तिः {i} ।"
+    f"धर्मक्षेत्रे कुरुक्षेत्रे समवेता युयुत्सवः पङ्क्तिः {i} � ।"
     for i in range(1, 11))
 
 

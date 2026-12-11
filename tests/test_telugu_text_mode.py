@@ -234,19 +234,24 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(second["boxes"], 2)  # boxes only
 
     def test_correction_on_uses_local_llm(self):
+        # Suspicious-line prefilter: a damaged line is sent to the
+        # local LLM; clean pages make no call.
+        damaged = PAGE1.replace("మొదటి పేరా", "మొదటి పేరా abc")
         with tempfile.TemporaryDirectory() as tmp:
             llm = FakeLLM()
             root, report, _ = run_telugu_text(
-                tmp, [PAGE1, PAGE1], correction=True, llm=llm)
+                tmp, [damaged, damaged], correction=True, llm=llm)
             self.assertTrue(llm.prompts)
             txt = (root / "output" / "scan-text.txt").read_text(
                 encoding="utf-8")
             self.assertIn("సరిచేసిన పేరా", txt)
 
     def test_correction_failure_keeps_raw_ocr(self):
+        damaged = PAGE1.replace("మొదటి పేరా", "మొదటి పేరా abc")
         with tempfile.TemporaryDirectory() as tmp:
             root, report, _ = run_telugu_text(
-                tmp, [PAGE1, PAGE1], correction=True, llm=FakeLLM(fail=True))
+                tmp, [damaged, damaged], correction=True,
+                llm=FakeLLM(fail=True))
             txt = (root / "output" / "scan-text.txt").read_text(
                 encoding="utf-8")
             self.assertIn("మొదటి పేరా", txt)
