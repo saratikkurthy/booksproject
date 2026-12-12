@@ -83,7 +83,7 @@ class ProductiveUiTests(unittest.TestCase):
         return status, json.loads(data or b"{}")
 
     def test_build_and_ui_present(self):
-        self.assertEqual(APP_BUILD, "2026-12-10.8-model-speed-guidance")
+        self.assertEqual(APP_BUILD, "2026-12-10.9-studio-partial-load")
         for text in ('data-nav="productivity"', 'id="view-productivity"',
                      "Reading font size", "Continue reading",
                      "Search all books", "Quality queue",

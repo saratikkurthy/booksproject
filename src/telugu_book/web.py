@@ -1910,13 +1910,75 @@ class JobManager:
             except Exception:
                 pass
         chapters, verses, _c, _i = self.load_book(job)
+        by_chapter = {}
+        for verse in verses:
+            by_chapter.setdefault(verse.chapter_index, []).append(
+                verse.to_dict())
         out = []
         for chapter in chapters:
             item = chapter.to_dict()
-            item["verses"] = [v.to_dict() for v in verses
-                              if v.chapter_index == chapter.index]
+            item["verses"] = by_chapter.get(chapter.index, [])
             out.append(item)
         return out
+
+    def _studio_light_chapters(self, job):
+        """Segmentation-only chapters; no per-verse checkpoint reads.
+
+        Book Studio overview on a running 4,137-verse book used to read
+        every verse checkpoint twice plus several whole-book reports
+        while generation workers held the CPU, so the browser fetch
+        died with a generic "Load failed". This reads only
+        segmentation.json (or the studio override) and counts verse
+        checkpoint files without opening them.
+        Returns (chapters, verse_total, checkpoint_files, error).
+        """
+        checkpoint = self._checkpoint_dir(job)
+        chapters_raw, verses_raw = [], []
+        override = checkpoint / "studio-segmentation.json"
+        seg_path = checkpoint / "segmentation.json"
+        error = ""
+        try:
+            if override.exists():
+                data = json.loads(override.read_text(encoding="utf-8"))
+                nested = data.get("nested_chapters") or data.get("chapters")
+                if nested and all(isinstance(c, dict) and "verses" in c
+                                  for c in nested):
+                    chapters = [dict(c) for c in nested]
+                    total = sum(len(c.get("verses") or []) for c in chapters)
+                    return chapters, total, self._verse_checkpoint_count(
+                        checkpoint), ""
+            if not seg_path.exists():
+                return [], 0, 0, "segmentation not available yet"
+            data = json.loads(seg_path.read_text(encoding="utf-8"))
+            chapters_raw = [c for c in data.get("chapters") or []
+                            if isinstance(c, dict)]
+            verses_raw = [v for v in data.get("verses") or []
+                          if isinstance(v, dict)]
+        except Exception as exc:
+            return [], 0, 0, f"segmentation could not be read: {exc}"
+        by_chapter = {}
+        for verse in verses_raw:
+            by_chapter.setdefault(verse.get("chapter_index"), []).append(verse)
+        chapters = []
+        for chapter in chapters_raw:
+            item = dict(chapter)
+            item["verses"] = by_chapter.get(chapter.get("index"), [])
+            chapters.append(item)
+        if not chapters and verses_raw:
+            chapters = [{"index": 1, "verses": verses_raw}]
+        return (chapters, len(verses_raw),
+                self._verse_checkpoint_count(checkpoint), error)
+
+    @staticmethod
+    def _verse_checkpoint_count(checkpoint):
+        try:
+            verses_dir = checkpoint / "verses"
+            if not verses_dir.is_dir():
+                return 0
+            return sum(1 for entry in verses_dir.iterdir()
+                       if entry.name.endswith(".json"))
+        except Exception:
+            return 0
 
     def _save_segmentation_override(self, job, chapters):
         checkpoint = self._checkpoint_dir(job)
@@ -2018,8 +2080,151 @@ class JobManager:
                 summary[name] = {"error": str(exc)[:200]}
         return summary
 
+    def _studio_partial_overview(self, job, state, chapters, verse_total,
+                                 checkpoint_files, running, error=""):
+        """Lightweight Book Studio load for running/large/incomplete books.
+
+        Never reads per-verse checkpoints or runs whole-book reports, so
+        it cannot stall behind generation workers. Heavy tabs degrade
+        to an explicit unavailable note instead of failing the load.
+        """
+        warnings = [error] if error else []
+        unavailable = ["consistency report", "index & volumes",
+                       "accessibility check", "studio3 reports",
+                       "image gallery", "change list"]
+        if running:
+            message = (
+                "Book is still processing — showing available data only. "
+                f"{verse_total} verse(s)/paragraph(s) segmented, "
+                f"{checkpoint_files} verse checkpoint(s) saved so far. "
+                "Consistency, index, accessibility, studio3 reports and "
+                "image gallery become available after generation "
+                "completes. Loading this page does not affect the "
+                "running job.")
+        elif error:
+            message = (
+                f"Book data is incomplete ({error}). Showing what is "
+                "available; the rest becomes available after processing "
+                "completes.")
+        else:
+            message = (
+                f"Large book ({verse_total} verses) — showing a "
+                "lightweight summary. Whole-book reports are available "
+                "from their tabs on demand.")
+        dictionary = state.get("dictionary") or []
+        try:
+            design = _bdesign.validate_design(state.get("design") or {})
+        except Exception as exc:
+            design = {}
+            warnings.append(f"design: {exc}")
+        raw_pages = corrected = {}
+        pages = []
+        try:
+            raw_pages = self._page_texts(job, "raw-ocr.txt")
+            corrected = self._page_texts(job, "corrected.txt")
+            for page_no in sorted(set(raw_pages) | set(corrected))[:50]:
+                text = corrected.get(page_no) or raw_pages.get(page_no) or ""
+                pages.append({"page": page_no,
+                              "quality": _studio.ocr_page_quality(text),
+                              "raw_chars": len(raw_pages.get(page_no) or ""),
+                              "corrected_chars":
+                                  len(corrected.get(page_no) or "")})
+        except Exception as exc:
+            warnings.append(f"page texts: {exc}")
+        try:
+            segmentation = (_studio.segmentation_preview(chapters)
+                            if chapters else None)
+        except Exception as exc:
+            segmentation = None
+            warnings.append(f"segmentation preview: {exc}")
+        try:
+            tm_entries = len(self._tm().get("entries") or [])
+        except Exception:
+            tm_entries = 0
+        checkpoint = self._checkpoint_dir(job)
+        cover_exists = (checkpoint / "images" / "cover.png").exists()
+        workflow = state.get("workflow") or _editorial.new_workflow()
+        return {
+            "job": {"id": job["id"], "title": job.get("title"),
+                    "status": job.get("status"),
+                    "model": (job.get("options") or {}).get("model")},
+            "status": {"partial": True, "running": running,
+                       "message": message, "unavailable": unavailable,
+                       "verse_total": verse_total,
+                       "checkpoint_files": checkpoint_files,
+                       "warnings": warnings},
+            "sample_gate": _studio.sample_gate_status({**job, **state}),
+            "preflight": {"pages": pages,
+                          "thumbnail_url":
+                              f"/api/jobs/{job['id']}/scanned-thumbnail",
+                          "segmentation": segmentation},
+            "chapters": [{"index": c.get("index"),
+                          "title": (c.get("title_telugu")
+                                    or c.get("title_translation")
+                                    or c.get("title_devanagari")
+                                    or c.get("title") or ""),
+                          "verse_count": len(c.get("verses") or []),
+                          "verses": [{"id": v.get("id"),
+                                      "number": v.get("number"),
+                                      "text": (v.get("devanagari")
+                                               or v.get("source_text")
+                                               or "")[:160]}
+                                     for v in (c.get("verses") or [])[:30]]}
+                         for c in chapters],
+            "consistency": {"skipped": message},
+            "dictionary": dictionary,
+            "translation_memory": {
+                "entries": tm_entries,
+                "glossary_overrides": state.get("glossary_overrides") or {}},
+            "design": design, "templates": _bdesign.list_templates(),
+            "cover": _bdesign.cover_design(
+                job.get("title") or "",
+                (job.get("options") or {}).get("subtitle") or "",
+                state.get("author") or "", design=design),
+            "images": _bdesign.image_gallery([{
+                "id": "cover", "label": "Cover image",
+                "exists": cover_exists,
+                "status": (state.get("image_approvals") or {}).get(
+                    "cover", "pending"),
+                "path": "images/cover.png", "kind": "cover"}]),
+            "index": [], "bibliography": _bproc.bibliography_entries(
+                (job.get("options") or {}).get("source_note") or "",
+                title=job.get("title") or "",
+                author=state.get("author") or ""),
+            "footnotes": [], "volumes": [],
+            "print": _bproc.print_options(state.get("print") or {}),
+            "pdf_metadata": _bproc.pdf_metadata(
+                job.get("title") or "", author=state.get("author") or ""),
+            "accessibility": None,
+            "preferred_model": state.get("preferred_model") or "",
+            "editorial": {
+                "workflow": workflow,
+                "summary": _editorial.workflow_summary(workflow),
+                "versions": [{k: v.get(k) for k in
+                              ("id", "label", "actor", "created_at",
+                               "content_hash")}
+                             for v in state.get("versions") or []],
+                "annotations": state.get("annotations") or [],
+                "change_list": [],
+            },
+            "front_back": state.get("front_back")
+            or _banalysis.normalize_front_back_matter({}),
+            "export_profiles": _banalysis.export_profiles(),
+            "export_profile": state.get("export_profile") or "",
+            "image_prompts": state.get("image_prompts") or {},
+            "studio3": {"skipped": message},
+            "image_prompt_consistency": [],
+        }
+
     def studio_overview(self, job):
         state = self._studio_state(job)
+        running = job.get("status") in {"running", "queued", "downloading"}
+        light, verse_total, checkpoint_files, light_error = \
+            self._studio_light_chapters(job)
+        if running or verse_total > 1500 or light_error:
+            return self._studio_partial_overview(
+                job, state, light, verse_total, checkpoint_files,
+                running, light_error)
         try:
             chapters = self.studio_chapters(job)
         except Exception:
@@ -2051,10 +2256,37 @@ class JobManager:
             image.setdefault("path", f"images/{image.get('id')}.png")
             image.setdefault("kind", "cover" if image.get("id") == "cover" else "scene")
         tm = self._tm()
+        warnings = []
+
+        def safe(name, fn, default):
+            try:
+                return fn()
+            except Exception as exc:
+                warnings.append(f"{name}: {exc}")
+                return default
+
+        consistency = safe("consistency", lambda: _studio.check_book(
+            chapters, dictionary) if chapters else None, None)
+        index = safe("index", lambda: _bproc.build_index(
+            chapters, dictionary) if chapters else [], [])
+        volumes = safe("volumes", lambda: _bproc.multi_volume_split(
+            chapters) if chapters else [], [])
+        accessibility = safe("accessibility", lambda:
+                             _bproc.accessibility_check(chapters)
+                             if chapters else None, None)
+        change_list = safe("change list", lambda: _editorial.change_summary(
+            (state.get("last_build_snapshot") or {}).get("data"),
+            self._studio_snapshot_data(job, state, chapters)), [])
         return {
             "job": {"id": job["id"], "title": job.get("title"),
                     "status": job.get("status"),
                     "model": (job.get("options") or {}).get("model")},
+            "status": {"partial": bool(warnings), "running": False,
+                       "message": ("Loaded with warnings: "
+                                   + "; ".join(warnings)) if warnings else "",
+                       "unavailable": [], "verse_total": verse_total,
+                       "checkpoint_files": checkpoint_files,
+                       "warnings": warnings},
             "sample_gate": _studio.sample_gate_status(
                 {**job, **state}),
             "preflight": {"pages": pages,
@@ -2068,7 +2300,7 @@ class JobManager:
                                       "text": (v.get("devanagari") or v.get("source_text") or "")[:160]}
                                      for v in c.get("verses") or []]}
                          for c in chapters],
-            "consistency": _studio.check_book(chapters, dictionary) if chapters else None,
+            "consistency": consistency,
             "dictionary": dictionary,
             "translation_memory": {"entries": len(tm.get("entries") or []),
                                    "glossary_overrides": state.get("glossary_overrides") or {}},
@@ -2077,25 +2309,23 @@ class JobManager:
                 job.get("title") or "", (job.get("options") or {}).get("subtitle") or "",
                 state.get("author") or "", design=design),
             "images": _bdesign.image_gallery(images),
-            "index": _bproc.build_index(chapters, dictionary) if chapters else [],
+            "index": index,
             "bibliography": _bproc.bibliography_entries(
                 (job.get("options") or {}).get("source_note") or "",
                 title=job.get("title") or "", author=state.get("author") or ""),
             "footnotes": _bproc.footnotes_from_notes(notes),
-            "volumes": _bproc.multi_volume_split(chapters) if chapters else [],
+            "volumes": volumes,
             "print": _bproc.print_options(state.get("print") or {}),
             "pdf_metadata": _bproc.pdf_metadata(
                 job.get("title") or "", author=state.get("author") or ""),
-            "accessibility": _bproc.accessibility_check(chapters) if chapters else None,
+            "accessibility": accessibility,
             "preferred_model": state.get("preferred_model") or "",
             "editorial": {
                 "workflow": state.get("workflow") or _editorial.new_workflow(),
                 "summary": _editorial.workflow_summary(state.get("workflow") or _editorial.new_workflow()),
                 "versions": [{k: v.get(k) for k in ("id","label","actor","created_at","content_hash")} for v in state.get("versions") or []],
                 "annotations": state.get("annotations") or [],
-                "change_list": _editorial.change_summary(
-                    (state.get("last_build_snapshot") or {}).get("data"),
-                    self._studio_snapshot_data(job, state, chapters)),
+"change_list": change_list,
             },
             "front_back": state.get("front_back") or _banalysis.normalize_front_back_matter({}),
             "export_profiles": _banalysis.export_profiles(),
@@ -7445,7 +7675,7 @@ function setCurrentRole(role){if(role)currentRole=role;document.querySelectorAll
 function fmtBytes(n){n=Number(n);if(!isFinite(n)||n<0)return'—';if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<u.length-1);return n.toFixed(n>=100?0:1)+' '+u[i]}
 function fmtDate(v){if(!v)return'';const d=new Date(typeof v==='number'&&v<1e12?v*1000:v);return isNaN(d)?String(v):d.toLocaleString(undefined,{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}
 function scalarRows(obj,skip){if(!obj||typeof obj!=='object')return'';return Object.entries(obj).filter(([k,v])=>!(skip||[]).includes(k)&&['string','number','boolean'].includes(typeof v)).slice(0,14).map(([k,v])=>`<div class="kv"><span>${esc(k.replace(/_/g,' '))}</span><b>${esc(/bytes|size|storage/i.test(k)&&typeof v==='number'?fmtBytes(v):v)}</b></div>`).join('')}
-async function enhJson(url,opts){const r=await fetch(url,opts);let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw Error(d.error||('Request failed ('+r.status+')'));return d}
+async function enhJson(url,opts){const r=await fetch(url,opts);let d={};try{d=await r.json()}catch(e){}if(!r.ok)throw Error((d.error||'Request failed')+' (HTTP '+r.status+')');return d}
 function libField(it,...keys){for(const k of keys){if(it&&it[k]!==undefined&&it[k]!==null&&it[k]!=='')return it[k];if(it&&it.job&&it.job[k]!==undefined&&it.job[k]!==null&&it.job[k]!=='')return it.job[k]}return''}
 function libId(it){return String(libField(it,'id','job_id'))}
 function libType(it){const t=String(libField(it,'source_type','type','kind','conversion_mode')||'book');return t==='telugu-text'?'scanned':t}
@@ -7756,16 +7986,16 @@ function studioBookOptions(){const opts=jobs.length?jobs.map(j=>`<option value="
 async function studioAction(action,payload={}){const id=$('studioBook').value;if(!id)throw Error('Choose a processed book first');
  return enhJson('/api/studio/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({job_id:id,action,payload})})}
 async function loadStudio(){studioBookOptions();const id=$('studioBook').value;if(!id){$('studioStatus').textContent='No books yet.';return}
- try{studioData=await enhJson('/api/studio/overview?job_id='+encodeURIComponent(id));renderStudio()}catch(e){$('studioStatus').textContent=e.message}}
+ try{studioData=await enhJson('/api/studio/overview?job_id='+encodeURIComponent(id));renderStudio()}catch(e){$('studioStatus').textContent='Book Studio could not load: '+e.message+' — the running job is unaffected; retry later.'}}
 window.loadStudio=loadStudio;
-function renderStudio(){const d=studioData;if(!d)return;$('studioStatus').textContent=d.job.title+' · '+d.job.status;
+function renderStudio(){const d=studioData;if(!d)return;$('studioStatus').textContent=d.job.title+' · '+d.job.status+((d.status&&d.status.message)?' — '+d.status.message:'');
  const gate=d.sample_gate||{},seg=(d.preflight||{}).segmentation||{};
  $('studioPreflight').innerHTML=`<p><img alt="First page thumbnail" style="max-width:220px;border:1px solid var(--line);border-radius:10px" src="${esc(d.preflight.thumbnail_url)}" onerror="this.remove()"></p>
  <p><b>Sample gate:</b> ${esc(gate.status||'')} — ${esc(gate.reason||'')} ${gate.approved_at?'Approved: '+esc(gate.approved_at):''}</p>
  <p><b>Segmentation preview:</b> ${seg.chapter_count??seg.chapters??'?'} chapter(s), ${seg.verse_count??seg.verses??seg.total_verses??'?'} verse(s)/paragraph(s)</p>
  <pre style="white-space:pre-wrap">${esc(JSON.stringify(seg,null,1).slice(0,2500))}</pre>
  <h3>OCR quality per page</h3>`+((d.preflight.pages||[]).map(p=>`<div class="prod-result">Page ${p.page}: score ${esc(p.quality.score??p.quality.grade??'')} ${esc(p.quality.grade||'')} · raw ${p.raw_chars} chars · corrected ${p.corrected_chars} chars ${esc((p.quality.issues||[]).map(i=>i.message||i).join('; '))}</div>`).join('')||'<p>No OCR page text yet (website/YouTube/digital book).</p>');
- $('studioChapters').innerHTML=(d.chapters||[]).map((c,ci)=>`<div class="prod-result"><b>[${ci}] Chapter ${esc(c.index)} ${esc(c.title)}</b> · ${(c.verses||[]).length} verse(s)<br>`+(c.verses||[]).slice(0,30).map((v,vi)=>`<span class="tagchip">[${vi}] ${esc(v.number)} ${esc(v.text.slice(0,60))}</span>`).join('')+'</div>').join('')||'No segmentation yet.';
+ $('studioChapters').innerHTML=(d.chapters||[]).map((c,ci)=>`<div class="prod-result"><b>[${ci}] Chapter ${esc(c.index)} ${esc(c.title)}</b> · ${c.verse_count??(c.verses||[]).length} verse(s)<br>`+(c.verses||[]).slice(0,30).map((v,vi)=>`<span class="tagchip">[${vi}] ${esc(v.number)} ${esc(v.text.slice(0,60))}</span>`).join('')+'</div>').join('')||'No segmentation yet.';
  $('studioConsistency').innerHTML='<pre style="white-space:pre-wrap">'+esc(JSON.stringify(d.consistency,null,1).slice(0,6000))+'</pre>';
  $('tmStatus').textContent='Translation memory entries: '+(d.translation_memory.entries||0)+' · glossary overrides: '+JSON.stringify(d.translation_memory.glossary_overrides||{});
  const cover=d.cover||{};$('coverPreview').innerHTML=`<div style="background:${esc((cover.colors||{}).background||'#0b3556')};color:${esc((cover.colors||{}).accent||'#f6c453')};border-radius:16px;padding:28px;text-align:center"><h3>${esc(cover.title||d.job.title)}</h3><p>${esc(cover.subtitle||'')}</p></div>`;

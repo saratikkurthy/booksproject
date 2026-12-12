@@ -5,13 +5,12 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-10.8-model-speed-guidance"
+APP_BUILD = "2026-12-10.9-studio-partial-load"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
-    "(verse correction prefilter: clean verses make no LLM call, "
-    "suspicious verses one bounded pass max 10 edits / 120 output "
-    "tokens, second pass only if still suspicious; page correction "
-    "prefilter unchanged; completed checkpoints are reused)")
+    "(Book Studio loads running/large books in lightweight partial "
+    "mode with a clear status message instead of Load failed; "
+    "completed checkpoints are reused)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation
 # checkpoints are still reused on Resume (same fields/gates), so
