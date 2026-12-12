@@ -366,6 +366,8 @@ def _model_profile(model: str | None) -> dict:
     sizes = [float(s) for s in re.findall(r"(\d+(?:\.\d+)?)b\b", name)]
     total_b = max(sizes) if sizes else None
     active_b = float(active.group(1)) if active else None
+    if "gemma4:26b" in name and active_b is None:
+        active_b = 3.8  # Gemma4 26B A4B: ~3.8B active per token
     is_moe = bool(active_b) or any(
         marker in name for marker in ("moe", "mixtral", "deepseek"))
     return {"model": model or "", "kind": "moe" if is_moe else
