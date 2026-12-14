@@ -6174,7 +6174,18 @@ background:linear-gradient(145deg,var(--gold2),var(--gold) 60%,#a87f10);color:va
 box-shadow:0 10px 22px -8px rgba(201,162,39,.9),inset 0 1px 0 rgba(255,255,255,.55)}
 .brand h1{margin:0;font-size:22px;font-weight:800;line-height:1.1}.brand .gold{color:var(--gold2)}
 .brandsub{color:#b9c6f5;font-size:11px;margin-top:4px;letter-spacing:.07em;text-transform:uppercase;font-weight:700}
-.menu{display:flex;flex-direction:column;gap:5px}
+.menu{display:flex;flex-direction:column;gap:5px;overflow-y:auto;padding-bottom:6px}
+.navgroup{color:#8fa3d9;font-size:11px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;padding:14px 13px 3px}
+.navdivider{border-top:1px solid rgba(255,255,255,.14);margin:12px 4px 8px}
+.navchev{margin-left:auto;font-size:13px;opacity:.8;transition:transform .15s}
+#toolsToggle[aria-expanded="true"] .navchev{transform:rotate(90deg)}
+#toolsNav{display:flex;flex-direction:column;gap:5px}
+#toolsNav[hidden]{display:none}
+#toolsNav .navitem{padding-left:22px}
+body.nav-collapsed .navgroup,body.nav-collapsed .navchev{display:none}
+.createsheet .bigchoices{grid-template-columns:1fr;margin:14px 0}
+.createsheet h2{margin:0}
+.card>h2:first-child{margin-top:0}
 .navitem{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:transparent;color:#dbe4ff;
 border:0;border-radius:13px;padding:11px 13px;font-weight:600;min-height:47px;cursor:pointer;transition:background .15s,color .15s}
 .navitem:hover{background:#26397e;color:#fff}
@@ -6563,18 +6574,24 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <aside class="sidebar" id="sidebar">
  <div class="brand"><div class="brandmark" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2.2-7-2.2v13.2c2.8 0 5.2.7 7 2.2 1.8-1.5 4.2-2.2 7-2.2V3.8c-2.8 0-5.2.7-7 2.2z"/><path d="M12 6v13.2"/></svg></div><div class="brandtext"><h1>Telugu <span class="gold">Book</span></h1><div class="brandsub">Local book studio</div></div></div>
  <nav class="menu" aria-label="Main menu">
-  <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Dashboard</span></button>
+  <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Home</span></button>
+  <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
+  <button type="button" class="navitem" data-nav="log"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span class="navlabel">Progress</span></button>
+  <div class="navgroup">Create</div>
+  <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">Telugu Book</span></button>
+  <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Text PDF only</span></button>
+  <div class="navgroup">Read &amp; Chat</div>
+  <button type="button" class="navitem" data-nav="chat"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span><span class="navlabel">Chat</span></button>
+  <button type="button" class="navitem" data-nav="review"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></span><span class="navlabel">Review</span></button>
+  <button type="button" class="navitem" id="toolsToggle" aria-expanded="false" aria-controls="toolsNav"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg></span><span class="navlabel">Tools</span><span class="navchev" aria-hidden="true">›</span></button>
+  <div id="toolsNav" hidden>
   <button type="button" class="navitem" data-nav="library"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span><span class="navlabel">Library</span></button>
   <button type="button" class="navitem" data-nav="productivity"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V10M18 20V4M6 20v-4"/></svg></span><span class="navlabel">Productivity</span></button>
   <button type="button" class="navitem" data-nav="studio"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span><span class="navlabel">Book Studio</span></button>
-  <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">New Book</span></button>
-  <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Scanned PDF → Text PDF</span></button>
-  <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
-  <button type="button" class="navitem" data-nav="log"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span class="navlabel">Progress</span></button>
-  <button type="button" class="navitem" data-nav="review"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg></span><span class="navlabel">Review</span></button>
-  <button type="button" class="navitem" data-nav="chat"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span><span class="navlabel">Chat</span></button>
   <button type="button" class="navitem" data-nav="downloads"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5"/><path d="M4 21h16"/></svg></span><span class="navlabel">Downloads</span></button>
-  <button type="button" class="navitem" data-nav="settings"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg></span><span class="navlabel">Settings &amp; Access</span></button>
+  </div>
+  <div class="navdivider"></div>
+  <button type="button" class="navitem" data-nav="settings"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg></span><span class="navlabel">Settings</span></button>
   <button type="button" class="navitem" data-nav="help"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.6-3 4"/><path d="M12 17h.01"/></svg></span><span class="navlabel">Help</span></button>
  </nav>
  <div class="sidefoot"><div class="sidehealth" id="sideHealth">Checking setup…</div>Runs locally on this Mac.<br>Same Wi-Fi / private Tailscale access in Settings.</div>
@@ -6582,7 +6599,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <div class="scrim" id="scrim"></div>
 <div class="content">
  <div class="topbar"><button type="button" id="menuToggle" aria-label="Toggle menu">☰</button>
-  <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div><button type="button" class="topnew" data-go="new">＋ New Book</button></div>
+  <div><div id="pageTitle">Home</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div><button type="button" class="topnew" id="topCreate">＋ Create</button></div>
 <main>
 <section class="view" id="view-dashboard" data-view="dashboard">
  <div class="bigchoices">
@@ -6624,8 +6641,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  </details>
 </section>
 <section class="view" id="view-library" data-view="library" hidden>
- <div class="card"><h2>Library — all your books</h2>
-  <p class="muted">Every book in one place: Telugu books, scanned PDF → Text PDF, website and YouTube jobs. Search, filter by type/status/tag/collection/favourites, spot duplicates, and bulk export. <span data-editor-only>Editors can favourite, tag, collect and bulk-delete finished books.</span></p>
+ <div class="card">  <p class="muted">Every book in one place: Telugu books, scanned PDF → Text PDF, website and YouTube jobs. Search, filter by type/status/tag/collection/favourites, spot duplicates, and bulk export. <span data-editor-only>Editors can favourite, tag, collect and bulk-delete finished books.</span></p>
   <div class="lib-filters" role="search">
    <div><label for="librarySearch">Global search</label><input id="librarySearch" type="search" placeholder="Search title, tag, collection…  ( / )"></div>
    <div><label for="libraryType">Type</label><select id="libraryType"><option value="">All types</option><option value="book">Telugu book</option><option value="scanned">Scanned PDF → Text PDF</option><option value="website">Website</option><option value="youtube">YouTube</option></select></div>
@@ -6650,8 +6666,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 </section>
 
 <section class="view" id="view-productivity" data-view="productivity" hidden>
- <div class="card"><h2>Productivity — read, search, study, automate</h2>
-  <p class="muted">Reading mode, cross-book search, quality queue, flashcards/exports, smart collections, inbox auto-queue, overnight schedule, resources, auto-backup and book comparison. Everything stays local.</p>
+ <div class="card">  <p class="muted">Reading mode, cross-book search, quality queue, flashcards/exports, smart collections, inbox auto-queue, overnight schedule, resources, auto-backup and book comparison. Everything stays local.</p>
   <div class="prod-tabs" role="tablist" aria-label="Productivity sections">
    <button type="button" data-prod-tab="read" aria-selected="true">Read</button>
    <button type="button" data-prod-tab="search" aria-selected="false">Search all books</button>
@@ -6743,8 +6758,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 </section>
 
 <section class="view" id="view-studio" data-view="studio" hidden>
- <div class="card"><h2>Book Studio — creation &amp; processing</h2>
-  <p class="muted">Preflight/sample approval, segmentation &amp; OCR correction, model A/B, translation memory, consistency, design, index/volumes, incremental reprocessing and print options for a processed book. Local only; viewer is read-only.</p>
+ <div class="card">  <p class="muted">Preflight/sample approval, segmentation &amp; OCR correction, model A/B, translation memory, consistency, design, index/volumes, incremental reprocessing and print options for a processed book. Local only; viewer is read-only.</p>
   <div class="row"><div><label>Book</label><select id="studioBook"></select></div>
   <button type="button" id="studioLoad">Load Book Studio</button>
   <span id="studioStatus" class="muted" role="status"></span></div>
@@ -7098,7 +7112,6 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <section class="view narrow" id="view-scanned" data-view="scanned" hidden>
  <div class="card">
   <div class="scan-hero">
-   <h2>Scanned PDF → Text PDF</h2>
    <p>Turn a scanned PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with text you can select and copy in reading order.</p>
    <div class="scan-badges"><span>Same look</span><span>Smaller file</span><span>Selectable text</span><span>Plain OCR only — no translation</span></div>
   </div>
@@ -7460,25 +7473,25 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the editor code has full job control; view-only code cannot change anything. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
- <div class="card"><h2>Find help &amp; getting started</h2>
+ <div class="card"><h2>Getting started</h2>
   <label for="helpSearch">Search help</label><input id="helpSearch" type="search" placeholder="e.g. scanned, resume, backup, keyboard">
   <h3>Onboarding checklist</h3>
   <div class="checklist" id="onboardingChecklist">
-   <label><input type="checkbox" data-onboard="setup"> Check Setup status in Settings &amp; Access</label>
+   <label><input type="checkbox" data-onboard="setup"> Check Setup status in Settings</label>
    <label><input type="checkbox" data-onboard="sample"> Run a small sample (pages 1–5) and approve quality</label>
    <label><input type="checkbox" data-onboard="book"> Make your first full book or scanned conversion</label>
-   <label><input type="checkbox" data-onboard="library"> Organise it in Library (favourite, tags, collection)</label>
+   <label><input type="checkbox" data-onboard="library"> Organise it in Tools → Library (favourite, tags, collection)</label>
    <label><input type="checkbox" data-onboard="backup"> Download a backup ZIP from Settings</label>
    <label><input type="checkbox" data-onboard="family"> Share family access privately (Tailscale + role code)</label>
   </div>
   <h3>Keyboard shortcuts</h3>
-  <p class="muted"><b>?</b> shortcuts help · <b>/</b> Library search · <b>g</b> then <b>d</b> Dashboard, <b>l</b> Library, <b>n</b> New Book, <b>s</b> Scanned, <b>j</b> My Books, <b>h</b> Help · <b>Esc</b> close dialog.</p>
+  <p class="muted"><b>?</b> shortcuts help · <b>/</b> Library search · <b>g</b> then <b>d</b> Home, <b>l</b> Library (Tools), <b>n</b> Telugu Book, <b>s</b> Text PDF only, <b>j</b> My Books, <b>h</b> Help · <b>Esc</b> close dialog.</p>
   <h3>Library, presets, backup</h3>
   <p class="muted">Library lists all books/scanned/website/YouTube jobs with search and filters; duplicates are badged. Presets in Settings save/re-apply New Book or Scanned settings; last settings are remembered on this device. Backup/Restore, cleanup, bulk delete, preset saving and model testing need the editor code (view-only cannot change anything); this Mac is admin.</p>
  </div>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
-  <li>Open <b>New Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
-  <li>For a scanned Telugu PDF you only want as text: <b>Scanned PDF → Text PDF</b> menu (separate from New Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
+  <li>Open <b>Create → Telugu Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
+  <li>For a scanned Telugu PDF you only want as text: <b>Create → Text PDF only</b> menu (separate from Telugu Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
   <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
@@ -7497,18 +7510,31 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 </div>
 <nav class="bottomnav" aria-label="Quick menu">
 <button type="button" data-go="dashboard"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>Home</button>
-<button type="button" data-go="library"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span>Library</button>
-<button type="button" data-go="new"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>New</button>
-<button type="button" data-go="scanned"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8"/></svg></span>Scanned</button>
-<button type="button" data-go="jobs"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>Books</button>
-<button type="button" data-go="log"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span>Progress</button>
+<button type="button" data-go="jobs"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>My Books</button>
+<button type="button" id="bottomCreate"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span>Create</button>
 <button type="button" data-go="chat"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.5L3 21l2-5.6A8.5 8.5 0 1 1 21 11.5z"/></svg></span>Chat</button>
+<button type="button" id="bottomMore"><span class="bicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span>More</button>
 </nav>
+</div>
+<div id="createSheet" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="createSheetTitle">
+ <div class="modal createsheet"><h2 id="createSheetTitle">What do you want to create?</h2>
+  <div class="bigchoices">
+   <button type="button" class="bigchoice" data-go="new">
+    <span class="bctitle">1. Telugu Book</span>
+    <span class="bcdesc">Full Telugu book with meanings and images.</span>
+    <span class="bcspeed">Slow — large books can take days</span></button>
+   <button type="button" class="bigchoice fast" data-go="scanned">
+    <span class="bctitle">2. Scanned PDF → Text PDF only</span>
+    <span class="bcdesc">Searchable text PDF only. No translation, no meanings, no images.</span>
+    <span class="bcspeed">Fast — minutes to about an hour</span></button>
+  </div>
+  <button type="button" class="secondary" id="createCancel">Cancel</button>
+ </div>
 </div>
 <div id="shortcutModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="shortcutTitle">
  <div class="modal"><h2 id="shortcutTitle">Keyboard shortcuts</h2>
   <p><kbd>?</kbd> this help &nbsp; <kbd>/</kbd> Library search &nbsp; <kbd>Esc</kbd> close</p>
-  <p><kbd>g</kbd> then <kbd>d</kbd> Dashboard · <kbd>l</kbd> Library · <kbd>n</kbd> New Book · <kbd>s</kbd> Scanned PDF · <kbd>j</kbd> My Books · <kbd>h</kbd> Help</p>
+  <p><kbd>g</kbd> then <kbd>d</kbd> Home · <kbd>l</kbd> Library (Tools) · <kbd>n</kbd> Telugu Book · <kbd>s</kbd> Text PDF only · <kbd>j</kbd> My Books · <kbd>h</kbd> Help</p>
   <button type="button" id="shortcutClose">Close</button>
  </div>
 </div>
@@ -7516,16 +7542,26 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <script>
 const $=id=>document.getElementById(id);
 const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Dashboard',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Book',scanned:'Scanned PDF → Text PDF',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Sanskrit · Telugu · Hindi · English → Telugu book',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Plain OCR only — smaller, readable, copyable text PDF. No translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEW_TITLES={dashboard:'Home',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Telugu Book',scanned:'Text PDF only',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Choose Telugu Book (slow) or Text PDF only (fast)',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Scanned PDF → searchable text PDF. Plain OCR only, no translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const TOOLS_VIEWS=['library','productivity','studio','downloads'];
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
-document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));
+document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));$('bottomCreate').classList.toggle('active',name==='new'||name==='scanned');if(TOOLS_VIEWS.includes(name))setToolsOpen(true);$('toolsToggle').classList.toggle('active',TOOLS_VIEWS.includes(name));
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
 if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
-document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
+document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{closeCreateSheet();showView(b.dataset.go)});
+function setToolsOpen(open){$('toolsNav').hidden=!open;$('toolsToggle').setAttribute('aria-expanded',open?'true':'false')}
+$('toolsToggle').onclick=()=>setToolsOpen($('toolsNav').hidden);
+function openCreateSheet(){$('createSheet').hidden=false}
+function closeCreateSheet(){$('createSheet').hidden=true}
+$('topCreate').onclick=openCreateSheet;$('bottomCreate').onclick=openCreateSheet;
+$('createCancel').onclick=closeCreateSheet;
+$('createSheet').addEventListener('click',e=>{if(e.target.id==='createSheet')closeCreateSheet()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeCreateSheet()});
+$('bottomMore').onclick=()=>document.body.classList.add('nav-open');
 window.addEventListener('hashchange',()=>showView(location.hash.slice(1)||'dashboard'));
 $('menuToggle').onclick=()=>{if(window.innerWidth<=900)document.body.classList.toggle('nav-open');else document.body.classList.toggle('nav-collapsed')};
 $('scrim').onclick=()=>document.body.classList.remove('nav-open');

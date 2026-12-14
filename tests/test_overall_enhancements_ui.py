@@ -144,12 +144,12 @@ class OverallEnhancementsUiTests(unittest.TestCase):
 
     # -- build / UI strings -------------------------------------------
     def test_build_bumped_and_shown(self):
-        self.assertEqual(APP_BUILD, "2026-12-13.3-stuck-scan-heartbeat")
+        self.assertEqual(APP_BUILD, "2026-12-14.1-organized-ui")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_library_ui_present(self):
         for text in ('data-nav="library"', 'id="view-library"',
-                     "Library — all your books", 'id="librarySearch"',
+                     "Every book in one place", 'id="librarySearch"',
                      'id="libraryType"', 'id="libraryStatus"',
                      'id="libraryTag"', 'id="libraryCollection"',
                      'id="libraryFavorite"', "Bulk export selected",
