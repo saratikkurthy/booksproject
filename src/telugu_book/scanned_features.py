@@ -434,9 +434,21 @@ def find_duplicate_pages(pages, threshold: float = 0.92) -> list[dict]:
     group of 2+ pages whose pairwise similarity reaches
     ``threshold`` (exact fingerprint matches score 1.0).  Blank pages
     are ignored -- every blank page "matches" every other.
+
+    Candidate pairs come from a word-trigram inverted index, never an
+    all-pairs scan: similarity is max(jaccard, (jaccard+seq)/2), so
+    reaching ``threshold`` needs jaccard >= 2*threshold-1; pairs below
+    that cannot qualify and their (quadratic) SequenceMatcher ratio is
+    never computed.  The old all-pairs version ran SequenceMatcher on
+    ~254k page pairs for a 713-page book and looked stuck for hours
+    after the last correction-checkpoint log line.
     """
-    coerced = [p for p in _coerce_pages(pages)
-               if len(normalize_page_text(p["text"])) >= 20]
+    coerced, normalized = [], []
+    for page in _coerce_pages(pages):
+        text = normalize_page_text(page["text"])
+        if len(text) >= 20:
+            coerced.append(page)
+            normalized.append(text)
     parent = list(range(len(coerced)))
 
     def find(i):
@@ -445,18 +457,53 @@ def find_duplicate_pages(pages, threshold: float = 0.92) -> list[dict]:
             i = parent[i]
         return i
 
+    fingerprints = [hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    for text in normalized]
+    shingles = [_token_shingles(text.split()) for text in normalized]
     pair_similarity: dict[tuple[int, int], float] = {}
-    fingerprints = [page_fingerprint(p["text"]) for p in coerced]
-    for i in range(len(coerced)):
-        for j in range(i + 1, len(coerced)):
-            if fingerprints[i] == fingerprints[j]:
-                similarity = 1.0
-            else:
-                similarity = text_similarity(coerced[i]["text"],
-                                             coerced[j]["text"])
-            if similarity >= threshold:
-                pair_similarity[(i, j)] = similarity
-                parent[find(i)] = find(j)
+
+    def record(i: int, j: int, similarity: float) -> None:
+        if similarity >= threshold:
+            pair_similarity[(i, j)] = similarity
+            parent[find(i)] = find(j)
+
+    # Exact matches first (also covers pages too short for shingles).
+    by_fingerprint: dict[str, list[int]] = {}
+    for i, fp in enumerate(fingerprints):
+        by_fingerprint.setdefault(fp, []).append(i)
+    for members in by_fingerprint.values():
+        for a in members:
+            for b in members:
+                if a < b:
+                    record(a, b, 1.0)
+    # Near-duplicates: count shared trigrams through the index.
+    min_jaccard = max(0.0, 2 * threshold - 1)
+    index: dict[tuple, list[int]] = {}
+    for i, page_shingles in enumerate(shingles):
+        for shingle in page_shingles:
+            index.setdefault(shingle, []).append(i)
+    shared: dict[tuple[int, int], int] = {}
+    for members in index.values():
+        if len(members) > 50:
+            continue  # boilerplate trigram; carries no duplicate signal
+        for pos, a in enumerate(members):
+            for b in members[pos + 1:]:
+                key = (a, b) if a < b else (b, a)
+                shared[key] = shared.get(key, 0) + 1
+    for (i, j), common in shared.items():
+        if (i, j) in pair_similarity:
+            continue
+        union = len(shingles[i]) + len(shingles[j]) - common
+        jaccard = common / union if union else 0.0
+        if jaccard < min_jaccard:
+            continue
+        if jaccard >= threshold:
+            record(i, j, round(jaccard, 4))
+            continue
+        seq = difflib.SequenceMatcher(
+            None, normalized[i][:4000], normalized[j][:4000],
+            autojunk=False).ratio()
+        record(i, j, round(max(jaccard, 0.5 * jaccard + 0.5 * seq), 4))
     groups: dict[int, list[int]] = {}
     for i in range(len(coerced)):
         groups.setdefault(find(i), []).append(i)
@@ -474,7 +521,6 @@ def find_duplicate_pages(pages, threshold: float = 0.92) -> list[dict]:
         })
     result.sort(key=lambda group: group["pages"][0])
     return result
-
 
 def image_fingerprint(image, hash_size: int = 8) -> str:
     """Average-hash fingerprint of a page image, as hex.

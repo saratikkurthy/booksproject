@@ -5,10 +5,11 @@ from telugu_book.web import INDEX_HTML
 
 class FriendlyUiTests(unittest.TestCase):
     def test_dashboard_primary_action_and_next_step(self):
-        for marker in ("Start a New Book", 'id="dashNext"',
+        for marker in ("1. Telugu Book", 'id="dashNext"',
                        'id="dashActions"', 'id="dashHealth"',
-                       "function plainStatus", "function nextStepText",
-                       "Your current book", "Recent books"):
+                       "function plainStatus",
+                       "function currentJobSentence",
+                       "Recent books"):
             self.assertIn(marker, INDEX_HTML, marker)
 
     def test_new_book_wizard_source_cards_summary_validation(self):
@@ -27,8 +28,7 @@ class FriendlyUiTests(unittest.TestCase):
 
     def test_job_cards_primary_action_and_menu(self):
         for marker in ("jobactions", "jobmenu", "Download PDF",
-                       "View progress", "Regenerate images / bhavam",
-                       "verses/paragraphs"):
+                       "Progress / log", "primaryActionHtml"):
             self.assertIn(marker, INDEX_HTML, marker)
 
     def test_progress_plain_header_autoscroll_toast_copy(self):

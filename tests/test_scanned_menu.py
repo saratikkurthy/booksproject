@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedMenuTests(unittest.TestCase):
     def test_build_marker_bumped(self):
-        self.assertEqual(APP_BUILD, "2026-12-10.9-studio-partial-load")
+        self.assertEqual(APP_BUILD, "2026-12-13.3-stuck-scan-heartbeat")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_separate_sidebar_and_mobile_menu(self):
@@ -29,7 +29,10 @@ class ScannedMenuTests(unittest.TestCase):
         new_book = section("view-new", "view-scanned")
         self.assertNotIn("conversionMode", new_book)
         self.assertNotIn("Conversion mode", new_book)
-        self.assertNotIn("Scanned PDF → Text PDF", new_book)
+        # A prominent link card to the separate scanned page is fine;
+        # conversion options themselves must not live in New Book.
+        self.assertIn("Scanned PDF → Text PDF only — fast", new_book)
+        self.assertIn('data-go="scanned"', new_book)
         self.assertNotIn("$('conversionMode')", INDEX_HTML)
 
     def test_dedicated_page_is_simple_plain_ocr_only(self):

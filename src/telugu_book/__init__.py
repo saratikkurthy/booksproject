@@ -5,7 +5,7 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-10.9-studio-partial-load"
+APP_BUILD = "2026-12-13.3-stuck-scan-heartbeat"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
     "(Book Studio loads running/large books in lightweight partial "
