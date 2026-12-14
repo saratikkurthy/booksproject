@@ -149,9 +149,11 @@ class WebUnitTests(unittest.TestCase):
         self.assertEqual(parse_progress("page 1/2 (PDF page 107): rendering/OCR")[0], "ocr")
         self.assertEqual(parse_progress("verse 1/1: pratipadartha/tatparyam/vivaranam/bhavam")[0],
                          "generation")
+        # Page index is not a completed count (parallel correction
+        # finishes out of order), so no percent is derived from it.
         self.assertEqual(
             parse_progress("page 2/4: correction complete"),
-            ("correction", 42.5))
+            ("correction", None))
         self.assertEqual(
             parse_progress("verse 9 done (2/4 generation complete; x)"),
             ("generation", 67.0))
@@ -177,7 +179,7 @@ class WebIntegrationTests(unittest.TestCase):
                 with urllib.request.urlopen(base + "/") as resp:
                     html = resp.read().decode("utf-8")
                 self.assertIn("Chat with the processed file", html)
-                self.assertIn("Selected job progress", html)
+                self.assertIn("jobSentence", html)
                 self.assertIn("Local model (new jobs only)", html)
                 self.assertIn("Model for resume / new / unfinished pages", html)
                 self.assertIn("Parallel workers", html)

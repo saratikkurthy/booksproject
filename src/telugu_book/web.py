@@ -121,18 +121,95 @@ def _default_from(models: list[str]) -> str:
 
 def default_model(models: list[str] | None = None) -> str:
     return _default_from(available_models() if models is None else models)
-STAGES = [
-    ("queued", "Queued"),
-    ("download", "Download / upload / fetch audio"),
-    ("transcription", "Local transcription (YouTube)"),
-    ("ocr", "OCR pages"),
-    ("correction", "LLM OCR correction"),
-    ("segmentation", "Segmentation"),
-    ("generation", "Telugu generation / translation"),
-    ("images", "Local images"),
-    ("book", "Word + PDF build"),
-    ("done", "Done — chat ready"),
+# Selected-job progress stages, per job type: only the steps that job
+# actually runs, in plain words.  A PDF book never transcribes YouTube
+# audio, and a scanned Text PDF conversion never generates meanings or
+# images, so those steps are not shown (or ticked) for them.
+STAGES_PDF_BOOK = [
+    ("download", "Upload"),
+    ("ocr", "OCR"),
+    ("correction", "Correction"),
+    ("segmentation", "Segmentation (no model call)"),
+    ("generation", "Telugu meanings"),
+    ("images", "Images"),
+    ("book", "Word/PDF"),
 ]
+STAGES_SCANNED = [
+    ("download", "Upload"),
+    ("ocr", "OCR"),
+    ("book", "Searchable Text PDF (no model call)"),
+]
+STAGES_WEBSITE = [
+    ("download", "Fetch"),
+    ("extract", "Extract"),
+    ("generation", "Telugu meanings"),
+    ("images", "Images"),
+    ("book", "Book"),
+]
+STAGES_YOUTUBE = [
+    ("download", "Fetch audio"),
+    ("transcription", "Transcribe"),
+    ("generation", "Telugu"),
+    ("images", "Images"),
+    ("book", "Book"),
+]
+STAGES_IMPORT = [
+    ("download", "Import"),
+    ("extract", "Extract"),
+    ("generation", "Telugu meanings"),
+    ("images", "Images"),
+    ("book", "Book"),
+]
+# Back-compat default (PDF book) for older clients of /api/jobs.
+STAGES = STAGES_PDF_BOOK
+
+
+def job_kind(job: dict) -> str:
+    """scanned | website | youtube | import | pdf -- drives stage list."""
+    if (job.get("options") or {}).get("conversion_mode") == "telugu-text":
+        return "scanned"
+    source_type = job.get("source_type") or "upload"
+    if source_type in {"website", "youtube", "import"}:
+        return source_type
+    return "pdf"
+
+
+def stages_for_job(job: dict) -> list:
+    """Only the stages this job type runs; Images hidden when off."""
+    kind = job_kind(job)
+    stages = {
+        "scanned": STAGES_SCANNED,
+        "website": STAGES_WEBSITE,
+        "youtube": STAGES_YOUTUBE,
+        "import": STAGES_IMPORT,
+    }.get(kind, STAGES_PDF_BOOK)
+    if kind != "scanned" and not (job.get("options") or {}).get(
+            "images", True):
+        stages = [s for s in stages if s[0] != "images"]
+    return [list(s) for s in stages]
+
+
+def stage_label(job: dict) -> str:
+    """Plain label for the job's current stage (never the raw key)."""
+    stage = job.get("stage") or "queued"
+    if stage == "queued":
+        return "Queued"
+    if stage == "done":
+        return "Done"
+    for key, label in stages_for_job(job):
+        if key == stage:
+            return label
+    # Stage from another job type (stale/legacy): map to the closest
+    # step this job actually has instead of showing an irrelevant one.
+    fallback = {"transcription": "generation", "extract": "segmentation",
+                "segmentation": "extract", "correction": "ocr",
+                "ocr": "extract", "generation": "book",
+                "images": "book", "download": "download"}
+    wanted = fallback.get(stage)
+    for key, label in stages_for_job(job):
+        if key == wanted:
+            return label
+    return "Working"
 
 
 def _now() -> float:
@@ -1175,6 +1252,8 @@ class JobManager:
             == "telugu-text"
             and (self.job_dir(job["id"]) / "input.pdf").is_file()
             else "")
+        out["stages"] = stages_for_job(job)
+        out["stage_label"] = stage_label(job)
         out["queue_position"] = self.job_queue.position(job["id"])
         out["queued"] = job["id"] in self.job_queue.queued_ids()
         return out
@@ -1444,6 +1523,104 @@ class JobManager:
         self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
         self._save(job)
         return job
+
+
+    def convert_source_to_text_pdf(self, job: dict) -> dict:
+        """Queue a fast scanned-only conversion of an existing PDF job.
+
+        Creates a NEW telugu-text job reusing the source job's input.pdf
+        (copied, so the original job is untouched) and its per-page OCR
+        checkpoints where present.  No translation/meanings/images and
+        no LLM correction, so it is OCR-only fast.  It goes through the
+        normal queue: one heavy job at a time, so a running book job is
+        never disturbed -- this conversion simply waits its turn.
+        """
+        options_in = job.get("options") or {}
+        if options_in.get("conversion_mode") == "telugu-text":
+            raise ValueError(
+                "This job is already a Scanned PDF -> Text PDF "
+                "conversion; Resume it instead.")
+        if job.get("source_type") in {"website", "youtube", "import"}:
+            raise ValueError(
+                "Scanned PDF -> Text PDF only works for PDF book jobs; "
+                "this job has no source PDF.")
+        src_dir = self.job_dir(job["id"])
+        src_pdf = src_dir / "input.pdf"
+        if not src_pdf.is_file():
+            raise ValueError(
+                "Source PDF not found for this job yet (still "
+                "downloading?); wait for the download, then retry.")
+        lang_map = {"sanskrit": "sanskrit", "hindi": "hindi",
+                    "english": "english", "telugu": "telugu",
+                    "auto": "auto"}
+        scanned_lang = lang_map.get(
+            str(options_in.get("source_language") or "sanskrit").lower(),
+            "auto")
+        base_name = str(options_in.get("output_name") or "telugu-book")
+        output_name = (base_name + "-text")[:80]
+        title = str(job.get("title") or "Telugu Book")
+        new_job = self.create_job(
+            {
+                "conversion_mode": "telugu-text",
+                "scanned_ocr_language": scanned_lang,
+                "scanned_outputs": "searchable,txt",
+                "scanned_pdf_quality": "balanced",
+                "source_language": "telugu",
+                "title": f"{title} — Text PDF only",
+                "output_name": output_name,
+                "pages": options_in.get("pages") or "",
+                "sample": False,
+                "ocr": True,
+                "force_ocr": bool(options_in.get("force_ocr")),
+                "ocr_correction": False,
+                "images": False,
+                "include_glossary": False,
+                "model": "", "quality_model": "", "review_model": "",
+                "vision_model": "", "correction_model": "",
+                "dpi": options_in.get("dpi") or 300,
+                "preprocess": options_in.get("preprocess", True),
+                "split_spreads": options_in.get("split_spreads") or "auto",
+                "workers": options_in.get("workers") or 4,
+                "retry_failed": True,
+            },
+            {"type": "upload",
+             "name": job.get("source_name") or "input.pdf",
+             "title": f"{title} — Text PDF only"})
+        new_dir = self.job_dir(new_job["id"])
+        shutil.copyfile(src_pdf, new_dir / "input.pdf")
+        # Reuse per-page OCR checkpoints from the book job where they
+        # exist.  Copy (never move) only page raw/box files; the
+        # running job keeps writing its own checkpoints undisturbed.
+        copied = 0
+        src_pages = (src_dir / "output"
+                     / f".checkpoint-{base_name}" / "pages")
+        if src_pages.is_dir():
+            dst_pages = (new_dir / "output"
+                         / f".checkpoint-{output_name}" / "pages")
+            dst_pages.mkdir(parents=True, exist_ok=True)
+            for path in sorted(src_pages.glob("page-*.raw.*")):
+                try:
+                    shutil.copyfile(path, dst_pages / path.name)
+                    copied += 1
+                except OSError:
+                    continue
+        new_job["derived_from"] = job["id"]
+        new_job["ocr_checkpoints_copied"] = copied
+        self._save(new_job)
+        running = self._get_active_job_id()
+        self.emit(
+            new_job, "status",
+            "Scanned PDF -> Text PDF only (fast, OCR only; no "
+            "translation, meanings or images) queued from "
+            f"“{title}”. Source PDF reused; {copied} OCR checkpoint "
+            "file(s) copied for reuse."
+            + (" Another job is running, so this waits in the queue "
+               "(one heavy job at a time) and starts automatically "
+               "after it -- or stop that job to run this first."
+               if running and running != new_job["id"] else ""),
+            stage="queued", progress=0)
+        self.start(new_job)
+        return new_job
 
     def start(self, job: dict, uploaded_bytes: bytes | None = None) -> None:
         """Queue the job; one heavy job runs at a time, in queue order."""
@@ -3507,6 +3684,9 @@ class JobManager:
                           else "PDF ready; starting processing",
                           stage=("transcription"
                                  if job.get("source_type") == "youtube"
+                                 else "extract"
+                                 if job.get("source_type")
+                                 in {"website", "import"}
                                  else "ocr"), progress=10)
                 job["status"] = "running"
                 options = _options_from(
@@ -3551,8 +3731,13 @@ class JobManager:
 
     def _pipeline_event(self, job: dict, message: str) -> None:
         stage, progress = parse_progress(
-            message, images=bool(job["options"].get("images", True)))
-        self.emit(job, "log", message, stage=stage, progress=progress)
+            message, images=bool(job["options"].get("images", True)),
+            kind=job_kind(job))
+        # Unrecognized log lines keep the current stage: resetting to
+        # OCR made the selected-job stage look stale/wrong mid-run.
+        self.emit(job, "log", message,
+                  stage=stage or job.get("stage") or "queued",
+                  progress=progress)
 
     # -- chat ---------------------------------------------------------------
     def chat(self, job: dict, question: str) -> dict:
@@ -3592,9 +3777,20 @@ class JobManager:
         return result
 
 
-def parse_progress(message: str, images: bool = True) -> tuple[str, float | None]:
-    """Map a pipeline log line to (stage, overall percent)."""
+def parse_progress(message: str, images: bool = True,
+                   kind: str = "pdf") -> tuple[str | None, float | None]:
+    """Map a pipeline log line to (stage, overall percent).
+
+    Stage is None for lines that do not identify a stage; the caller
+    keeps the job's current stage instead of resetting it (the old
+    OCR fallback made mid-generation jobs look stuck on OCR).
+    ``kind`` is job_kind(): scanned/website/youtube/import/pdf, so a
+    scanned conversion reports only Upload/OCR/Searchable Text PDF
+    stages and a website job reports Fetch/Extract, never OCR.
+    """
     text = message.lower()
+    scanned = kind == "scanned"
+    # -- YouTube fetch / transcribe (YouTube jobs only) ----------------
     match = re.search(r"fetching youtube audio: (\d+)%", text)
     if match:
         return "download", 2 + 8 * int(match.group(1)) / 100
@@ -3608,37 +3804,89 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
     if "transcription model" in text or "splitting youtube audio" in text \
             or "youtube audio chunks" in text \
             or "youtube audio fetched" in text \
-            or "youtube audio checkpoint" in text:
+            or "youtube audio checkpoint" in text \
+            or "youtube transcript preserved" in text:
         return "transcription", None
     if "youtube transcript ready" in text:
         return "transcription", 48
+    # -- Website fetch / extract (website + import jobs) ---------------
+    if "fetching website" in text or "crawling website" in text \
+            or "website chapter" in text:
+        return "download", None
+    if "website fetched" in text or "website extraction" in text \
+            or "website crawl:" in text or "imported" in text:
+        return "extract", None
+    # -- Scanned Text PDF build (scanned jobs only) --------------------
+    if scanned and ("searchable pdf" in text
+                    or "plain text written" in text
+                    or "word document written" in text
+                    or "plain-text pdf written" in text
+                    or "epub written" in text
+                    or "markdown written" in text
+                    or "html written" in text
+                    or "pdf bookmarks" in text
+                    or "file size:" in text
+                    or text.startswith("segmentation:")):
+        return "book", 95
+    # -- Silent-scan heartbeats (checkpoint scans, segmentation) -------
+    if "working: segmentation" in text:
+        return ("extract" if kind in {"website", "import"}
+                else "segmentation"), None
+    if "working: verse-correction checkpoint scan" in text \
+            or "verse-correction checkpoint scan complete" in text:
+        return "correction", None
+    if "working: generation checkpoint scan" in text \
+            or "generation checkpoint scan complete" in text \
+            or "working: quality-flag check" in text:
+        return "generation", None
+    if "working: checking page-correction checkpoints" in text:
+        return ("ocr" if scanned else "correction"), None
+    if scanned and ("working: preparing text pages" in text
+                    or "working: text-page preparation" in text
+                    or "working: checking" in text and "duplicates" in text
+                    or "working: paragraph checkpoints" in text
+                    or "working: building searchable" in text
+                    or "working: searchable text pdf" in text):
+        return "book", 90
+    # -- OCR pages ------------------------------------------------------
     match = re.search(r"page (\d+)/(\d+).*?(rendering/ocr|ocr checkpoint)", text)
     if match:
         done, total = int(match.group(1)), int(match.group(2))
+        if scanned:
+            return "ocr", 10 + 80 * done / max(total, 1)
         return "ocr", 10 + 25 * done / max(total, 1)
-    match = re.search(r"page (\d+)/(\d+): correction complete", text)
-    if match:
-        done, total = int(match.group(1)), int(match.group(2))
-        return "correction", 35 + 15 * done / max(total, 1)
-    match = re.search(r"page (\d+)/(\d+): (ocr correction|correction checkpoint)", text)
-    if match:
-        # Parallel pages finish out of order; a start/reuse line must not
-        # move the bar backwards or claim later pages are already done.
-        return "correction", None
+    # -- Correction (page + verse level) --------------------------------
+    # Parallel correction finishes pages out of order, so "page
+    # 713/713: correction complete" can arrive while most pages are
+    # still pending.  The number is the page index, not a completed
+    # count: report the stage only, never a percent from it (that
+    # pinned the bar at 50% and looked like the final page was done).
+    if re.search(r"page \d+/\d+: (correction complete|ocr correction"
+                 r"|correction checkpoint|identical page correction)", text) \
+            or "parallel ocr correction" in text \
+            or "verse-level ocr correction" in text \
+            or "verse ocr correction" in text \
+            or "corrected page" in text:
+        return ("ocr" if scanned else "correction"), None
     if text.startswith("segmentation:"):
-        return "segmentation", 52
+        return ("extract" if kind in {"website", "import"}
+                else "segmentation"), 52
+    # -- Telugu meanings / translation ----------------------------------
     match = re.search(r"\((\d+)/(\d+) generation complete", text)
     if match:
         done, total = int(match.group(1)), int(match.group(2))
         end = 82 if images else 94
         return "generation", 52 + (end - 52) * done / max(total, 1)
-    match = re.search(r"verse (\d+)/(\d+)", text)
-    if match and ("pratipadartha" in text or "done" in text
-                  or "previously failed" in text):
+    if "parallel verse generation" in text \
+            or "parallel paragraph generation" in text \
+            or text.startswith("generation mode:") \
+            or "quality auto-flag" in text \
+            or "selective re-run" in text:
         return "generation", None
-    if re.search(r"paragraph \d+/\d+", text) and (
-            "telugu translation" in text or "done" in text
-            or "previously failed" in text):
+    if re.search(r"(verse|paragraph) \d+/\d+", text) and (
+            "pratipadartha" in text or "telugu translation" in text
+            or "done" in text or "previously failed" in text
+            or "source chars" in text or "checkpoint" in text):
         return "generation", None
     match = re.search(r"regenerate bhavam (\d+)/(\d+)", text)
     if match:
@@ -3646,6 +3894,7 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
         return "generation", 10 + 80 * max(done - 1, 0) / max(total, 1)
     if text.startswith("regenerate bhavam"):
         return "generation", 8
+    # -- Images ----------------------------------------------------------
     match = re.search(r"regenerate images (\d+)/(\d+)", text)
     if match:
         done, total = int(match.group(1)), int(match.group(2))
@@ -3656,6 +3905,9 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
             or "image skipped" in text or text.startswith("images skipped") \
             or text.startswith("local images:"):
         return "images", 88
+    # -- Book build -------------------------------------------------------
+    if "book introduction" in text:
+        return "book", 94
     if "word book written" in text:
         return "book", 96
     if "pdf book written" in text or "toc page numbers" in text:
@@ -3663,8 +3915,9 @@ def parse_progress(message: str, images: bool = True) -> tuple[str, float | None
     if text.startswith("done:"):
         return "done", 100
     if "ollama reachable" in text or "llama.cpp" in text:
-        return "ocr", 10
-    return "ocr", None
+        return ("extract" if kind in {"website", "import", "youtube"}
+                else "ocr"), 10
+    return None, None
 
 
 # --------------------------------------------------------------------------
@@ -5191,6 +5444,19 @@ class WebApp:
                                 options=payload.get("options") or payload)
                             self.send_json({"job": manager.public(job)})
                     elif match := re.fullmatch(
+                            r"/api/jobs/([a-f0-9]{12})/convert-text-pdf",
+                            path):
+                        if not self.require_role("create"):
+                            return
+                        if not self.block_if_installing():
+                            return
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            new_job = manager.convert_source_to_text_pdf(job)
+                            self.send_json(
+                                {"job": manager.public(new_job),
+                                 "source_job_id": job["id"]})
+                    elif match := re.fullmatch(
                             r"/api/jobs/([a-f0-9]{12})/regenerate-images",
                             path):
                         if not self.require_role("regenerate"):
@@ -5950,6 +6216,23 @@ h3{color:var(--navy)}
 a{color:var(--blue);font-weight:650}
 .empty{border:1.5px dashed var(--line2);border-radius:16px;padding:30px 18px;text-align:center;color:var(--muted);background:#f7f9ff;line-height:1.7}
 .pill{display:inline-block;background:#e3ebff;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:700;color:#2446b8;margin-right:6px}
+/* ---------- simple home: two choices + current job ---------- */
+.bigchoices{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+.bigchoice{text-align:left;background:#fff;border:2px solid var(--line2);border-radius:20px;padding:26px;color:var(--ink);box-shadow:var(--shadow);min-height:150px}
+.bigchoice:hover{border-color:var(--gold);filter:none;transform:translateY(-2px)}
+.bigchoice .bctitle{display:block;font-size:24px;font-weight:850;color:var(--navy);margin-bottom:8px;line-height:1.2}
+.bigchoice .bcdesc{display:block;font-size:15px;color:var(--muted);line-height:1.55;font-weight:550}
+.bigchoice .bcspeed{display:inline-block;margin-top:14px;font-size:13px;font-weight:800;border-radius:99px;padding:4px 12px;background:#fdecea;color:#b3261e}
+.bigchoice.fast .bcspeed{background:#e6f6ee;color:var(--ok)}
+.currentjob{background:#fff;border:1px solid var(--line);border-radius:20px;padding:24px;margin-bottom:16px;box-shadow:var(--shadow)}
+.currentjob .cjsentence{font-size:19px;line-height:1.55;color:var(--navy);font-weight:650}
+.currentjob .cjnext{font-size:15px;color:var(--muted);line-height:1.55;margin-top:6px}
+.currentjob .cjwaiting{font-size:15px;color:#8a6d00;background:var(--goldsoft);border:1px solid rgba(201,162,39,.45);border-radius:12px;padding:10px 14px;margin-top:12px;line-height:1.5}
+.currentjob .cjrow{display:flex;align-items:center;gap:14px;margin:16px 0 4px}
+.currentjob .cjrow .bar{flex:1}
+#dashActions{margin-top:16px}
+#dashActions button,#dashActions a.btn{font-size:16px;font-weight:800;padding:13px 26px;border-radius:13px}
+@media(max-width:760px){.bigchoices{grid-template-columns:1fr}}
 /* ---------- hero & stats ---------- */
 .hero{position:relative;overflow:hidden;color:#fff;border-radius:24px;padding:30px;margin-bottom:18px;
 background:radial-gradient(620px 300px at 92% -20%,rgba(236,210,122,.5),transparent 60%),
@@ -6180,6 +6463,8 @@ background:linear-gradient(145deg,var(--gold2),var(--gold));color:var(--navy);fo
 .scan-empty{grid-column:1/-1;text-align:center;border:1.5px dashed var(--line2);border-radius:15px;padding:24px 16px;color:var(--muted);background:#fff}
 @media(max-width:560px){.scan-library{padding:13px}.scan-book-card{grid-template-columns:58px 1fr}.scan-thumb{width:58px;height:78px}.scan-library-tools{display:grid}.scan-sort select{flex:1}}
 .scan-editor{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:13px;margin-top:12px}.scan-editor img{width:100%;border:1px solid var(--line);border-radius:12px}.conf-low{background:#ffe1e0;border-radius:4px;padding:1px 3px;cursor:pointer}.conf-mid{background:#fff3c4;border-radius:4px;padding:1px 3px;cursor:pointer}.scan-word{cursor:pointer}
+.fastscan{border:2px solid var(--gold);background:linear-gradient(145deg,#fff8e6,#fff);border-radius:19px;padding:20px 22px;margin-bottom:18px}
+.fastscan h2{margin:0 0 6px;font-size:21px}.fastscan p{margin:0 0 12px;line-height:1.55}
 .scanned-download{margin-top:12px}
 .scanned-download a.primary-download{display:flex;align-items:center;gap:12px;padding:18px;font-size:18px;font-weight:850;color:var(--navy);text-decoration:none;background:linear-gradient(145deg,#fff8e6,#fff);border:2px solid var(--gold);border-radius:15px}
 .scanned-download .dlsize{margin-left:auto;color:var(--muted);font-size:13px;font-weight:700;white-space:nowrap}
@@ -6300,17 +6585,25 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div><div id="pageTitle">Dashboard</div><div class="topsub" id="pageSub">Sanskrit · Telugu · Hindi · English → Telugu book</div></div><div id="topJobPill"></div><button type="button" class="topnew" data-go="new">＋ New Book</button></div>
 <main>
 <section class="view" id="view-dashboard" data-view="dashboard">
- <div class="hero"><div class="hero-grid">
-  <div><h2>Make a Telugu book</h2>
-  <p>Choose a Sanskrit, Telugu, Hindi or English book, webpage or YouTube video. Everything runs locally on this Mac — just follow the three steps.</p>
-  <button type="button" class="primary" data-go="new">＋ Start a New Book</button></div>
-  <div class="heropanel"><div class="herolabel">Your current book</div>
-   <div id="dashSelected">No book selected yet.</div>
-   <div class="herobar"><div class="bar"><i id="dashProgressFill" style="width:0%"></i></div><span id="dashProgressText">0%</span></div>
-   <div id="dashNext" class="nextstep">Tap <b>Start a New Book</b>, or pick a book below.</div>
-   <div id="dashActions"></div>
-   <p class="helptext" id="dashHealth">Checking setup…</p></div>
- </div></div>
+ <div class="bigchoices">
+  <button type="button" class="bigchoice" data-go="new">
+   <span class="bctitle">1. Telugu Book</span>
+   <span class="bcdesc">Full Telugu book with meanings (pratipadartha, tatparyam, vivaranam, bhavam) and images.</span>
+   <span class="bcspeed">Slow — large books can take days</span></button>
+  <button type="button" class="bigchoice fast" data-go="scanned">
+   <span class="bctitle">2. Scanned PDF → Text PDF only</span>
+   <span class="bcdesc">Searchable text PDF only. No translation, no meanings, no images.</span>
+   <span class="bcspeed">Fast — minutes to about an hour</span></button>
+ </div>
+ <div class="currentjob">
+  <div class="cjsentence" id="dashSelected">No job yet. Choose 1 or 2 above to start.</div>
+  <div class="cjrow"><div class="bar"><i id="dashProgressFill" style="width:0%"></i></div><strong id="dashProgressText">0%</strong></div>
+  <div class="cjnext" id="dashNext"></div>
+  <div class="cjwaiting" id="dashWaiting" hidden></div>
+  <div id="dashActions"></div>
+ </div>
+ <details class="compact"><summary>Details — stats, queue, recent books, setup</summary>
+  <p class="helptext" id="dashHealth">Checking setup…</p>
  <div class="statgrid">
   <div class="stat"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></div><span id="dashTotal">0</span><label>Books / jobs</label></div>
   <div class="stat gold"><div class="staticon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></div><span id="dashUnits">0</span><label>Verses / paragraphs</label></div>
@@ -6327,7 +6620,8 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
     <p><button type="button" class="secondary" data-go="library">Open Library</button></p></div>
   </div>
  </div>
-<div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Start with New Book.</div></div>
+<div class="card"><h2>Recent books</h2><div id="dashJobs" class="jobgrid">No jobs yet. Choose 1 or 2 above.</div></div>
+ </details>
 </section>
 <section class="view" id="view-library" data-view="library" hidden>
  <div class="card"><h2>Library — all your books</h2>
@@ -6695,6 +6989,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 </section>
 <section class="view narrow" id="view-new" data-view="new" hidden>
  <div class="card">
+  <p class="helptext" style="margin:0 0 14px">Only need searchable text, no meanings? <button type="button" class="secondary" data-go="scanned">⚡ Scanned PDF → Text PDF only — fast</button></p>
   <div class="wizardsteps" aria-label="Three steps"><span><b>1</b> Choose source</span><span><b>2</b> Language &amp; pages</span><span><b>3</b> Model, images &amp; start</span></div>
   <div class="stephead" style="margin-top:0"><span class="step">1</span>Where is your book?</div>
   <div class="tabs sourcecards" role="group" aria-label="Choose source type"><button id="tabLocal" class="active"><span class="srcicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg></span><span class="srctitle">PDF file</span><span class="srcdesc">A book PDF saved on this computer</span></button>
@@ -6808,6 +7103,17 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <div class="scan-badges"><span>Same look</span><span>Smaller file</span><span>Selectable text</span><span>Plain OCR only — no translation</span></div>
   </div>
   <div id="teluguOcrSetupHint" class="setupbanner" role="status">Checking Telugu OCR (tesseract tel)…</div>
+  <h3 style="margin:4px 0 10px;font-size:20px">Convert a new scanned PDF</h3>
+  <div class="dropzone" id="scannedDropzone" role="button" tabindex="0" aria-label="Choose or drop a scanned PDF">
+   <div class="dz-title">Select new PDF — Drop your scanned PDF here</div>
+   <button class="primary" type="button" id="selectNewPdfBtn" style="font-size:18px;padding:14px 26px;margin:10px 0">Select new PDF</button>
+   <div class="dz-sub">or click to choose one/multiple PDFs · batch queue · large books are fine</div>
+   <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf" multiple hidden><input id="scannedFolder" type="file" accept="application/pdf,.pdf" webkitdirectory multiple hidden><button class="secondary" type="button" id="scannedFolderBtn">Choose folder of PDFs (batch)</button>
+  </div>
+  <div class="fileinfo" id="scannedFileInfo" role="status"></div>
+  <label>Or PDF link</label>
+  <input id="scannedPdfUrl" placeholder="Direct PDF link or archive.org book link">
+  <p class="helptext">Choose a file <b>or</b> paste a link — not both.</p>
   <section class="scan-library" aria-labelledby="scanLibraryTitle">
    <div class="scan-library-head"><div><h3 id="scanLibraryTitle">Already scanned books</h3><p>Tap a book to select it. Download, Resume or Edit in one click.</p></div><span class="scan-count" id="scannedCount" aria-live="polite"></span></div>
    <div class="scan-library-tools">
@@ -6823,15 +7129,6 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    </div>
    <div class="recent-scan scan-book-grid" id="scannedRecent" aria-live="polite"><span class="muted">No scanned conversions yet.</span></div>
   </section>
-  <div class="dropzone" id="scannedDropzone" role="button" tabindex="0" aria-label="Choose or drop a scanned PDF">
-   <div class="dz-title">Drop your scanned PDF here</div>
-   <div class="dz-sub">or click to choose one/multiple PDFs · batch queue · large books are fine</div>
-   <input id="scannedPdfFile" type="file" accept="application/pdf,.pdf" multiple hidden><input id="scannedFolder" type="file" accept="application/pdf,.pdf" webkitdirectory multiple hidden><button class="secondary" type="button" id="scannedFolderBtn">Choose folder of PDFs (batch)</button>
-  </div>
-  <div class="fileinfo" id="scannedFileInfo" role="status"></div>
-  <label>Or PDF link</label>
-  <input id="scannedPdfUrl" placeholder="Direct PDF link or archive.org book link">
-  <p class="helptext">Choose a file <b>or</b> paste a link — not both.</p>
   <div class="scan-grid">
    <div class="scan-card"><h3>Pages</h3>
     <label>Page range</label><input id="scannedPages" placeholder="1-5 sample · blank = full PDF">
@@ -6915,17 +7212,24 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <button type="button" class="filterchip" data-job-filter="failed">Failed<span class="fcount" id="fcFailed"></span></button>
   </div></div>
   <div id="jobs" class="jobgrid">No jobs yet.</div></div>
- <div class="card"><h2>Selected job progress</h2>
-  <div id="jobTitle" class="muted">Select or start a job.</div>
+ <div class="card">
+  <div class="cjsentence" id="jobSentence" style="font-size:19px;line-height:1.55;color:var(--navy);font-weight:650">Select a book above.</div>
+  <div class="cjwaiting" id="jobWaiting" hidden style="font-size:15px;color:#8a6d00;background:var(--goldsoft);border:1px solid rgba(201,162,39,.45);border-radius:12px;padding:10px 14px;margin-top:12px;line-height:1.5"></div>
   <div class="row" style="margin:12px 0"><div class="bar"><i id="progressFill" style="width:0%"></i></div>
   <strong id="progressText" style="flex:0 0 58px;text-align:right">0%</strong></div>
+  <div class="row"><button id="resume" disabled>Resume</button>
+  <button id="stopImages" disabled>Stop</button></div>
+  <details class="compact" style="margin-top:16px"><summary>Details — stages, log detail, more actions</summary>
+  <div id="jobTitle" class="muted"></div>
   <div id="detail"></div><div id="stages" class="stages"></div>
   <div id="stats" class="muted"></div>
-  <div class="row"><button class="secondary" id="resume" disabled>Resume</button>
+  <div class="row">
   <button class="secondary" id="goRegenerateImages" disabled>Regenerate images</button>
   <button class="secondary" id="goRegenerateBhavam" disabled>Regenerate bhavam</button>
-  <button class="secondary" id="stopImages" disabled>Stop</button>
-  <button class="secondary" id="delete" disabled>Delete job</button></div>
+  <button class="secondary" id="delete" disabled>Delete job</button>
+  <button class="secondary" id="convertTextPdfBtn" disabled>⚡ Convert source to Text PDF only (fast, no translation)</button></div>
+  <p class="muted">Fast option: OCR-only searchable Text PDF + TXT from this book's source PDF, reusing finished OCR. No translation/meanings/images. It queues after any running job (one heavy job at a time); stop the running job first if you want this to run now.</p>
+  </details>
   <details class="advanced"><summary>Resume / process more pages — settings</summary>
   <label>Process more pages in this same book/job</label>
   <div class="row"><input id="morePages" placeholder="35-39 · blank = full book">
@@ -7227,7 +7531,8 @@ $('menuToggle').onclick=()=>{if(window.innerWidth<=900)document.body.classList.t
 $('scrim').onclick=()=>document.body.classList.remove('nav-open');
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),3400)}
 function plainStatus(j){if(!j)return'No book selected';const p=Math.round(j.progress||0);
-if(['running','queued','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage||'processing'}`;
+if(j.status==='queued')return `Waiting to start — ${p}% done so far`;
+if(['running','downloading'].includes(j.status))return `Working… ${p}% — ${j.stage_label||j.stage||'processing'}`;
 if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?((j.file_sizes||{}).searchable_stale?'Finished — Resume to regenerate the smaller searchable PDF':'Finished ✓ — searchable PDF is ready below'):'Finished ✓ — your Telugu book is ready';
 if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`;
 if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
@@ -7239,47 +7544,65 @@ if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pag
 if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
 return'<b>What next:</b> open My Books and tap Resume.'}
 function badge(st){const k=['queued','running','downloading','done','failed','error','interrupted'].includes(st)?st:'idle';return `<span class="badge ${k}">${esc(st||'idle')}</span>`}
-function jobCard(j,go){const p=Math.round(j.progress||0);const o=j.options||{};const model=o.model||'';
-const lang=(o.source_language||'sanskrit');const chip=(t,cls,title)=>t?`<span class="chip ${cls||''}"${title?` title="${esc(title)}"`:''}>${esc(t)}</span>`:'';
-const r=j.report||{};const counts=r.verses_found?chip(`${r.verses_found} verses/paragraphs`)+chip(r.failed_verses?`${r.failed_verses} failed`:'0 failed')+chip(r.quality_flagged_verses?`${r.quality_flagged_verses} flagged`:''):'';
+
+function jobKindLabel(j){return (j.options||{}).conversion_mode==='telugu-text'?'Scanned PDF → Text PDF only':j.source_type==='youtube'?'YouTube → Telugu book':j.source_type==='website'?'Webpage → Telugu book':'Telugu Book'}
+function runningJob(){return jobs.find(j=>['running','downloading'].includes(j.status))}
+function waitingText(j){if(!j||j.status!=='queued')return'';const run=runningJob();
+if(run&&run.id!==j.id)return `Waiting: “${j.title}” starts after “${run.title}” stops or finishes. Only one job runs at a time.`;
+return `Waiting: “${j.title}” is next in the queue and starts automatically.`}
+function currentJobSentence(j){if(!j)return'No job yet. Choose 1 or 2 above to start.';const p=Math.round(j.progress||0);const kind=jobKindLabel(j);
+if(['running','downloading'].includes(j.status))return `${kind}: “${j.title}” is running — ${j.stage_label||'working'}, ${p}% done.`;
+if(j.status==='queued')return `${kind}: “${j.title}” is waiting to start (${p}% done so far).`;
+if(j.status==='done')return `${kind}: “${j.title}” is finished ✓.`;
+if(j.status==='interrupted')return `${kind}: “${j.title}” is stopped at ${p}%. Finished work is saved.`;
+if(['failed','error'].includes(j.status))return `${kind}: “${j.title}” stopped with an error at ${p}%. Finished work is saved.`;
+return `${kind}: “${j.title}” — ${j.status}, ${p}%.`}
+function whatNextText(j){if(!j)return'';
+if(['running','downloading'].includes(j.status))return'What happens next: it keeps working until it finishes. Keep this Mac awake and plugged in. Press Stop if you want the waiting job to run instead — finished work is saved.';
+if(j.status==='queued')return'What happens next: it starts by itself when the running job stops or finishes. Nothing to press.';
+if(j.status==='done')return'What happens next: download the PDF below.';
+if(j.status==='interrupted')return'What happens next: press Resume to continue from where it stopped.';
+if(['failed','error'].includes(j.status))return'What happens next: press Resume to retry; finished work is kept. Details are under Details.';
+return''}
+function primaryActionHtml(j){if(!j)return'';
 const scanned=(j.options||{}).conversion_mode==='telugu-text';
 const pdf=scanned?(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name)):(j.downloads||[]).find(d=>/\.pdf$/i.test(d.name));
-let primary='';
-if(j.status==='done'&&pdf)primary=`<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}" onclick="event.stopPropagation()">↓ ${scanned?'Download searchable PDF (same look, smaller)':'Download PDF'}</a>`;
-else if(scanned&&j.status==='done')primary=`<button type="button" onclick="event.stopPropagation();resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>`;
-else if(['running','queued','downloading'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('log')">View progress</button>`;
-else if(['interrupted','failed','error'].includes(j.status))primary=`<button type="button" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Resume…</button>`;
-else primary=`<button type="button" class="secondary" onclick="event.stopPropagation();selectJob('${j.id}');showView('jobs')">Open</button>`;
+if(['running','downloading'].includes(j.status))return `<button type="button" onclick="stopJobById('${j.id}')">Stop</button>`;
+if(j.status==='queued')return `<button type="button" class="secondary" onclick="stopJobById('${j.id}')">Cancel waiting job</button>`;
+if(j.status==='done'&&pdf)return `<a class="btn" href="/api/jobs/${j.id}/download/${encodeURIComponent(pdf.name)}">↓ Download PDF</a>`;
+if(j.status==='done')return `<button type="button" onclick="selectJob('${j.id}');showView('downloads')">↓ Download</button>`;
+return `<button type="button" onclick="selectJob('${j.id}');showView('jobs')">Resume</button>`}
+window.stopJobById=async id=>{const r=await fetch(`/api/jobs/${id}/stop`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}toast('Stopping — finished work is saved');await loadJobs(id)};
+function jobCard(j,go){const p=Math.round(j.progress||0);
+const scanned=(j.options||{}).conversion_mode==='telugu-text';
+const wait=waitingText(j);
 const menu=`<details class="jobmenu" onclick="event.stopPropagation()"><summary>More…</summary><div class="menulinks">
 <button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Downloads</button>
 <button type="button" class="secondary" onclick="selectJob('${j.id}');showView('chat')">Chat</button>
-<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('downloads')">Regenerate images / bhavam</button>
-<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('review')">Review</button></div></details>`;
-const initial=esc((j.title||'B').trim().charAt(0).toUpperCase()||'B');
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('log')">Progress / log</button>
+<button type="button" class="secondary" onclick="selectJob('${j.id}');showView('review')">Review</button>${scanned?'':`<button type="button" class="secondary" onclick="event.stopPropagation();convertTextPdf('${j.id}')">⚡ Convert source to Text PDF only (fast)</button>`}</div></details>`;
 return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
-<div class="jobhead"><div class="jobcover" aria-hidden="true">${initial}</div>
-<div class="jobtitlewrap"><span class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</span>
-<div class="jobstatus">${esc(plainStatus(j))}</div></div>${badge(j.status)}</div>
+<div class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</div>
+<div class="jobstatus">${esc(currentJobSentence(j))}</div>
+${wait?`<div class="jobstatus">${esc(wait)}</div>`:''}
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
-<div class="jobmeta">${chip(j.stage)}${chip(lang.charAt(0).toUpperCase()+lang.slice(1))}${chip(j.source_type==='website'?'webpage':j.source_type==='youtube'?'YouTube':'pages '+(o.pages||'full book'))}${counts}${chip(model,'model',model)}</div>
-<div class="jobactions">${primary}${menu}</div></div>`}
+<div class="jobactions">${primaryActionHtml(j)}${menu}</div></div>`}
 function renderDashboard(){$('dashTotal').textContent=jobs.length;
 const sum=k=>jobs.reduce((a,j)=>a+((j.report||{})[k]||0),0);
 $('dashUnits').textContent=sum('verses_found');
 $('dashFailed').textContent=sum('failed_verses')+sum('quality_flagged_verses');
 $('dashImages').textContent=sum('images_generated_or_reused');
-const sel=jobs.find(j=>j.id===selected);
-$('dashSelected').innerHTML=sel?`<b>${esc(sel.title)}</b> — ${esc(plainStatus(sel))}${sel.detail?' · '+esc(sel.detail):''}`:'No book selected yet.';
-$('dashNext').innerHTML=nextStepText(sel);
-const dp=sel?Math.round(sel.progress||0):0;
+const cur=runningJob()||jobs.find(j=>j.status==='queued')||jobs.find(j=>j.id===selected)||jobs[0];
+$('dashSelected').textContent=currentJobSentence(cur);
+$('dashNext').textContent=whatNextText(cur);
+const wait=cur?waitingText(cur):'';
+const queued=jobs.filter(j=>j.status==='queued'&&(!cur||j.id!==cur.id));
+const waitAll=[wait,...queued.map(q=>waitingText(q))].filter(Boolean).join(' ');
+$('dashWaiting').hidden=!waitAll;$('dashWaiting').textContent=waitAll;
+const dp=cur?Math.round(cur.progress||0):0;
 $('dashProgressFill').style.width=dp+'%';$('dashProgressText').textContent=dp+'%';
-$('dashActions').innerHTML=sel?(
- ['running','queued','downloading'].includes(sel.status)?'<button type="button" data-go="log">View progress</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
- sel.status==='done'?'<button type="button" data-go="downloads">↓ Download book</button><button type="button" class="secondary" data-go="chat">Chat about this book</button><button type="button" class="secondary" data-go="jobs">My Books</button>':
- '<button type="button" data-go="jobs">Resume this book…</button><button type="button" class="secondary" data-go="log">View progress</button>')
- :'<button type="button" data-go="new">＋ New Book</button>';
-document.querySelectorAll('#dashActions [data-go]').forEach(b=>b.onclick=()=>showView(b.dataset.go));
-$('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet.<br>Start with <b>New Book</b>.</div>'}
+$('dashActions').innerHTML=primaryActionHtml(cur);
+$('dashJobs').innerHTML=jobs.length?jobs.slice(0,5).map(j=>jobCard(j,true)).join(''):'<div class="empty">No jobs yet. Choose 1 or 2 above.</div>'}
 let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesList=[],moreModelJob=null,imagePanelJob=null,jobFilter='all',jobQuery='';
 let scannedQuery='',scannedFilter='all',scannedSort='recent';
 let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=null;
@@ -7470,6 +7793,7 @@ if(r.preview_text)html+=`<div class="previewbox"><b>First page text preview</b>\
 return html+scannedDownloadHtml(j)}
 function scannedStatusGroup(j){if(['queued','running','downloading'].includes(j.status))return'working';if(['failed','error'].includes(j.status))return'failed';if(j.status==='done'&&!(j.file_sizes||{}).searchable_stale&&(j.downloads||[]).some(d=>/-searchable-scan\.pdf$/i.test(d.name)))return'ready';return'resume'}
 function scannedDate(j){const d=new Date(j.created_at||j.updated_at||'');return isNaN(d)?'':d.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'})}
+window.convertTextPdf=async id=>{if(!confirm('Convert only the source PDF to a searchable Text PDF?\n\nFast OCR only — no translation, no meanings, no images. The original book job is untouched; finished OCR is reused. If another job is running, this queues after it (stop that job first to run this now).'))return;const r=await fetch(`/api/jobs/${id}/convert-text-pdf`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Could not start Text PDF conversion');return}toast('Text PDF only conversion queued — watch it in Scanned PDF → Text PDF');await loadJobs(d.job.id);showView('scanned')};
 window.selectScannedBook=async(id,action)=>{await selectJob(id);showView('scanned');if(action==='edit'){document.querySelector('[data-scan-tab="editor"]')?.click();$('scanEditorPage').value=1;$('scanEditorLoad').click()}else if(action==='open'){$('scannedStatus')?.scrollIntoView({behavior:'smooth',block:'center'})}};
 window.clearScannedSearch=()=>{scannedQuery='';scannedFilter='all';const q=$('scannedSearch');if(q)q.value='';renderScannedRecent()};
 function renderScannedRecent(){const box=$('scannedRecent');if(!box)return;const all=(jobs||[]).filter(isScannedJob);const count=$('scannedCount');if(count)count.textContent=all.length+(all.length===1?' book':' books');
@@ -7490,13 +7814,15 @@ ${sizeCompareText(j)?`<div class="muted" style="font-size:12.5px;margin-top:6px"
 function renderSizeCompare
 (j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned)st.innerHTML=scannedStatusHtml(j);renderScannedRecent()}
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
+$('jobSentence').textContent=currentJobSentence(j)+' '+whatNextText(j);const _jw=waitingText(j);$('jobWaiting').hidden=!_jw;$('jobWaiting').textContent=_jw;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
 const tp=$('topJobPill');tp.style.display='flex';tp.innerHTML=badge(j.status)+`<span>${esc(j.title)} · ${Math.round(j.progress||0)}%</span>`;
-$('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage)}</span> ${esc(j.detail||'')}`+
+$('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage_label||j.stage)}</span> ${esc(j.detail||'')}`+
 (j.error?`<div class="bad">${esc(j.error)}</div>`:'');
-const idx=stages.findIndex(s=>s[0]===j.stage);
-$('stages').innerHTML=stages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
+const jobStages=(j.stages&&j.stages.length)?j.stages:stages;
+const idx=jobStages.findIndex(s=>s[0]===j.stage);
+$('stages').innerHTML=jobStages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?(r.source_type==='youtube'?`YouTube ${(r.youtube&&r.youtube.videos||[]).length} video(s) · transcript: ${esc(r.youtube?r.youtube.transcript_source||'audio':'audio')} · language ${esc(r.source_language||'')} · `:`Pages ${esc((r.pages_processed||[]).join(', '))} ·`)+` Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
 renderSizeCompare(j);
 const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'Main download: the searchable PDF that looks like the original scan, compressed smaller, with selectable text. Optional outputs you selected are below it.':'Telugu PDF, Word document, report and source files appear here when available.';
@@ -7508,6 +7834,7 @@ const runningJob=['queued','running','downloading'].includes(j.status);
 $('goRegenerateImages').disabled=runningJob;$('regenAllImages').disabled=runningJob;$('regenCoverImage').disabled=runningJob;
 $('goRegenerateBhavam').disabled=runningJob;$('regenAllBhavam').disabled=runningJob;
 $('stopImages').disabled=!runningJob;$('stopImages2').disabled=!(runningJob&&j.operation==='regenerate-images');$('stopBhavam').disabled=!(runningJob&&j.operation==='regenerate-bhavam');
+const _ctb=$('convertTextPdfBtn');if(_ctb){_ctb.disabled=isScannedJob(j)||['website','youtube','import'].includes(j.source_type);_ctb.onclick=()=>convertTextPdf(j.id)}
 if(j.options&&j.options.model&&[...$('regenBhavamModel').options].some(o=>o.value===j.options.model))$('regenBhavamModel').value=j.options.model;
 if(j.options&&j.options.workers)$('regenBhavamWorkers').value=String(j.options.workers);
 document.querySelectorAll('[data-scope="more"]').forEach(el=>el.disabled=$('resume').disabled);
@@ -7568,7 +7895,7 @@ if(xhr.status>=300){alert(d.error);return}$('uploadProgress').textContent='Uploa
 await loadJobs(d.job.id);toast('Upload complete — book started');showView('log')};xhr.onerror=()=>{$('process').disabled=false;$('process').textContent='▶ Start making my Telugu book';alert('Upload failed')};xhr.send(fd)};
 const scannedDz=$('scannedDropzone'),scannedFile=$('scannedPdfFile');
 async function scannedFileInfo(file){const box=$('scannedFileInfo');if(!file){box.className='fileinfo';box.innerHTML='';return}let pages='';try{const buf=await file.slice(0,Math.min(file.size,8000000)).arrayBuffer();const txt=new TextDecoder('latin1').decode(buf);const counts=[...txt.matchAll(/\/Count\s+(\d+)/g)].map(m=>+m[1]);if(counts.length)pages=' · ~'+Math.max(...counts)+' pages'}catch(e){}box.className='fileinfo show';box.innerHTML=`<b>${esc(file.name)}</b> · ${fmtSize(file.size)}${pages}`}
-scannedDz.onclick=()=>scannedFile.click();scannedDz.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();scannedFile.click()}};
+scannedDz.onclick=()=>scannedFile.click();$('selectNewPdfBtn').onclick=e=>{e.stopPropagation();scannedFile.click()};scannedDz.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();scannedFile.click()}};
 scannedFile.onchange=()=>{const fs=[...scannedFile.files];scannedFileInfo(fs[0]);if(fs.length>1)$('scannedFileInfo').innerHTML+=` · <b>${fs.length} PDFs queued in batch</b>`};
 ['dragenter','dragover'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.add('dragover')}));
 ['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));

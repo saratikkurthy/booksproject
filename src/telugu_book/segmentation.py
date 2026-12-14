@@ -328,10 +328,12 @@ def _merge_numbered_fragments(
     if len(explicit_numbers) != len(verses):
         return verses
     result: list[Verse] = []
+    by_chapter: dict[int, list] = {}
+    for verse, explicit in zip(verses, explicit_numbers):
+        by_chapter.setdefault(verse.chapter_index, []).append(
+            [verse, explicit])
     for chapter in chapters:
-        items = [[verse, explicit] for verse, explicit
-                 in zip(verses, explicit_numbers)
-                 if verse.chapter_index == chapter.index]
+        items = by_chapter.get(chapter.index, [])
         if not items:
             continue
         explicit_values = [exp for _verse, exp in items if exp is not None]
@@ -434,11 +436,15 @@ def _merge_numbered_fragments(
 
 
 def segment_pages(pages: list[tuple[int, str]],
-                  source_language: str = "sanskrit") -> tuple[list[Chapter], list[Verse]]:
+                  source_language: str = "sanskrit",
+                  progress=None) -> tuple[list[Chapter], list[Verse]]:
+    """Segment pages; ``progress(page_index, total_pages, units)`` is
+    called periodically so callers can log a heartbeat and honour Stop
+    during a large book instead of looking stuck with no log line."""
     if source_language in {"hindi", "english"}:
-        return segment_prose_pages(pages, source_language)
+        return segment_prose_pages(pages, source_language, progress=progress)
     if source_language == "telugu":
-        return segment_telugu_pages(pages)
+        return segment_telugu_pages(pages, progress=progress)
     chapters: list[Chapter] = []
     verses: list[Verse] = []
     # Printed verse number per verse (None when inferred/unnumbered),
@@ -455,6 +461,10 @@ def segment_pages(pages: list[tuple[int, str]],
     # previously those verses silently continued the finished chapter,
     # merging later chapters and shifting every count after them.
     chapter_closed = False
+    # O(1) per-chapter verse counts.  Counting by scanning `verses`
+    # for every unnumbered verse / heading / invocation made
+    # segmentation quadratic on a 4,137-verse book.
+    chapter_counts: dict[int, int] = {}
 
     def ensure_chapter(page: int | None) -> Chapter:
         if not chapters:
@@ -480,8 +490,7 @@ def segment_pages(pages: list[tuple[int, str]],
 
     def ensure_open_chapter(page: int | None) -> Chapter:
         chapter = ensure_chapter(page)
-        if chapter_closed and any(
-                v.chapter_index == chapter.index for v in verses):
+        if chapter_closed and chapter_counts.get(chapter.index, 0):
             return start_new_chapter(page)
         return chapter
 
@@ -493,15 +502,14 @@ def segment_pages(pages: list[tuple[int, str]],
         if chapter_closed or number > 2:
             return False
         chapter = ensure_chapter(page)
-        count = sum(1 for v in verses if v.chapter_index == chapter.index)
+        count = chapter_counts.get(chapter.index, 0)
         if count >= 3 and (expected_number is None or expected_number > 3):
             start_new_chapter(page)
             return True
         return False
 
     def chapter_local_number(chapter: Chapter) -> str:
-        return str(sum(1 for v in verses
-                       if v.chapter_index == chapter.index) + 1)
+        return str(chapter_counts.get(chapter.index, 0) + 1)
 
     def add_verse(body: str, number: str | None, page: int | None,
                   kind: str = "verse", speaker: str = "",
@@ -542,8 +550,8 @@ def segment_pages(pages: list[tuple[int, str]],
             return
         # First content after a colophon belongs to the next chapter.
         chapter = ensure_open_chapter(page)
-        if (_is_invocation(joined) and not any(
-                v.chapter_index == chapter.index for v in verses)):
+        if (_is_invocation(joined)
+                and not chapter_counts.get(chapter.index, 0)):
             chapter.invocation_devanagari = joined
             chapter.invocation_telugu = devanagari_to_telugu(joined)
             return
@@ -567,6 +575,8 @@ def segment_pages(pages: list[tuple[int, str]],
                 devanagari=UNREADABLE, telugu=UNREADABLE,
                 source_page=page, kind="unreadable", status="unreadable"))
             explicit_numbers.append(explicit_value)
+            chapter_counts[chapter.index] = \
+                chapter_counts.get(chapter.index, 0) + 1
             return
         verses.append(Verse(
             id=f"v{len(verses) + 1:06d}",
@@ -580,6 +590,8 @@ def segment_pages(pages: list[tuple[int, str]],
             speaker_telugu=devanagari_to_telugu(speaker) if speaker else "",
             source_page=page, kind=kind))
         explicit_numbers.append(explicit_value)
+        chapter_counts[chapter.index] = \
+            chapter_counts.get(chapter.index, 0) + 1
 
     def flush_buffer() -> None:
         nonlocal buffer, pending_speaker
@@ -612,7 +624,10 @@ def segment_pages(pages: list[tuple[int, str]],
             line for line, count in page_counts.items()
             if count >= 3 and count >= len(pages) * 0.4}
 
-    for page_no, text in pages:
+    for page_index, (page_no, text) in enumerate(pages, 1):
+        if progress and (page_index == 1 or page_index % 25 == 0
+                         or page_index == len(pages)):
+            progress(page_index, len(pages), len(verses))
         for line in _clean_lines(text):
             if line in repeated_headers:
                 continue
@@ -620,7 +635,7 @@ def segment_pages(pages: list[tuple[int, str]],
             # Invocation at the start of a chapter: never a verse.
             if _is_invocation(stripped) and not buffer:
                 chapter = ensure_open_chapter(page_no)
-                if not any(v.chapter_index == chapter.index for v in verses):
+                if not chapter_counts.get(chapter.index, 0):
                     chapter.invocation_devanagari = stripped
                     chapter.invocation_telugu = devanagari_to_telugu(stripped)
                     continue
@@ -641,7 +656,7 @@ def segment_pages(pages: list[tuple[int, str]],
                 flush_buffer()
                 title = stripped
                 current = ensure_chapter(page_no)
-                has_verses = any(v.chapter_index == current.index for v in verses)
+                has_verses = bool(chapter_counts.get(current.index, 0))
                 if has_verses:
                     start_new_chapter(page_no, title)
                 else:
@@ -802,10 +817,13 @@ def segment_pages(pages: list[tuple[int, str]],
     # chapter's numbers are not strictly increasing, renumber that chapter
     # sequentially from its first printed number instead of showing
     # duplicate headings such as 1.7, 1.7, 1.8.
+    verses_by_chapter: dict[int, list[Verse]] = {}
+    for verse in verses:
+        if not verse.is_unreadable:
+            verses_by_chapter.setdefault(
+                verse.chapter_index, []).append(verse)
     for chapter in chapters:
-        chapter_verses = [v for v in verses
-                          if v.chapter_index == chapter.index
-                          and not v.is_unreadable]
+        chapter_verses = verses_by_chapter.get(chapter.index, [])
         numbers = []
         for verse in chapter_verses:
             try:
@@ -884,7 +902,8 @@ def _join_wrapped(lines: list[str]) -> str:
 
 def segment_prose_pages(
         pages: list[tuple[int, str]],
-        source_language: str) -> tuple[list[Chapter], list[Verse]]:
+        source_language: str,
+        progress=None) -> tuple[list[Chapter], list[Verse]]:
     """Segment Hindi/English prose into chapters and paragraphs.
 
     Paragraph breaks come from blank lines where present; for digital/OCR
@@ -897,6 +916,7 @@ def segment_prose_pages(
     verses: list[Verse] = []
     buffer: list[str] = []
     buffer_page: int | None = None
+    chapter_counts: dict[int, int] = {}
 
     def ensure_chapter(page: int | None) -> Chapter:
         if not chapters:
@@ -924,7 +944,7 @@ def segment_prose_pages(
                 add_paragraph(chunk, page)
             return
         chapter = ensure_chapter(page)
-        own = sum(1 for v in verses if v.chapter_index == chapter.index)
+        own = chapter_counts.get(chapter.index, 0)
         unreadable = text == UNREADABLE
         verses.append(Verse(
             id=f"v{len(verses) + 1:06d}",
@@ -939,6 +959,7 @@ def segment_prose_pages(
             source_page=page,
             kind="unreadable" if unreadable else "paragraph",
             status="unreadable" if unreadable else "pending"))
+        chapter_counts[chapter.index] = own + 1
 
     def flush() -> None:
         nonlocal buffer, buffer_page
@@ -959,7 +980,10 @@ def segment_prose_pages(
         repeated = {line for line, count in counts.items()
                     if count >= 3 and count >= len(pages) * 0.4}
 
-    for page_no, text in pages:
+    for page_index, (page_no, text) in enumerate(pages, 1):
+        if progress and (page_index == 1 or page_index % 25 == 0
+                         or page_index == len(pages)):
+            progress(page_index, len(pages), len(verses))
         raw_lines = text.splitlines()
         lengths = sorted(len(ln.strip()) for ln in raw_lines
                          if len(ln.strip()) >= 30)
@@ -984,8 +1008,8 @@ def segment_prose_pages(
             if _is_prose_heading(line, source_language):
                 flush()
                 current = ensure_chapter(page_no)
-                has_paragraphs = any(
-                    v.chapter_index == current.index for v in verses)
+                has_paragraphs = bool(
+                    chapter_counts.get(current.index, 0))
                 title_telugu = (devanagari_to_telugu(line)
                                 if source_language == "hindi" else line)
                 if has_paragraphs:
@@ -1106,7 +1130,8 @@ def _is_telugu_colophon(line: str) -> bool:
 
 
 def segment_telugu_pages(
-        pages: list[tuple[int, str]]) -> tuple[list[Chapter], list[Verse]]:
+        pages: list[tuple[int, str]],
+        progress=None) -> tuple[list[Chapter], list[Verse]]:
     """Segment Telugu-script Sanskrit into chapters and verse/paragraph units.
 
     Units end at a double danda (with or without a printed number,
@@ -1122,6 +1147,7 @@ def segment_telugu_pages(
     buffer: list[str] = []
     buffer_page: int | None = None
     pending_speaker = ""
+    chapter_counts: dict[int, int] = {}
 
     def ensure_chapter(page: int | None) -> Chapter:
         if not chapters:
@@ -1131,8 +1157,7 @@ def segment_telugu_pages(
         return chapters[-1]
 
     def chapter_local_number(chapter: Chapter) -> str:
-        return str(sum(1 for v in verses
-                       if v.chapter_index == chapter.index) + 1)
+        return str(chapter_counts.get(chapter.index, 0) + 1)
 
     def add_unit(body: str, number: str | None, page: int | None,
                  kind: str = "verse", speaker: str = "") -> None:
@@ -1166,8 +1191,8 @@ def segment_telugu_pages(
             chapter.colophon_telugu = joined
             chapter.colophon_devanagari = ""
             return
-        if (_is_telugu_invocation(joined) and not any(
-                v.chapter_index == chapter.index for v in verses)):
+        if (_is_telugu_invocation(joined)
+                and not chapter_counts.get(chapter.index, 0)):
             chapter.invocation_telugu = joined
             chapter.invocation_devanagari = ""
             return
@@ -1186,6 +1211,8 @@ def segment_telugu_pages(
                 devanagari=UNREADABLE, telugu=UNREADABLE,
                 source_text=UNREADABLE, source_language="telugu",
                 source_page=page, kind="unreadable", status="unreadable"))
+            chapter_counts[chapter.index] = \
+                chapter_counts.get(chapter.index, 0) + 1
             return
         verses.append(Verse(
             id=f"v{len(verses) + 1:06d}",
@@ -1200,6 +1227,8 @@ def segment_telugu_pages(
             source_language="telugu",
             speaker_devanagari=speaker, speaker_telugu=speaker,
             source_page=page, kind=kind, status="pending"))
+        chapter_counts[chapter.index] = \
+            chapter_counts.get(chapter.index, 0) + 1
 
     def flush_buffer(kind: str = "prose") -> None:
         nonlocal buffer, pending_speaker
@@ -1230,7 +1259,10 @@ def segment_telugu_pages(
         repeated = {line for line, count in counts.items()
                     if count >= 3 and count >= len(pages) * 0.4}
 
-    for page_no, text in pages:
+    for page_index, (page_no, text) in enumerate(pages, 1):
+        if progress and (page_index == 1 or page_index % 25 == 0
+                         or page_index == len(pages)):
+            progress(page_index, len(pages), len(verses))
         for raw in (text or "").splitlines():
             line = re.sub(r"[ \t]+", " ",
                           raw.replace("\u00a0", " ")).strip()
@@ -1242,8 +1274,7 @@ def segment_telugu_pages(
             stripped = line.strip(" ।॥|")
             if _is_telugu_invocation(stripped) and not buffer:
                 chapter = ensure_chapter(page_no)
-                if not any(v.chapter_index == chapter.index
-                           for v in verses):
+                if not chapter_counts.get(chapter.index, 0):
                     chapter.invocation_telugu = stripped
                     chapter.invocation_devanagari = ""
                     continue
@@ -1256,8 +1287,7 @@ def segment_telugu_pages(
             if _is_telugu_heading(line):
                 flush_buffer()
                 current = ensure_chapter(page_no)
-                has_units = any(v.chapter_index == current.index
-                                for v in verses)
+                has_units = bool(chapter_counts.get(current.index, 0))
                 if has_units or current.colophon_telugu:
                     chapters.append(Chapter(
                         index=len(chapters) + 1,

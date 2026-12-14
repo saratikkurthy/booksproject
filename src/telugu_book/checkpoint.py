@@ -62,6 +62,7 @@ class CheckpointStore:
         self.resume = resume
         self.log = log
         self._lock = threading.RLock()
+        self._failures_cache: dict | None = None
         self.root.mkdir(parents=True, exist_ok=True)
         if not resume and any(self.root.iterdir()):
             archive = root.with_name(root.name + f".ignored-{int(time.time())}")
@@ -133,7 +134,15 @@ class CheckpointStore:
 
     # -- failures ----------------------------------------------------------
     def _failures(self) -> dict:
-        return self.read_json("failures.json") or {}
+        # Cached: is_failed/clear_failed are called several times per
+        # verse in checkpoint scans; re-reading+parsing failures.json
+        # each time made a 4,137-verse scan quadratic in file size.
+        if self._failures_cache is None:
+            self._failures_cache = self.read_json("failures.json") or {}
+        return self._failures_cache
+
+    def _save_failures(self) -> None:
+        self.write_json(self._failures_cache or {}, "failures.json")
 
     def mark_failed(self, key: str, stage: str, error: str) -> None:
         with self._lock:
@@ -142,14 +151,14 @@ class CheckpointStore:
             entry.update(stage=stage, error=error,
                          attempts=int(entry.get("attempts", 0)) + 1)
             failures[key] = entry
-            self.write_json(failures, "failures.json")
+            self._save_failures()
 
     def clear_failed(self, key: str) -> None:
         with self._lock:
             failures = self._failures()
             if key in failures:
                 del failures[key]
-                self.write_json(failures, "failures.json")
+                self._save_failures()
 
     def is_failed(self, key: str) -> bool:
         with self._lock:
@@ -157,4 +166,4 @@ class CheckpointStore:
 
     def failures(self) -> dict:
         with self._lock:
-            return self._failures()
+            return dict(self._failures())

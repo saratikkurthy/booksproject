@@ -90,15 +90,28 @@ def _digital_text(config, page_no: int) -> str:
     Falls back to the two-argument call so test doubles/monkeypatches of
     digital_text keep working.
     """
+    cache = getattr(config, "_digital_text_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            config._digital_text_cache = cache
+        except Exception:
+            cache = None
+    if cache is not None and page_no in cache:
+        return cache[page_no]
     import inspect
     try:
         params = inspect.signature(digital_text).parameters
     except (TypeError, ValueError):
         params = {}
     if "source_language" in params or len(params) >= 3:
-        return digital_text(config.input_pdf, page_no,
-                            source_language=config.source_language)
-    return digital_text(config.input_pdf, page_no)
+        result = digital_text(config.input_pdf, page_no,
+                              source_language=config.source_language)
+    else:
+        result = digital_text(config.input_pdf, page_no)
+    if cache is not None:
+        cache[page_no] = result
+    return result
 
 
 def _source_letter_count(text: str, source_language: str) -> int:
@@ -274,6 +287,41 @@ def _check_cancelled(config) -> None:
             "Processing stopped. Downloaded audio, transcript chunks, "
             "completed paragraphs/verses and images are checkpointed; "
             "click Resume to continue from where it stopped.")
+
+
+class _ScanHeartbeat:
+    """Progress + Stop for silent checkpoint scans.
+
+    A Resume of a 713-page / 4,137-verse book re-scans every page and
+    verse checkpoint before any model call.  Those scans used to emit
+    no log line at all, so the UI looked stuck for many minutes after
+    "page 713/713: correction checkpoint reused" and Stop was ignored
+    until generation started.  Tick per unit: logs at most every
+    ``every`` units / 15 seconds and raises PipelineCancelled as soon
+    as Stop is pressed.
+    """
+
+    def __init__(self, config, log, label: str, total: int,
+                 every: int = 250):
+        self.config = config
+        self.log = log
+        self.label = label
+        self.total = total
+        self.every = max(1, every)
+        self.started = time.monotonic()
+        self.last_log = self.started
+
+    def tick(self, done: int) -> None:
+        if done % 25 == 0 or done >= self.total:
+            _check_cancelled(self.config)
+        now = time.monotonic()
+        if (done >= self.total or done % self.every == 0
+                or now - self.last_log >= 15):
+            self.last_log = now
+            elapsed = int(now - self.started)
+            self.log(f"Working: {self.label} {done}/{self.total} "
+                     f"checked, {elapsed // 60}m {elapsed % 60:02d}s "
+                     "elapsed (no model call)")
 
 
 def _context_by_id(config, chapters, verses) -> dict[str, str]:
@@ -1338,7 +1386,24 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     for i, page_no in enumerate(pages, 1):
         _check_cancelled(config)
         name = f"page-{page_no:04d}.raw"
-        cached = checkpoint.read_guarded_text(name, source_fp) \
+        # Also accept book-mode OCR checkpoints copied from an existing
+        # book job ("Convert source to Text PDF only"): same input,
+        # pages, DPI and OCR settings, fingerprint without the
+        # scanned-mode keys (Sanskrit keeps its legacy fingerprint).
+        book_fp_data = {
+            "input_sha256": input_hash, "pages": pages,
+            "dpi": config.dpi, "ocr": config.ocr,
+            "force_ocr": config.force_ocr,
+            "vision_model": config.vision_model,
+            "ocr_langs": config.ocr_langs,
+            "preprocess": config.preprocess,
+            "split": config.split_spreads,
+            "preprocess_version": PREPROCESS_VERSION,
+        }
+        if ocr_language != "sanskrit":
+            book_fp_data["source_language"] = ocr_language
+        cached = checkpoint.read_guarded_text_any(
+            name, [source_fp, fingerprint(book_fp_data)])[0] \
             if config.resume else None
         if cached is not None and not (
                 config.retry_failed and checkpoint.is_failed(name)):
@@ -1530,10 +1595,15 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     # Paragraph checkpoints (one chapter per source page) so Review /
     # Search / Chat / notes work over the extracted text.  Human-review
     # edits (translation field) are applied on Resume rebuild.
+    log(f"Working: preparing text pages from {len(corrected_pages)} "
+        "page(s) (no model call)")
     chapters: list[Chapter] = []
     verses: list[Verse] = []
     index = 0
-    for page_no, text in corrected_pages:
+    _prep = _ScanHeartbeat(config, log, "text-page preparation",
+                           len(corrected_pages), every=100)
+    for _prep_i, (page_no, text) in enumerate(corrected_pages, 1):
+        _prep.tick(_prep_i)
         chapter = Chapter(
             index=len(chapters) + 1,
             title_devanagari=f"పేజీ {page_no}",
@@ -1559,9 +1629,13 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     _apply_review_overrides(config, verses, log)
     # Rebuild page texts from (possibly review-edited) paragraphs,
     # preserving page order/breaks and heading separation.
+    verses_by_chapter: dict[int, list[Verse]] = {}
+    for _verse in verses:
+        verses_by_chapter.setdefault(_verse.chapter_index,
+                                     []).append(_verse)
     edited_pages: list[tuple[int, str]] = []
     for chapter, (page_no, _text) in zip(chapters, corrected_pages):
-        own = [v for v in verses if v.chapter_index == chapter.index]
+        own = verses_by_chapter.get(chapter.index, [])
         if own and all(v.is_unreadable for v in own):
             edited_pages.append((page_no, UNREADABLE))
             continue
@@ -1595,6 +1669,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         if kept:
             edited_pages = kept
         log(f"Blank pages removed: {removed_blank or 'none'}")
+    _check_cancelled(config)
+    log(f"Working: checking {len(edited_pages)} page(s) for "
+        "duplicates (no model call)")
     duplicate_pages = _sf.find_duplicate_pages(
         [{"page": n, "text": t} for n, t in edited_pages])
     if config.scanned_remove_duplicates and duplicate_pages:
@@ -1623,9 +1700,12 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         {"chapters": [c.to_dict() for c in chapters],
          "verses": [v.to_dict() for v in verses]},
         "segmentation.json")
-    for verse in verses:
+    _write_scan = _ScanHeartbeat(config, log, "paragraph checkpoints",
+                                 len(verses), every=500)
+    for _write_i, verse in enumerate(verses, 1):
         checkpoint.write_json(verse.to_dict(), "verses",
                               f"{verse.id}.json")
+        _write_scan.tick(_write_i)
     log(f"Segmentation: {len(chapters)} page(s), {len(verses)} "
         "paragraph(s)/heading(s)")
 
@@ -1803,6 +1883,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     # source for a full conversion).
     target_bytes = (int(input_size * len(pages) / total_pages)
                     if input_size and total_pages else None)
+    _check_cancelled(config)
+    log(f"Working: building searchable Text PDF from "
+        f"{len(edited_pages)} page(s) (no model call)")
     try:
         searchable_stats = build_searchable_pdf(
             config.input_pdf,
@@ -1813,7 +1896,12 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             target_bytes=target_bytes, log=log,
             cleanup=config.scanned_cleanup,
             crop_margins=config.scanned_crop_margins,
-            deskew=config.scanned_deskew)
+            deskew=config.scanned_deskew,
+            progress=lambda done, total: (
+                _check_cancelled(config),
+                log(f"Working: searchable Text PDF page "
+                    f"{done}/{total} (no model call)")
+                if done % 25 == 0 or done == total else None))
         if config.scanned_bookmarks and detected_chapters:
             try:
                 from .scanned_tools import add_outline
@@ -1838,6 +1926,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         log(f"Searchable PDF written: {overlay_path} (same look as "
             "original scan, compressed; text selectable/copyable "
             "in reading order)")
+    except PipelineCancelled:
+        raise
     except Exception as exc:
         overlay_path = None
         overlay_note = (
@@ -2383,6 +2473,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         source_fp = fingerprint(source_fp_data)
         raw_pages: list[tuple[int, str]] = []
         for i, page_no in enumerate(pages, 1):
+            _check_cancelled(config)
             name = f"page-{page_no:04d}.raw"
             cached = checkpoint.read_guarded_text(name, source_fp) if config.resume else None
             if cached is not None and not (config.retry_failed and checkpoint.is_failed(name)):
@@ -2535,7 +2626,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         corrected_by_index: dict[int, str] = {}
         correction_cache: dict[str, str] = {}
         pending_corrections: dict[str, list[dict]] = {}
+        log(f"Working: checking page-correction checkpoints for "
+            f"{len(raw_pages)} page(s) (no model call yet)")
         for i, (page_no, raw) in enumerate(raw_pages, 1):
+            _check_cancelled(config)
             name = f"page-{page_no:04d}.corrected"
             # A typeset digital text layer is already the printed reading.
             # The Varuna benchmark showed LLM "correction" corrupting it
@@ -2616,6 +2710,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             def correct_group(fp: str, entries: list[dict]) -> None:
                 if correction_stop.is_set():
                     return
+                _check_cancelled(config)
                 leader = entries[0]
                 raw = leader["raw"]
                 log(f"page {leader['index']}/{len(raw_pages)}: "
@@ -2686,6 +2781,19 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # That specific Resume repair reuses successful checkpoints by exact
     # source text (below) instead of redoing finished translations.
     old_segmentation = checkpoint.read_json("segmentation.json")
+    _check_cancelled(config)
+    if website is None and youtube is None:
+        log(f"Working: segmentation of {len(corrected_pages)} "
+            "page(s) into chapters/verses (no model call)")
+    _seg_started = time.monotonic()
+
+    def _seg_progress(done, total, units):
+        _check_cancelled(config)
+        if done % 100 == 0 or done == total:
+            log(f"Working: segmentation page {done}/{total}, "
+                f"{units} verse(s)/segment(s) so far "
+                "(no model call)")
+
     if youtube is not None:
         chapters, verses = segment_youtube(
             youtube, config.source_language,
@@ -2695,7 +2803,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             website.get("blocks", []), website.get("title", ""),
             config.source_language)
     else:
-        chapters, verses = segment_pages(corrected_pages, config.source_language)
+        chapters, verses = segment_pages(
+            corrected_pages, config.source_language,
+            progress=_seg_progress)
     if config.max_verses:
         verses = verses[:config.max_verses]
     # A page range / verse cap can include the next chapter heading while
@@ -2726,9 +2836,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     f"({len(chapters)} chapter(s), {len(verses)} verse(s))")
         except Exception as _exc:
             log(f"Book Studio segmentation override ignored: {_exc}")
-    per_chapter = "/".join(
-        str(sum(1 for v in verses if v.chapter_index == c.index))
-        for c in chapters)
+    _counts: dict[int, int] = {}
+    for _verse in verses:
+        _counts[_verse.chapter_index] = \
+            _counts.get(_verse.chapter_index, 0) + 1
+    per_chapter = "/".join(str(_counts.get(c.index, 0))
+                           for c in chapters)
     log(f"Segmentation: {len(chapters)} chapter(s), {len(verses)} "
         f"{'paragraph(s)' if config.is_prose else 'verse(s)/segment(s)'} "
         f"(per chapter: {per_chapter or 'none'}), "
@@ -2758,6 +2871,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     if (config.ocr_correction and not config.ocr_only and not config.is_prose
             and not config.is_telugu and website is None and youtube is None):
         pending_verse_correction: dict[str, list[Verse]] = {}
+        log(f"Working: checking verse-correction checkpoints for "
+            f"{len(verses)} verse(s) (no model call yet)")
+        _vc_scan = _ScanHeartbeat(config, log,
+                                  "verse-correction checkpoint scan",
+                                  len(verses))
         readable_for_context = [v for v in verses if not v.is_unreadable]
         correction_context: dict[str, str] = {}
         for pos, item in enumerate(readable_for_context):
@@ -2775,7 +2893,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                         "Digital-text reference for this page "
                         f"(matras may be damaged):\n{reference[:3000]}")
             correction_context[item.id] = "\n".join(parts)
-        for verse in verses:
+        _vc_reused = 0
+        for _vc_i, verse in enumerate(verses, 1):
+            _vc_scan.tick(_vc_i)
             if verse.is_unreadable or len(verse.devanagari) > 1000:
                 continue
             fp = fingerprint({
@@ -2792,16 +2912,22 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                      if config.resume else None)
             if saved and saved.get("correction_fingerprint") in {fp, legacy_fp} \
                     and saved.get("devanagari"):
+                _vc_reused += 1
                 verse.devanagari = saved["devanagari"]
                 verse.telugu = devanagari_to_telugu(verse.devanagari)
             else:
                 pending_verse_correction.setdefault(fp, []).append(verse)
+        log(f"Verse-correction checkpoint scan complete: "
+            f"{_vc_reused} reused, "
+            f"{sum(len(g) for g in pending_verse_correction.values())} "
+            "pending")
         if pending_verse_correction:
             log(f"Verse-level OCR correction: "
                 f"{sum(len(g) for g in pending_verse_correction.values())} "
                 f"verse(s) with {config.effective_workers} worker(s)")
 
             def correct_verse_group(group: list[Verse]) -> None:
+                _check_cancelled(config)
                 leader = group[0]
                 try:
                     corrected = correct_verse_text(
@@ -2872,7 +2998,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     prose_repair_count = 0
     pending_generation: dict[str, list[Verse]] = {}
     generation_resolved = 0
-    for verse in verses:
+    log(f"Working: checking generation checkpoints for "
+        f"{len(verses)} {unit}(s) (no model call yet)")
+    _gen_scan = _ScanHeartbeat(config, log,
+                               "generation checkpoint scan", len(verses))
+    for _gen_i, verse in enumerate(verses, 1):
+        _gen_scan.tick(_gen_i)
         if verse.is_unreadable:
             save_verse(verse)
             generation_resolved += 1
@@ -3052,6 +3183,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         # copy the leader's fields instead of duplicating LLM work.
         pending_generation.setdefault(gen_fp, []).append(verse)
 
+    log(f"Generation checkpoint scan complete: "
+        f"{generation_resolved}/{len(verses)} already complete, "
+        f"{sum(len(g) for g in pending_generation.values())} pending")
     if pending_generation:
         pending_count = sum(len(group) for group in pending_generation.values())
         log(f"Generation mode: {config.generation_mode} "
@@ -3202,7 +3336,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
     # for human review.
     def write_quality_flags(reviewed_ids: set[str] | None = None) -> int:
         flagged = []
-        for verse in verses:
+        _flag_scan = _ScanHeartbeat(config, log, "quality-flag check",
+                                    len(verses), every=1000)
+        for _flag_i, verse in enumerate(verses, 1):
+            _flag_scan.tick(_flag_i)
             verse.quality_flags = ([] if reviewed_ids and verse.id in reviewed_ids
                                    else quality_flags(verse))
             if verse.quality_flags:

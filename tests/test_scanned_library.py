@@ -5,7 +5,7 @@ from telugu_book.web import INDEX_HTML, JobManager
 
 class ScannedLibraryTests(unittest.TestCase):
     def test_build_and_library_ui(self):
-        self.assertEqual(APP_BUILD, "2026-12-10.9-studio-partial-load")
+        self.assertEqual(APP_BUILD, "2026-12-13.3-stuck-scan-heartbeat")
         for text in ("Already scanned books", "scannedSearch", "scannedSort",
                      "data-scan-filter=\"ready\"", "data-scan-filter=\"resume\"",
                      "scan-book-card", "aria-pressed", "Select / Open",
@@ -14,8 +14,14 @@ class ScannedLibraryTests(unittest.TestCase):
                      "scannedStatusGroup", "clearScannedSearch"):
             self.assertIn(text, INDEX_HTML)
         # Library is prominent: before the dropzone, not buried at bottom.
-        self.assertLess(INDEX_HTML.index("Already scanned books"),
-                        INDEX_HTML.index("scannedDropzone"))
+        # Select-new-PDF must be obvious at the top, above the
+        # already-scanned library (Sarat could not find it below).
+        self.assertLess(INDEX_HTML.index("selectNewPdfBtn"),
+                        INDEX_HTML.index("Already scanned books"))
+        self.assertLess(INDEX_HTML.index("scannedDropzone"),
+                        INDEX_HTML.index("Already scanned books"))
+        self.assertLess(INDEX_HTML.index("scannedPdfUrl"),
+                        INDEX_HTML.index("Already scanned books"))
         self.assertNotIn("Recent conversions", INDEX_HTML)
 
     def test_public_thumbnail_url_only_for_scanned_with_input(self):

@@ -19,20 +19,21 @@ class VisualLayoutTests(unittest.TestCase):
         for emoji in ("📄", "🔗", "🌐"):
             self.assertNotIn(emoji, INDEX_HTML)
 
-    def test_dashboard_hero_current_book_and_stats(self):
-        for marker in ("hero-grid", "heropanel", "Your current book",
+    def test_dashboard_two_choices_current_job_stats_in_details(self):
+        for marker in ("bigchoices", "1. Telugu Book",
+                       "2. Scanned PDF → Text PDF only", "currentjob",
                        'id="dashProgressFill"', 'id="dashProgressText"',
                        'id="dashUnits"', 'id="dashImages"',
                        "Verses / paragraphs", "Failed / flagged",
                        "images_generated_or_reused"):
             self.assertIn(marker, INDEX_HTML, marker)
-        # Hero current-book panel comes before the stat grid.
-        self.assertLess(INDEX_HTML.index("heropanel"),
+        # Two choices + current job before stats (inside Details).
+        self.assertLess(INDEX_HTML.index("bigchoices"),
                         INDEX_HTML.index("statgrid"))
 
-    def test_book_cards_cover_thumb(self):
-        for marker in ("jobcover", "jobtitlewrap", "jobstatus",
-                       "const initial="):
+    def test_book_cards_plain_sentence(self):
+        for marker in ("jobtitle", "jobstatus",
+                       "currentJobSentence(j)"):
             self.assertIn(marker, INDEX_HTML, marker)
 
     def test_wizard_stepper_and_sticky_action_bar(self):

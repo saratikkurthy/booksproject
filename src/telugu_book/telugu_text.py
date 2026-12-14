@@ -306,7 +306,7 @@ def build_searchable_pdf(input_pdf: Path, pages: list[dict],
                          target_bytes: int | None = None,
                          log=None, cleanup: str = "none",
                          crop_margins: bool = False,
-                         deskew: bool = True) -> dict:
+                         deskew: bool = True, progress=None) -> dict:
     """Same-look searchable PDF: compressed page images + invisible
     line-positioned Telugu text.
 
@@ -344,7 +344,12 @@ def build_searchable_pdf(input_pdf: Path, pages: list[dict],
         with fitz.open(input_pdf) as src:
             doc = fitz.open()
             try:
-                for entry in pages:
+                for entry_index, entry in enumerate(pages, 1):
+                    if progress:
+                        # Heartbeat + Stop: rendering/compressing 713
+                        # pages (possibly several size attempts) must
+                        # never look stuck with no log line.
+                        progress(entry_index, len(pages))
                     page_no = int(entry["page_no"])
                     if page_no < 1 or page_no > src.page_count:
                         continue
@@ -423,6 +428,10 @@ def build_searchable_pdf(input_pdf: Path, pages: list[dict],
     attempts = _attempt_sequence(quality)
     data, gray_pages, used = b"", 0, attempts[0]
     for index, (dpi, jpeg_quality) in enumerate(attempts):
+        if log:
+            log(f"Working: searchable Text PDF attempt {index + 1}/"
+                f"{len(attempts)}: {len(pages)} page(s) at {dpi} DPI "
+                "(no model call)")
         data, gray_pages = build(dpi, jpeg_quality)
         used = (dpi, jpeg_quality)
         if log:
