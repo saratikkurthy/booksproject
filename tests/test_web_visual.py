@@ -6,7 +6,7 @@ from telugu_book.web import INDEX_HTML, LOGIN_HTML
 class VisualLayoutTests(unittest.TestCase):
     def test_app_shell_sidebar_topbar(self):
         for marker in ("linear-gradient(180deg,#101d4d,#1b2f73",
-                       'class="topnew"', "＋ New Book",
+                       'class="topnew"', "＋ Create",
                        'id="sideHealth"', "Setup ready",
                        'id="topJobPill"', ".navitem.active",
                        "linear-gradient(135deg,var(--blue),var(--violet))"):

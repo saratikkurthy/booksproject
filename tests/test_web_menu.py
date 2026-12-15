@@ -13,7 +13,7 @@ class WebMenuTests(unittest.TestCase):
         for view in VIEWS:
             self.assertIn(f'data-nav="{view}"', INDEX_HTML, view)
             self.assertIn(f'id="view-{view}" data-view="{view}"', INDEX_HTML, view)
-        for label in ("Dashboard", "New Book", "Books / Jobs", "Live Log",
+        for label in ("Home", "Telugu Book", "My Books", "Progress",
                       "Review", "Chat", "Downloads", "Settings", "Help"):
             self.assertIn(label, INDEX_HTML, label)
 
