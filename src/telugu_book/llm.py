@@ -198,6 +198,13 @@ class LocalLLM:
         self.think = think
         self._local = threading.local()
         self._stats_lock = threading.Lock()
+        # Optional per-book token accounting (token_usage.py). The
+        # pipeline/web layer attaches a tracker plus the stage this
+        # client serves; standalone use (setup checks, model test)
+        # leaves it None and counts toward no book.
+        self.usage_tracker = None
+        self.usage_category = "translation"
+        self.usage_stage = "generation"
         self.total_stats: dict = {
             "calls": 0,
             "prompt_tokens": 0,
@@ -410,3 +417,20 @@ class LocalLLM:
             self.total_stats["prompt_tokens"] += self.last_stats["prompt_tokens"]
             self.total_stats["output_tokens"] += self.last_stats["output_tokens"]
             self.total_stats["eval_seconds"] += self.last_stats["eval_seconds"]
+        # Persist per-book usage for every response that reported
+        # tokens -- including empty/truncated replies the caller then
+        # rejects or retries, since those tokens were really spent.
+        # Requests that failed before a usage-bearing response (HTTP
+        # error, repeat-limit abort, network) report no usage and are
+        # not counted, rather than estimated.
+        tracker = getattr(self, "usage_tracker", None)
+        if tracker is not None:
+            try:
+                tracker.record(
+                    getattr(self, "usage_category", "translation"),
+                    getattr(self, "usage_stage", "generation"),
+                    self.model,
+                    self.last_stats["prompt_tokens"],
+                    self.last_stats["output_tokens"])
+            except Exception:
+                pass  # accounting must never break generation

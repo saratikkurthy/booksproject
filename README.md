@@ -312,6 +312,20 @@ TOC links clickable and landing on the right pages.
 - Progress, failures, report stats and downloads are shown in the UI.
   The run report records verse/paragraph counts, unreadable units,
   failures and summary-length violations honestly.
+- **Translation tokens per book (build 2026-12-16.1):** every book card
+  in My Books and the selected book's Progress show **Translation
+  tokens** — the actual prompt+output tokens reported by the local
+  Ollama/llama.cpp server for correction, generation, review, quality
+  re-run, introduction, image prompts and regeneration, updating live
+  during a run, with prompt/output/calls and by-model/by-stage
+  breakdown in Progress. The count is stored in the book's checkpoint
+  folder (`token_usage.json`), so Stop/Resume/restarts keep adding to
+  the same total and reused checkpoints add nothing. Chat tokens are
+  counted separately and never inflate the translation total. Books
+  processed before this build show **Not recorded** (old logs never
+  recorded prompt tokens, so no honest backfill is possible); if
+  tracking starts mid-book the total is labelled "since tracking
+  started".
 
 ## Images: quality presets, Hindu authenticity, regenerate
 

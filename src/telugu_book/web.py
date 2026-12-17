@@ -54,6 +54,7 @@ from .config import (
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
 from .pipeline import PipelineCancelled, run_pipeline
+from .token_usage import TokenUsageTracker, read_token_usage
 from .audio import build_chapter_text, synthesize_chapter, tts_status
 from .book_tools import NotesStore, build_glossary, search_book
 from .epub_book import write_epub
@@ -1252,6 +1253,11 @@ class JobManager:
             == "telugu-text"
             and (self.job_dir(job["id"]) / "input.pdf").is_file()
             else "")
+        try:
+            out["token_usage"] = read_token_usage(self._checkpoint_dir(job))
+        except Exception:
+            out["token_usage"] = read_token_usage(
+                self.job_dir(job["id"]) / "output")
         out["stages"] = stages_for_job(job)
         out["stage_label"] = stage_label(job)
         out["queue_position"] = self.job_queue.position(job["id"])
@@ -3756,7 +3762,22 @@ class JobManager:
                 options["llm_backend"], options["model"],
                 options["llm_url"], timeout=options["llm_timeout"],
                 retries=options["llm_retries"], think=False)
+        tracker = TokenUsageTracker(self._checkpoint_dir(job),
+                                    build=APP_BUILD)
+        try:
+            llm.usage_tracker = tracker
+            llm.usage_category = "chat"
+            llm.usage_stage = "chat"
+        except Exception:
+            pass
         result = answer_question(job, self.job_dir(job["id"]), question, llm)
+        if not isinstance(llm, LocalLLM):
+            # Injected/test clients do not self-record; real LocalLLM
+            # already recorded in _record_stats, so never double-count.
+            timing0 = result.get("timing") or {}
+            tracker.record("chat", "chat", options.get("model") or "",
+                           int(timing0.get("prompt_tokens") or 0),
+                           int(timing0.get("output_tokens") or 0))
         job.setdefault("chat", []).extend([
             {"role": "user", "content": question, "time": _now()},
             {"role": "assistant", "content": result["answer"],
@@ -6378,6 +6399,7 @@ box-shadow:inset 4px 0 0 rgba(236,210,122,.75),0 8px 16px -8px rgba(16,29,77,.6)
 .jobtitlewrap{flex:1;min-width:0}
 .jobtitle{display:block;color:var(--navy);font-size:15.5px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .jobstatus{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.jobtokens{font-size:14px;color:var(--navy);margin-top:6px}
 .jobpct{flex:0 0 auto;font-weight:850;color:var(--navy);font-size:13px;min-width:40px;text-align:right}
 .jobmeta{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
 .chip{display:inline-flex;align-items:center;max-width:100%;background:#f0f3fc;color:#5b6577;border:1px solid #e3e8f5;
@@ -7230,6 +7252,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div class="cjwaiting" id="jobWaiting" hidden style="font-size:15px;color:#8a6d00;background:var(--goldsoft);border:1px solid rgba(201,162,39,.45);border-radius:12px;padding:10px 14px;margin-top:12px;line-height:1.5"></div>
   <div class="row" style="margin:12px 0"><div class="bar"><i id="progressFill" style="width:0%"></i></div>
   <strong id="progressText" style="flex:0 0 58px;text-align:right">0%</strong></div>
+  <div id="tokenUsage" style="margin:4px 0 10px;font-size:16px"></div>
   <div class="row"><button id="resume" disabled>Resume</button>
   <button id="stopImages" disabled>Stop</button></div>
   <details class="compact" style="margin-top:16px"><summary>Details — stages, log detail, more actions</summary>
@@ -7322,6 +7345,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <div class="loghead"><span class="big" id="logStatus">No book selected</span><span class="muted" id="logDetail"></span>
  <label class="check" style="margin:0 0 0 auto"><input type="checkbox" id="autoScroll" checked> Auto-scroll</label></div>
  <p class="helptext">Plain status above; detailed log below. You can leave this page — processing continues. Stop/Resume keeps finished work.</p>
+ <div id="tokenUsageLog" style="margin:4px 0 10px;font-size:16px"></div>
  <div id="log" style="margin-top:12px">Waiting for a job…</div></div></div>
 </section>
 <section class="view" id="view-review" data-view="review" hidden>
@@ -7609,6 +7633,19 @@ if(j.status==='done'&&pdf)return `<a class="btn" href="/api/jobs/${j.id}/downloa
 if(j.status==='done')return `<button type="button" onclick="selectJob('${j.id}');showView('downloads')">↓ Download</button>`;
 return `<button type="button" onclick="selectJob('${j.id}');showView('jobs')">Resume</button>`}
 window.stopJobById=async id=>{const r=await fetch(`/api/jobs/${id}/stop`,{method:'POST'});const d=await r.json();if(!r.ok){alert(d.error);return}toast('Stopping — finished work is saved');await loadJobs(id)};
+function fmtTokens(n){return Number(n||0).toLocaleString('en-US')}
+function tokenUsageHtml(j,detail){const u=j.token_usage||{};const scanned=(j.options||{}).conversion_mode==='telugu-text';
+const label=scanned?'LLM tokens (OCR correction only)':'Translation tokens';
+if(!u.recorded){if(['queued','running','downloading'].includes(j.status))return `<div class="jobtokens"><b>${label}: 0</b> <span class="muted">— counting starts when it runs</span></div>`;
+return `<div class="jobtokens"><b>${label}: Not recorded</b> <span class="muted">— processed before token tracking; new work from this build is counted</span></div>`}
+const t=u.translation||{};let h=`<div class="jobtokens"><b>${label}: ${fmtTokens(t.total_tokens)}</b>`;
+if(!u.history_complete)h+=' <span class="muted">(since tracking started; earlier work not recorded)</span>';
+if(detail){h+=`<div class="muted" style="font-size:13px">Prompt ${fmtTokens(t.prompt_tokens)} · Output ${fmtTokens(t.output_tokens)} · ${fmtTokens(t.calls)} LLM calls`;
+const models=Object.entries(t.by_model||{});if(models.length)h+='<br>By model: '+models.map(([m,v])=>esc(m)+' '+fmtTokens(v.total_tokens)).join(' · ');
+const stages=Object.entries(t.by_stage||{});if(stages.length)h+='<br>By stage: '+stages.map(([m,v])=>esc(m.replaceAll('_',' '))+' '+fmtTokens(v.total_tokens)).join(' · ');
+const c=u.chat||{};if(c.total_tokens)h+=`<br>Chat tokens (separate, not in translation total): ${fmtTokens(c.total_tokens)} · ${fmtTokens(c.calls)} calls`;
+h+='</div>'}
+return h+'</div>'}
 function jobCard(j,go){const p=Math.round(j.progress||0);
 const scanned=(j.options||{}).conversion_mode==='telugu-text';
 const wait=waitingText(j);
@@ -7620,6 +7657,7 @@ const menu=`<details class="jobmenu" onclick="event.stopPropagation()"><summary>
 return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${j.id}')${go?';showView(\'jobs\')':''}">
 <div class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</div>
 <div class="jobstatus">${esc(currentJobSentence(j))}</div>
+${tokenUsageHtml(j,false)}
 ${wait?`<div class="jobstatus">${esc(wait)}</div>`:''}
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
 <div class="jobactions">${primaryActionHtml(j)}${menu}</div></div>`}
@@ -7852,6 +7890,7 @@ function renderSizeCompare
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 $('jobSentence').textContent=currentJobSentence(j)+' '+whatNextText(j);const _jw=waitingText(j);$('jobWaiting').hidden=!_jw;$('jobWaiting').textContent=_jw;
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
+const _tu=tokenUsageHtml(j,true);if($('tokenUsage'))$('tokenUsage').innerHTML=_tu;if($('tokenUsageLog'))$('tokenUsageLog').innerHTML=_tu;
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
 const tp=$('topJobPill');tp.style.display='flex';tp.innerHTML=badge(j.status)+`<span>${esc(j.title)} · ${Math.round(j.progress||0)}%</span>`;
 $('detail').innerHTML=badge(j.status)+` <span class="pill">${esc(j.stage_label||j.stage)}</span> ${esc(j.detail||'')}`+
