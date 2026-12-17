@@ -61,6 +61,7 @@ from .pdf_pages import (
     preprocess,
     render_page,
 )
+from .token_usage import TokenUsageTracker
 from .prose_text import (
     clean_telugu_transcript, garbled_transcript_issue,
     has_repetition_loop, is_telugu_text,
@@ -236,6 +237,48 @@ def _llm_stats_snapshot(llm) -> dict | None:
 def _llm_total_snapshot(llm) -> dict | None:
     stats = getattr(llm, "total_stats", None)
     return dict(stats) if isinstance(stats, dict) else None
+
+
+def _attach_usage(llm, checkpoint, stage: str):
+    """Point an LLM client at this book's persistent token tracker."""
+    tracker = getattr(checkpoint, "token_tracker", None)
+    if llm is not None and tracker is not None:
+        try:
+            llm.usage_tracker = tracker
+            llm.usage_category = "translation"
+            llm.usage_stage = stage
+        except Exception:
+            pass
+    return llm
+
+
+def _usage_snapshot(checkpoint) -> dict | None:
+    tracker = getattr(checkpoint, "token_tracker", None)
+    return tracker.snapshot() if tracker is not None else None
+
+
+def _start_token_tracking(checkpoint, log) -> None:
+    """Open (or create) this book's token_usage.json and log the total.
+
+    Existing books without the file keep their history honestly
+    unrecorded: the tracker marks history_complete=False when the
+    checkpoint folder already holds work, and the UI says so.
+    """
+    tracker = TokenUsageTracker(checkpoint.root, build=APP_BUILD)
+    checkpoint.token_tracker = tracker
+    snap = tracker.snapshot()
+    total = snap["translation"]["total_tokens"]
+    if total:
+        log(f"Tokens used to translate this book so far: {total:,} "
+            f"(prompt {snap['translation']['prompt_tokens']:,}, "
+            f"output {snap['translation']['output_tokens']:,}, "
+            f"{snap['translation']['calls']:,} LLM calls)"
+            + ("" if snap["history_complete"] else
+               " -- earlier work before token tracking was not recorded"))
+    elif not snap["history_complete"]:
+        log("Token tracking starts with this build: tokens used by "
+            "earlier work on this book were not recorded; new LLM "
+            "calls from now on are counted per book.")
 
 
 def _log_aggregate_stats(log, label: str, before: dict | None, llm,
@@ -619,7 +662,8 @@ def _run_image_stage(config, checkpoint, log, llm, image_generator,
                     "images again.")
             log(detail)
             llm_holder["llm"] = local
-        return llm_holder["llm"]
+        return _attach_usage(llm_holder["llm"], checkpoint,
+                             "image_prompts")
 
     def save_verse(verse: Verse) -> None:
         checkpoint.write_json(verse.to_dict(), "verses", f"{verse.id}.json")
@@ -928,6 +972,7 @@ def _finish_book(config, checkpoint, log, chapters, verses,
         "pdf": str(pdf_path),
         "checkpoint": str(checkpoint.root),
         "failures": checkpoint.failures(),
+        "token_usage": _usage_snapshot(checkpoint),
     }
     if report_base.get("bhavam_skipped"):
         report["bhavam_warning"] = (
@@ -948,6 +993,15 @@ def _finish_book(config, checkpoint, log, chapters, verses,
         f"{report['unreadable_verses']} unreadable, "
         f"{report['failed_verses']} failed, {total_images} images. "
         "Sample-first gate: approve this sample before a full-book run.")
+    usage = report.get("token_usage") or {}
+    if usage.get("recorded"):
+        tr = usage["translation"]
+        log(f"Tokens used to translate this book: "
+            f"{tr['total_tokens']:,} (prompt {tr['prompt_tokens']:,}, "
+            f"output {tr['output_tokens']:,}, {tr['calls']:,} LLM calls)"
+            + ("" if usage.get("history_complete") else
+               " -- since token tracking started; earlier work was "
+               "not recorded"))
     return report
 
 
@@ -1130,6 +1184,7 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
                 f"unavailable: {detail}. Previous bhavam/book are kept; "
                 "start Ollama, then Regenerate bhavam again.")
         log(detail)
+    _attach_usage(llm, checkpoint, "bhavam_regeneration")
     context_by_id = _context_by_id(config, chapters, verses)
     state_fp = fingerprint({
         "action": "regenerate-bhavam-detailed-v1",
@@ -1319,6 +1374,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                 detail + "  (OCR correction is on; untick Local-LLM "
                 "OCR correction to convert with raw OCR only.)")
         log(detail)
+    if llm is not None:
+        _attach_usage(llm, checkpoint, "ocr_correction")
     input_hash = sha256_file(config.input_pdf)
     source_fp = fingerprint({
         "input_sha256": input_hash, "pages": pages, "dpi": config.dpi,
@@ -1438,6 +1495,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                         config.llm_backend, config.vision_model,
                         config.llm_url, timeout=config.llm_timeout,
                         retries=config.llm_retries, think=False)
+                    _attach_usage(vision_llm, checkpoint, "vision_ocr")
                     texts = []
                     for part in parts:
                         img = part.convert("RGB")
@@ -2063,6 +2121,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         "size_reduction_percent": reduction,
         "checkpoint": str(checkpoint.root),
         "failures": checkpoint.failures(),
+        "token_usage": _usage_snapshot(checkpoint),
         "note": ("Plain Telugu OCR conversion (draft): OCR errors "
                  "depend on scan quality; verify against the source "
                  "before publication. No translation was generated."
@@ -2095,6 +2154,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
+        _start_token_tracking(checkpoint, log)
         try:
             return _run_bhavam_only(config, checkpoint, log, llm)
         except PipelineCancelled as exc:
@@ -2111,6 +2171,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
+        _start_token_tracking(checkpoint, log)
         try:
             return _run_images_only(
                 config, checkpoint, log, llm, image_generator)
@@ -2137,6 +2198,7 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         resume=config.resume,
         log=log,
     )
+    _start_token_tracking(checkpoint, log)
     try:
         if config.is_telugu_text:
             return _run_telugu_text(config, checkpoint, log, llm)
@@ -2399,6 +2461,13 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         review_llm = llm
     if correction_llm is None:
         correction_llm = llm
+    _attach_usage(llm, checkpoint, "generation")
+    if quality_llm is not None and quality_llm is not llm:
+        _attach_usage(quality_llm, checkpoint, "quality_rerun")
+    if correction_llm is not None and correction_llm is not llm:
+        _attach_usage(correction_llm, checkpoint, "correction")
+    if review_llm is not None and review_llm is not llm:
+        _attach_usage(review_llm, checkpoint, "review")
     if config.effective_workers != config.workers:
         log(f"Worker safeguard: using {config.effective_workers} effective "
             f"workers instead of requested {config.workers}; real-book "
@@ -2504,6 +2573,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             config.llm_backend, config.vision_model,
                             config.llm_url, timeout=config.llm_timeout,
                             retries=config.llm_retries, think=False)
+                        _attach_usage(vision_llm, checkpoint, "vision_ocr")
                         texts = []
                         for part in parts:
                             img = part.convert("RGB")
