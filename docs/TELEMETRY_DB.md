@@ -1,6 +1,7 @@
 # Token Telemetry DB — design
 
-Build `2026-12-17.1-telemetry-db`. Fully local, SQLite stdlib only
+Build `2026-12-17.4-telemetry-book-sections` (DB introduced in
+`2026-12-17.1-telemetry-db`). Fully local, SQLite stdlib only
 (`sqlite3`), no cloud, no API keys, no prompt/response text stored.
 
 ## Where it lives
@@ -182,3 +183,50 @@ Stored: counts, timestamps, book title snapshot, job/run ids, stage,
 model/backend names, unit references (page number / verse id), timing,
 status, build. Everything stays on the Mac; export is editor/admin
 only because it contains every book title.
+
+
+## Telemetry page (build 2026-12-17.4)
+
+**Telemetry** is a separate side-menu page in the Web UI (not part of
+Progress; also linked from
+**Settings → Token telemetry** and from the **View telemetry** link on
+My Books cards / Progress, which opens it filtered to that book).
+
+- Compact library summary cards, then one visual section/card per
+  book: cover thumbnail when available, status/source, big translation
+  total, library share, prompt/output bar, calls, average/call, output
+  tokens/sec, last used, history label, by-stage mini bars, model
+  chips, daily sparkline (last 30 recorded days) and separate chat
+  subtotal. Search book sections; sort by tokens/recent/name; expand a
+  section for its recent runs/calls or open full filtered detail.
+  The viewer payload carries this as `book_sections` (grouped SQL for
+  translation/chat/stage/model/daily/recent calls; `book_sort` param).
+- Filters/export are collapsed below the book sections
+  (server-side SQL aggregation): date range
+  today/7d/30d/all/custom, book, model, stage, category
+  translation/chat/all, status, and search over book title / unit
+  type+ref / model / stage. Invalid values return HTTP 400.
+- Library charts/tables are collapsed below the book sections.
+  Charts are inline SVG/CSS (no CDN): daily prompt-vs-output stacked
+  bars, by-model and by-stage horizontal stacked bars, with
+  tooltips/accessible labels. Clicking a day/model/stage/book filters
+  the whole viewer; selecting a book shows a book-detail summary and
+  filters daily/model/stage/runs/recent calls to it.
+- Tables: by book (Not recorded / since-tracking-started history
+  label preserved), by model, by stage, runs, and recent LLM calls
+  (time, book, stage/unit, model, prompt/output/total, duration,
+  status), paginated (page size capped at 100) and sortable by
+  time/total/prompt/output/duration (whitelisted columns only).
+- API: `GET /api/telemetry/viewer` (one filtered payload),
+  `/api/telemetry/calls`, `/api/telemetry/books`,
+  `/api/telemetry/runs`, and `/api/telemetry?<filters>`; unfiltered
+  `/api/telemetry` keeps the Settings summary shape. Export honours
+  the same filters: `/api/telemetry/export.csv?<filters>` and
+  `export.json?<filters>`.
+- Roles: the viewer is read-only, so view-only family access may see
+  aggregates and recent-call metadata (no prompt/response text exists
+  in the DB); CSV/JSON export stays editor/admin only, like backup.
+- Auto-refresh toggle re-queries every 10 seconds while a job is
+  running and the viewer is open. Empty DB / no matching calls /
+  Not-recorded books show explicit empty states, never invented zeros
+  presented as history.

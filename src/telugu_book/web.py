@@ -1183,6 +1183,48 @@ class JobManager:
         except Exception as exc:
             return {"available": False, "error": str(exc)}
 
+    def telemetry_viewer(self, params: dict | None = None) -> dict:
+        """Filtered Telemetry Viewer payload (read-only aggregates)."""
+        self._sync_telemetry_books()
+        payload = self.telemetry.viewer(params or {})
+        for section in payload.get("book_sections") or []:
+            job = self.jobs.get(section.get("job_id") or "")
+            if not job:
+                continue
+            cover = self._checkpoint_dir(job) / "images" / "cover.png"
+            if cover.is_file():
+                section["cover_url"] = (
+                    f"/api/jobs/{job['id']}/telemetry-cover")
+            elif ((job.get("options") or {}).get("conversion_mode")
+                    == "telugu-text"
+                    and (self.job_dir(job["id"]) / "input.pdf").is_file()):
+                section["cover_url"] = (
+                    f"/api/jobs/{job['id']}/scanned-thumbnail")
+        return payload
+
+    def telemetry_cover(self, job) -> bytes:
+        """Small cached JPEG of a book cover for Telemetry cards."""
+        cover = self._checkpoint_dir(job) / "images" / "cover.png"
+        if not cover.is_file():
+            raise ValueError("Cover not available")
+        cache = self.job_dir(job["id"]) / "telemetry-cover-thumb.jpg"
+        if (cache.is_file()
+                and cache.stat().st_mtime >= cover.stat().st_mtime):
+            return cache.read_bytes()
+        import io
+        from PIL import Image
+        with Image.open(cover) as image:
+            image = image.convert("RGB")
+            image.thumbnail((240, 360))
+            buf = io.BytesIO()
+            image.save(buf, format="JPEG", quality=76)
+        data = buf.getvalue()
+        try:
+            cache.write_bytes(data)
+        except OSError:
+            pass
+        return data
+
     def _load_existing(self) -> None:
         for path in sorted(self.jobs_dir.glob("*/job.json")):
             try:
@@ -4803,6 +4845,19 @@ class WebApp:
                                 self.send_header("Cache-Control", "private, max-age=86400")
                                 self.send_header("Content-Length", str(len(body)))
                                 self.end_headers(); self.wfile.write(body)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/telemetry-cover", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            try:
+                                body = manager.telemetry_cover(job)
+                            except Exception:
+                                self.send_json({"error": "Cover not available"}, 404)
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "image/jpeg")
+                                self.send_header("Cache-Control", "private, max-age=86400")
+                                self.send_header("Content-Length", str(len(body)))
+                                self.end_headers(); self.wfile.write(body)
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-page", path):
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -4853,25 +4908,67 @@ class WebApp:
                             manager.data_dir), "analytics")
                         payload.setdefault("build", APP_BUILD)
                         self.send_json(payload)
-                    elif path == "/api/telemetry":
-                        self.send_json({
-                            "telemetry": manager.telemetry_summary(),
-                            "build": APP_BUILD, "role": self.role})
+                    elif path in {"/api/telemetry",
+                                  "/api/telemetry/viewer",
+                                  "/api/telemetry/calls",
+                                  "/api/telemetry/books",
+                                  "/api/telemetry/runs"}:
+                        # Viewer aggregates are read-only: view-only
+                        # family access may see them; export below
+                        # stays editor/admin only.
+                        query = {k: v[0] for k, v in
+                                 urllib.parse.parse_qs(
+                                     parsed.query).items()}
+                        try:
+                            viewer = manager.telemetry_viewer(query)
+                        except ValueError as exc:
+                            self.send_json({"error": str(exc)}, 400)
+                            return
+                        if path == "/api/telemetry/calls":
+                            payload = {"calls": viewer["calls"],
+                                       "filters": viewer["filters"]}
+                        elif path == "/api/telemetry/books":
+                            payload = {"by_book": viewer["by_book"],
+                                       "book_sections": viewer.get(
+                                           "book_sections", []),
+                                       "facets": viewer["facets"],
+                                       "filters": viewer["filters"]}
+                        elif path == "/api/telemetry/runs":
+                            payload = {"runs": viewer["runs"],
+                                       "filters": viewer["filters"]}
+                        elif path == "/api/telemetry/viewer" or query:
+                            payload = {"telemetry": viewer,
+                                       "viewer": viewer}
+                        else:
+                            payload = {
+                                "telemetry": manager.telemetry_summary()}
+                        payload.update({"build": APP_BUILD,
+                                        "role": self.role})
+                        self.send_json(payload)
                     elif path in {"/api/telemetry/export.csv",
                                   "/api/telemetry/export.json"}:
                         # Export contains every book title + usage row:
                         # editor/admin only, like backup download.
                         if not self.require_editor("settings"):
                             return
-                        if path.endswith(".csv"):
-                            self.send_bytes(
-                                manager.telemetry.export_csv(),
-                                "token-telemetry.csv", "text/csv")
-                        else:
-                            self.send_bytes(
-                                manager.telemetry.export_json(),
-                                "token-telemetry.json",
-                                "application/json")
+                        query = {k: v[0] for k, v in
+                                 urllib.parse.parse_qs(
+                                     parsed.query).items()}
+                        try:
+                            if path.endswith(".csv"):
+                                body = manager.telemetry.export_csv(
+                                    params=query or None)
+                                self.send_bytes(
+                                    body, "token-telemetry.csv",
+                                    "text/csv")
+                            else:
+                                body = manager.telemetry.export_json(
+                                    params=query or None)
+                                self.send_bytes(
+                                    body, "token-telemetry.json",
+                                    "application/json")
+                        except ValueError as exc:
+                            self.send_json({"error": str(exc)}, 400)
                     elif path == "/api/storage":
                         self.send_json(_enh_payload(_enh_call(
                             "storage_report", manager.data_dir,
@@ -6717,6 +6814,56 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 .bulkbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px;padding:12px;border:1px dashed var(--line2);border-radius:14px}
 .settings-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
 .settings-tabs button[aria-selected="true"]{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff}
+
+/* ---------- telemetry viewer ---------- */
+.tel-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:12px;align-items:end}
+.tel-filters label{margin:0}.tel-actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin-top:14px}
+.tel-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:13px;margin:16px 0}
+.tel-card{background:linear-gradient(180deg,#fff,#f7f9ff);border:1.5px solid var(--line);border-radius:16px;padding:15px;box-shadow:var(--shadow);min-width:0}
+.tel-card small{display:block;color:var(--muted);font-weight:750;text-transform:uppercase;letter-spacing:.05em;font-size:11px}
+.tel-card b{display:block;color:var(--navy);font-size:25px;line-height:1.15;margin:5px 0;overflow-wrap:anywhere}
+.tel-card span{color:var(--muted);font-size:13px;line-height:1.45}
+.tel-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:16px}
+.tel-tablewrap{overflow:auto;max-width:100%;border:1px solid var(--line);border-radius:13px}
+.tel-table{border-collapse:collapse;width:100%;min-width:680px;font-size:13.5px}
+.tel-table th,.tel-table td{border-bottom:1px solid var(--line);padding:9px 10px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.tel-table th{background:#f4f7ff;color:var(--navy);position:sticky;top:0;z-index:1}
+.tel-table td.num,.tel-table th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tel-link{background:none;border:0;box-shadow:none;color:var(--blue);padding:0;font:inherit;font-weight:750;text-align:left;cursor:pointer}
+.tel-link:hover{text-decoration:underline;filter:none;transform:none}
+.tel-chart{width:100%;height:auto;display:block}.tel-bar{cursor:pointer}.tel-bar:hover{opacity:.78}
+.tel-hbars{display:grid;gap:9px}.tel-hbar{display:grid;grid-template-columns:minmax(110px,34%) 1fr auto;gap:10px;align-items:center;width:100%;background:none;border:0;box-shadow:none;color:inherit;padding:3px 0;text-align:left;cursor:pointer}
+.tel-hbar:hover{filter:none;transform:none}.tel-hbar .track{height:15px;background:#e6ebf7;border-radius:99px;overflow:hidden;display:flex}
+.tel-hbar .prompt{background:var(--blue)}.tel-hbar .output{background:var(--gold)}
+.tel-legend{display:flex;gap:16px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin:8px 0}
+.tel-legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.tel-pager{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+body.dark .tel-card{background:var(--card)}body.dark .tel-table th{background:#121a3d}
+/* Telemetry: separate side-menu page, one visual section per book */
+.tel-book-toolbar{display:grid;grid-template-columns:minmax(220px,1fr) minmax(180px,260px) auto;gap:12px;align-items:end;margin:16px 0 6px}
+.tel-book-toolbar label{margin:0}.tel-book-count{color:var(--muted);font-weight:700;padding-bottom:12px;white-space:nowrap}
+.tel-book-sections{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(430px,100%),1fr));gap:16px;margin:12px 0 18px;align-items:start}
+.tel-book-section{border:1.5px solid var(--line);border-radius:19px;padding:17px;background:linear-gradient(180deg,var(--card),#f8faff);box-shadow:var(--shadow);min-width:0;overflow:hidden}
+body.dark .tel-book-section{background:var(--card)}
+.tel-book-head{display:grid;grid-template-columns:76px minmax(0,1fr);gap:15px;align-items:start}
+.tel-book-cover{width:76px;height:108px;border-radius:10px;overflow:hidden;background:linear-gradient(150deg,#16265c,#3157d5 62%,#7a5c08);color:var(--gold2);display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:900;box-shadow:inset 4px 0 0 rgba(236,210,122,.8),0 8px 18px -10px rgba(16,29,77,.7)}
+.tel-book-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.tel-book-title{font-size:19px;line-height:1.3;color:var(--navy);font-weight:850;overflow-wrap:anywhere}
+.tel-book-meta{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0}.tel-chip{display:inline-flex;align-items:center;border:1px solid var(--line);background:#eef3ff;color:#2446b8;border-radius:99px;padding:2px 9px;font-size:12px;font-weight:700;max-width:100%;overflow-wrap:anywhere}
+body.dark .tel-chip{background:#26397e;color:#dbe4ff}.tel-chip.warn{background:#fff3cd;color:#664d03;border-color:#ffecb5}.tel-chip.chat{background:#eef7ee;color:#27632a}
+.tel-book-total{font-size:34px;line-height:1.05;font-weight:900;color:var(--navy);letter-spacing:-.02em}.tel-book-total small{display:block;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:3px}
+.tel-share{height:8px;background:#e6ebf7;border-radius:99px;overflow:hidden;margin:12px 0 5px}.tel-share i{display:block;height:100%;background:linear-gradient(90deg,var(--blue),var(--gold));border-radius:99px}
+.tel-po-bar{display:flex;height:18px;border-radius:99px;overflow:hidden;background:#e6ebf7;margin:12px 0 7px}.tel-po-bar .prompt{background:var(--blue)}.tel-po-bar .output{background:var(--gold)}
+.tel-po-labels{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:13px;flex-wrap:wrap}
+.tel-book-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:14px 0}.tel-book-stats div{background:rgba(49,87,213,.06);border:1px solid var(--line);border-radius:12px;padding:9px;min-width:0}.tel-book-stats small{display:block;color:var(--muted);font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:.04em}.tel-book-stats b{display:block;color:var(--navy);font-size:16px;overflow-wrap:anywhere}
+.tel-mini-title{font-size:12px;font-weight:850;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:13px 0 7px}
+.tel-stage-bars{display:grid;gap:7px}.tel-stage-row{display:grid;grid-template-columns:minmax(92px,32%) 1fr auto;gap:9px;align-items:center;font-size:13px}.tel-stage-row .track{height:11px;background:#e6ebf7;border-radius:99px;overflow:hidden;display:flex}.tel-stage-row .prompt{background:var(--blue)}.tel-stage-row .output{background:var(--gold)}
+.tel-model-chips{display:flex;flex-wrap:wrap;gap:6px}.tel-spark{display:flex;align-items:end;gap:3px;height:52px;padding-top:6px;border-bottom:1px solid var(--line)}.tel-spark i{flex:1;min-width:3px;background:linear-gradient(180deg,var(--gold),var(--blue));border-radius:4px 4px 0 0;display:block}
+.tel-book-expand{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}.tel-book-expand>summary{cursor:pointer;font-weight:800;color:var(--blue)}.tel-detail-list{display:grid;gap:7px;margin:10px 0;font-size:13px}.tel-detail-list div{border-bottom:1px solid var(--line);padding-bottom:7px;overflow-wrap:anywhere}
+.tel-advanced{margin:14px 0}.tel-advanced>summary,.tel-detail-tables>summary{cursor:pointer;font-weight:850;color:var(--navy);padding:6px 0}
+@media(max-width:700px){.tel-book-toolbar{grid-template-columns:1fr}.tel-book-count{padding:0}.tel-book-sections{grid-template-columns:1fr}.tel-book-head{grid-template-columns:62px minmax(0,1fr);gap:12px}.tel-book-cover{width:62px;height:90px}.tel-book-total{font-size:28px}.tel-book-stats{grid-template-columns:1fr 1fr}.tel-stage-row{grid-template-columns:1fr;gap:3px}}
+
+@media(max-width:700px){.tel-filters{grid-template-columns:1fr 1fr}.tel-card b{font-size:21px}.tel-hbar{grid-template-columns:1fr;gap:4px}}
 .kv{display:flex;justify-content:space-between;gap:14px;padding:7px 0;border-bottom:1px solid var(--line)}
 .kv b{text-align:right;overflow-wrap:anywhere}
 .modal-backdrop{position:fixed;inset:0;background:rgba(10,18,48,.55);z-index:80;display:grid;place-items:center;padding:18px}
@@ -6745,6 +6892,8 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Home</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
   <button type="button" class="navitem" data-nav="log"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span class="navlabel">Progress</span></button>
+  <div class="navgroup">Telemetry</div>
+  <button type="button" class="navitem" data-nav="telemetry"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></span><span class="navlabel">Telemetry</span></button>
   <div class="navgroup">Create</div>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">Telugu Book</span></button>
   <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Text PDF only</span></button>
@@ -7540,6 +7689,61 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <button class="secondary" id="stopImages2" disabled>Stop image regeneration</button></div>
  <h3>Existing images</h3><div id="imageList" class="muted">Select a processed job to list its cover/scene images.</div></div>
 </section>
+
+<section class="view" id="view-telemetry" data-view="telemetry" hidden>
+ <div class="card">
+  <h2>Telemetry — tokens by book</h2>
+  <p class="muted">A separate page for token consumption from <b>web-data/telemetry.db</b>. Each book below is its own section with its translation tokens. No prompt or response text is stored; chat is separate.</p>
+  <div id="telStatusLine" class="muted" aria-live="polite">Loading telemetry…</div>
+  <div id="telCards" class="tel-cards"></div>
+  <div id="telBookDetail"></div>
+  <div class="tel-book-toolbar" role="search" aria-label="Find a book section">
+   <label>Search books<input id="telBookSearch" type="search" placeholder="Search book title, status, source…"></label>
+   <label>Sort book sections<select id="telBookSort"><option value="tokens" selected>Most translation tokens</option><option value="recent">Recently used</option><option value="name">Book name</option></select></label>
+   <div class="tel-book-count" id="telBookCount"></div>
+  </div>
+  <div id="telBookSections" class="tel-book-sections" aria-label="Token consumption by book"></div>
+  <details class="compact tel-advanced" id="telAdvancedFilters">
+   <summary>Filters, refresh &amp; export</summary>
+   <div class="tel-filters" aria-label="Telemetry filters" style="margin-top:14px">
+    <label>Date range<select id="telRange"><option value="all" selected>All time</option><option value="today">Today</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="custom">Custom dates</option></select></label>
+    <label id="telFromWrap" hidden>From<input id="telFrom" type="date"></label>
+    <label id="telToWrap" hidden>To<input id="telTo" type="date"></label>
+    <label>Book<select id="telBook"><option value="">All books</option></select></label>
+    <label>Model<select id="telModel"><option value="">All models</option></select></label>
+    <label>Stage<select id="telStage"><option value="">All stages</option></select></label>
+    <label>Category<select id="telCategory"><option value="translation" selected>Translation</option><option value="chat">Chat</option><option value="all">Translation + chat</option></select></label>
+    <label>Status<select id="telStatus"><option value="">All statuses</option></select></label>
+    <label>Search book / unit<input id="telSearch" type="search" placeholder="Book, verse 1.5, page…"></label>
+    <label>Recent calls sort<select id="telSort"><option value="ts">Newest first</option><option value="total_tokens">Most total tokens</option><option value="prompt_tokens">Most prompt tokens</option><option value="output_tokens">Most output tokens</option><option value="duration_seconds">Longest duration</option></select></label>
+    <label>Calls per page<select id="telPageSize"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
+   </div>
+   <div class="tel-actions">
+    <button type="button" id="telRefresh">Refresh</button>
+    <button type="button" class="secondary" id="telClear">Clear filters</button>
+    <label class="check" style="margin:0"><input type="checkbox" id="telAutoRefresh" checked> Auto-refresh every 10s while a job runs</label>
+    <span data-editor-only><a class="btn" id="telExportCsv" href="/api/telemetry/export.csv">Export filtered CSV</a>
+    <a class="btn" id="telExportJson" href="/api/telemetry/export.json">Export filtered JSON</a></span>
+    <span class="muted" data-viewer-only hidden>View-only access can see aggregates; export is editor/admin only.</span>
+   </div>
+  </details>
+ </div>
+ <details class="compact tel-detail-tables" id="telDetailTables">
+  <summary>Library charts &amp; detailed tables</summary>
+  <div class="tel-grid" style="margin-top:14px">
+   <div class="card"><h2>Daily tokens</h2><div class="tel-legend"><span><i style="background:var(--blue)"></i>Prompt</span><span><i style="background:var(--gold)"></i>Output</span></div><div id="telDailyChart"></div></div>
+   <div class="card"><h2>By model</h2><div id="telModelChart"></div></div>
+   <div class="card"><h2>By stage</h2><div id="telStageChart"></div></div>
+   <div class="card"><h2>Database</h2><div id="telDbInfo" class="muted"></div></div>
+  </div>
+  <div class="card"><h2>By book</h2><div id="telBooksTable"></div></div>
+  <div class="card"><h2>By model &amp; stage</h2><div class="tel-grid"><div id="telModelsTable"></div><div id="telStagesTable"></div></div></div>
+  <div class="card"><h2>Runs</h2><div id="telRunsTable"></div></div>
+  <div class="card"><h2>Recent LLM calls</h2><div id="telCallsTable"></div>
+   <div class="tel-pager"><button type="button" class="secondary" id="telPrev">← Previous</button><span id="telPageInfo" class="muted"></span><button type="button" class="secondary" id="telNext">Next →</button></div>
+  </div>
+ </details>
+</section>
 <section class="view" id="view-settings" data-view="settings" hidden>
  <div class="card"><h2>Telugu Book build</h2>
   <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
@@ -7589,6 +7793,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <div class="card" data-settings-panel="telemetry" hidden><h2>Token telemetry</h2>
   <p class="muted">Actual local-LLM tokens stored in the local telemetry DB (<b>web-data/telemetry.db</b>). No prompt or response text is stored. Per-book totals also show on My Books cards and Progress; chat tokens are separate.</p>
   <div id="telemetrySummary" class="muted" aria-live="polite">Loading token telemetry…</div>
+  <p><button type="button" onclick="showView('telemetry')">Open Telemetry Viewer</button></p>
   <p data-editor-only><a class="btn" href="/api/telemetry/export.csv">Export CSV</a>
   <a class="btn" href="/api/telemetry/export.json">Export JSON</a>
   <button type="button" class="secondary" id="refreshTelemetry">Refresh</button></p>
@@ -7720,16 +7925,16 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Home',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Telugu Book',scanned:'Text PDF only',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Choose Telugu Book (slow) or Text PDF only (fast)',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Scanned PDF → searchable text PDF. Plain OCR only, no translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','telemetry','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Home',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Telugu Book',scanned:'Text PDF only',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',telemetry:'Telemetry',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Choose Telugu Book (slow) or Text PDF only (fast)',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Scanned PDF → searchable text PDF. Plain OCR only, no translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',telemetry:'Each book section with its translation tokens — separate Telemetry page',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 const TOOLS_VIEWS=['library','productivity','studio','downloads'];
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
-document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));$('bottomCreate').classList.toggle('active',name==='new'||name==='scanned');if(TOOLS_VIEWS.includes(name))setToolsOpen(true);$('toolsToggle').classList.toggle('active',TOOLS_VIEWS.includes(name));
+document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));$('bottomCreate').classList.toggle('active',name==='new'||name==='scanned');if(TOOLS_VIEWS.includes(name))setToolsOpen(true);$('toolsToggle').classList.toggle('active',TOOLS_VIEWS.includes(name));const activeNav=document.querySelector('.menu [data-nav="'+name+'"]');if(activeNav&&activeNav.scrollIntoView)activeNav.scrollIntoView({block:'nearest'});
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='telemetry'&&window.loadTelemetryViewer)loadTelemetryViewer();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{closeCreateSheet();showView(b.dataset.go)});
 function setToolsOpen(open){$('toolsNav').hidden=!open;$('toolsToggle').setAttribute('aria-expanded',open?'true':'false')}
@@ -7792,8 +7997,8 @@ function fmtTokens(n){return Number(n||0).toLocaleString('en-US')}
 function tokenUsageHtml(j,detail){const u=j.token_usage||{};const scanned=(j.options||{}).conversion_mode==='telugu-text';
 const label=scanned?'LLM tokens (OCR correction only)':'Translation tokens';
 if(!u.recorded){if(['queued','running','downloading'].includes(j.status))return `<div class="jobtokens"><b>${label}: 0</b> <span class="muted">— counting starts when it runs</span></div>`;
-return `<div class="jobtokens"><b>${label}: Not recorded</b> <span class="muted">— processed before token tracking; new work from this build is counted</span></div>`}
-const t=u.translation||{};let h=`<div class="jobtokens"><b>${label}: ${fmtTokens(t.total_tokens)}</b>`;
+return `<div class="jobtokens"><b>${label}: Not recorded</b> <button type="button" class="tel-link" onclick="event.stopPropagation();openTelemetryForBook('${j.id}')">View telemetry</button> <span class="muted">— processed before token tracking; new work from this build is counted</span></div>`}
+const t=u.translation||{};let h=`<div class="jobtokens"><b>${label}: ${fmtTokens(t.total_tokens)}</b> <button type="button" class="tel-link" onclick="event.stopPropagation();openTelemetryForBook('${j.id}')">View telemetry</button>`;
 if(!u.history_complete)h+=' <span class="muted">(since tracking started; earlier work not recorded)</span>';
 if(detail){h+=`<div class="muted" style="font-size:13px">Prompt ${fmtTokens(t.prompt_tokens)} · Output ${fmtTokens(t.output_tokens)} · ${fmtTokens(t.calls)} LLM calls`;
 const models=Object.entries(t.by_model||{});if(models.length)h+='<br>By model: '+models.map(([m,v])=>esc(m)+' '+fmtTokens(v.total_tokens)).join(' · ');
@@ -8329,6 +8534,147 @@ async function loadTelemetry(){const el=$('telemetrySummary');if(!el)return;try{
  +`<div class="kv"><span>Telemetry DB size</span><b>${fmtBytes(t.db_size_bytes||0)} · schema v${esc(t.schema_version||'')} · ${t.integrity_ok?'integrity OK':'integrity check failed'}</b></div>`
  +rows(t.by_model,'By model')+rows(t.by_stage,'By stage');
 }catch(e){el.textContent='Token telemetry unavailable: '+e.message}}
+
+/* ---------- Telemetry Viewer ---------- */
+let telPage=1,telPayload=null,telTimer=null,telPendingBook='';const telExpandedBooks=new Set();
+function telParams(){const p=new URLSearchParams();const vals={range:$('telRange').value,from:$('telFrom').value,to:$('telTo').value,book:$('telBook').value,model:$('telModel').value,stage:$('telStage').value,category:$('telCategory').value,status:$('telStatus').value,q:$('telSearch').value.trim(),sort:$('telSort').value,book_sort:$('telBookSort').value,page_size:$('telPageSize').value,page:String(telPage)};
+ Object.entries(vals).forEach(([k,v])=>{if(v&&!(k==='range'&&v==='all'))p.set(k,v)});if(vals.range!=='custom'){p.delete('from');p.delete('to')}return p}
+function telSetOptions(id,values,allLabel,labelFn){const el=$(id),cur=el.value;el.innerHTML=`<option value="">${esc(allLabel)}</option>`+(values||[]).map(v=>{const val=typeof v==='object'?v.job_id:v;const lab=labelFn?labelFn(v):String(v);return `<option value="${esc(val)}">${esc(lab)}</option>`}).join('');if([...el.options].some(o=>o.value===cur))el.value=cur}
+function telCard(label,value,note){return `<div class="tel-card"><small>${esc(label)}</small><b>${esc(value)}</b><span>${esc(note||'')}</span></div>`}
+function telTable(headers,rows,empty){if(!rows.length)return `<div class="empty">${esc(empty)}</div>`;
+ return `<div class="tel-tablewrap"><table class="tel-table"><thead><tr>${headers.map(h=>`<th${h.num?' class="num"':''}>${esc(h.label)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`}
+function telDailySvg(rows){if(!rows.length)return '<div class="empty">No token usage in this filter yet.</div>';
+ const max=Math.max(...rows.map(r=>Number(r.total_tokens||0)),1),w=Math.max(640,rows.length*34),h=230,base=195,bw=Math.min(24,(w-50)/rows.length*.62);
+ const bars=rows.map((r,i)=>{const x=35+i*((w-50)/rows.length),ph=Number(r.prompt_tokens||0)/max*160,oh=Number(r.output_tokens||0)/max*160;
+  return `<g class="tel-bar" tabindex="0" role="button" aria-label="${esc(r.day)} ${fmtTokens(r.total_tokens)} tokens" onclick="telDrillDay('${esc(r.day)}')"><title>${esc(r.day)}: prompt ${fmtTokens(r.prompt_tokens)}, output ${fmtTokens(r.output_tokens)}, total ${fmtTokens(r.total_tokens)}, ${fmtTokens(r.calls)} calls</title><rect x="${x}" y="${base-ph}" width="${bw}" height="${ph}" fill="var(--blue)"></rect><rect x="${x}" y="${base-ph-oh}" width="${bw}" height="${oh}" fill="var(--gold)"></rect><text x="${x+bw/2}" y="${base+16}" text-anchor="middle" font-size="10" fill="currentColor">${esc(String(r.day).slice(5))}</text></g>`}).join('');
+ return `<svg class="tel-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="Daily prompt and output tokens, stacked bars. Click a day to filter."><line x1="30" y1="${base}" x2="${w-10}" y2="${base}" stroke="currentColor" opacity=".35"/>${bars}</svg>`}
+function telHBars(rows,key,drill){if(!rows.length)return '<div class="empty">No data in this filter yet.</div>';
+ const max=Math.max(...rows.map(r=>Number(r.total_tokens||0)),1);
+ return '<div class="tel-hbars">'+rows.slice(0,12).map(r=>{const name=String(r[key]||'unknown'),pw=Number(r.prompt_tokens||0)/max*100,ow=Number(r.output_tokens||0)/max*100;
+  return `<button type="button" class="tel-hbar" title="${esc(name)}: prompt ${fmtTokens(r.prompt_tokens)}, output ${fmtTokens(r.output_tokens)}, total ${fmtTokens(r.total_tokens)}" onclick="${drill}('${esc(name.replaceAll("'","\\'"))}')"><span>${esc(name)}</span><span class="track"><span class="prompt" style="width:${pw}%"></span><span class="output" style="width:${ow}%"></span></span><b>${fmtTokens(r.total_tokens)}</b></button>`}).join('')+'</div>'}
+window.telDrillBook=id=>{$('telBook').value=id;telPage=1;loadTelemetryViewer()};
+window.telDrillModel=name=>{$('telModel').value=name;telPage=1;loadTelemetryViewer()};
+window.telDrillStage=name=>{$('telStage').value=name;telPage=1;loadTelemetryViewer()};
+window.telDrillDay=day=>{$('telRange').value='custom';$('telFrom').value=day;$('telTo').value=day;telSyncCustom();telPage=1;loadTelemetryViewer()};
+window.openTelemetryForBook=id=>{telPendingBook=id;telPage=1;showView('telemetry');
+ if(telPayload&&[...$('telBook').options].some(o=>o.value===id)){$('telBook').value=id;telPendingBook='';loadTelemetryViewer()}};
+function telSyncCustom(){const custom=$('telRange').value==='custom';$('telFromWrap').hidden=!custom;$('telToWrap').hidden=!custom}
+
+function telPrettyStage(name){return String(name||'unknown').replaceAll('_',' ')}
+function telBookSection(r){
+ const tr=r.translation||{},chat=r.chat||{},total=Number(tr.total_tokens||0),prompt=Number(tr.prompt_tokens||0),output=Number(tr.output_tokens||0);
+ const title=r.title||r.job_id,initial=esc(String(title).trim().slice(0,1).toUpperCase()||'📖');
+ const cover=r.cover_url?`<img src="${esc(r.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`:initial;
+ const source=[r.source_type,r.source_language,r.conversion_mode].filter(Boolean).join(' · ');
+ const history=r.history_label||(r.recorded?'Complete':'Not recorded');
+ const poTotal=Math.max(prompt+output,1),pw=prompt/poTotal*100,ow=output/poTotal*100;
+ const stages=(r.by_stage||[]).slice(0,4),stageMax=Math.max(...stages.map(x=>Number(x.total_tokens||0)),1);
+ const stageBars=stages.length?stages.map(x=>`<div class="tel-stage-row"><span>${esc(telPrettyStage(x.stage))}</span><span class="track"><span class="prompt" style="width:${Number(x.prompt_tokens||0)/stageMax*100}%"></span><span class="output" style="width:${Number(x.output_tokens||0)/stageMax*100}%"></span></span><b>${fmtTokens(x.total_tokens)}</b></div>`).join(''):'<div class="muted">No stage usage recorded.</div>';
+ const models=(r.by_model||[]).slice(0,4);
+ const modelChips=models.length?models.map(x=>`<span class="tel-chip" title="${esc(x.backend||'')}">${esc(x.model||'unknown')} · ${fmtTokens(x.total_tokens)}</span>`).join(''):'<span class="muted">No model usage recorded.</span>';
+ const daily=(r.daily||[]).slice(-30),dayMax=Math.max(...daily.map(x=>Number(x.total_tokens||0)),1);
+ const spark=daily.length?`<div class="tel-spark" role="img" aria-label="Daily translation tokens for ${esc(title)}">${daily.map(x=>`<i title="${esc(x.day)}: ${fmtTokens(x.total_tokens)} tokens" style="height:${Math.max(4,Number(x.total_tokens||0)/dayMax*100)}%"></i>`).join('')}</div><div class="tel-po-labels"><span>${esc(daily[0].day||'')}</span><span>${esc(daily[daily.length-1].day||'')}</span></div>`:'<div class="muted">No daily usage recorded.</div>';
+ const runRows=(r.runs||[]).map(x=>`<div><b>${esc(x.operation||'run')}</b> · ${esc(x.status||'')} · ${fmtTokens(x.total_tokens)} tokens · ${fmtTokens(x.calls)} calls<br><span class="muted">${esc(x.started_at||'')} ${x.main_model?'· '+esc(x.main_model):''}</span></div>`).join('')||'<div class="muted">No runs recorded.</div>';
+ const callRows=(r.recent_calls||[]).map(x=>`<div><b>${fmtTokens(x.total_tokens)} tokens</b> · ${esc(telPrettyStage(x.stage))}${x.unit_ref?' · '+esc(x.unit_type||'unit')+' '+esc(x.unit_ref):''} · ${esc(x.model||'')}<br><span class="muted">${esc(x.ts||'')} · prompt ${fmtTokens(x.prompt_tokens)} · output ${fmtTokens(x.output_tokens)} · ${esc(x.status||'')}</span></div>`).join('')||'<div class="muted">No recent calls recorded.</div>';
+ const expanded=telExpandedBooks.has(r.job_id)?' open':'';
+ return `<article class="tel-book-section" data-book-section="${esc(r.job_id)}">
+  <div class="tel-book-head"><div class="tel-book-cover" aria-hidden="true">${cover}</div><div>
+   <div class="tel-book-title">${esc(title)}</div>
+   <div class="tel-book-meta">${r.status?`<span class="tel-chip">${esc(r.status)}</span>`:''}${source?`<span class="tel-chip">${esc(source)}</span>`:''}<span class="tel-chip${history==='Complete'?'':' warn'}">${esc(history)}</span></div>
+   <div class="tel-book-total"><small>Translation tokens</small>${r.recorded?fmtTokens(total):'Not recorded'}</div>
+  </div></div>
+  <div class="tel-share" title="${fmtTokens(r.share_percent||0)}% of filtered translation tokens"><i style="width:${Math.min(100,Number(r.share_percent||0))}%"></i></div>
+  <div class="tel-po-labels"><span>${fmtTokens(r.share_percent||0)}% of library translation</span><span>Last used ${esc(tr.last_call_at||r.last_call_at||'—')}</span></div>
+  <div class="tel-po-bar" role="img" aria-label="Prompt ${fmtTokens(prompt)} tokens, output ${fmtTokens(output)} tokens"><span class="prompt" style="width:${pw}%"></span><span class="output" style="width:${ow}%"></span></div>
+  <div class="tel-po-labels"><span>Prompt ${fmtTokens(prompt)}</span><span>Output ${fmtTokens(output)}</span></div>
+  <div class="tel-book-stats">
+   <div><small>Calls</small><b>${fmtTokens(tr.calls)}</b></div>
+   <div><small>Avg / call</small><b>${fmtTokens(tr.avg_tokens_per_call)}</b></div>
+   <div><small>Output speed</small><b>${tr.output_tokens_per_second?fmtTokens(tr.output_tokens_per_second)+' tok/s':'—'}</b></div>
+   <div><small>Chat separate</small><b>${fmtTokens(chat.total_tokens)}</b></div>
+  </div>
+  <div class="tel-mini-title">By stage</div><div class="tel-stage-bars">${stageBars}</div>
+  <div class="tel-mini-title">Models</div><div class="tel-model-chips">${modelChips}</div>
+  <div class="tel-mini-title">Daily translation tokens</div>${spark}
+  <details class="tel-book-expand" data-tel-expand="${esc(r.job_id)}"${expanded} ontoggle="telToggleBook(this)">
+   <summary>Book detail — runs &amp; recent calls</summary>
+   <div class="tel-mini-title">Recent runs</div><div class="tel-detail-list">${runRows}</div>
+   <div class="tel-mini-title">Recent translation calls</div><div class="tel-detail-list">${callRows}</div>
+   <button type="button" class="secondary" onclick="telDrillBook('${esc(r.job_id)}')">Open full filtered detail</button>
+  </details>
+ </article>`}
+window.telToggleBook=el=>{if(el.open)telExpandedBooks.add(el.dataset.telExpand);else telExpandedBooks.delete(el.dataset.telExpand)};
+function renderTelBookSections(t){
+ const q=($('telBookSearch').value||'').trim().toLowerCase(),sort=$('telBookSort').value;
+ let rows=[...(t.book_sections||[])];
+ if(q)rows=rows.filter(r=>[r.title,r.job_id,r.status,r.source_type,r.source_language,r.conversion_mode,r.history_label].filter(Boolean).join(' ').toLowerCase().includes(q));
+ if(sort==='recent')rows.sort((a,b)=>String((b.translation||{}).last_call_at||'').localeCompare(String((a.translation||{}).last_call_at||'')));
+ else if(sort==='name')rows.sort((a,b)=>String(a.title||a.job_id).localeCompare(String(b.title||b.job_id)));
+ else rows.sort((a,b)=>Number((b.translation||{}).total_tokens||0)-Number((a.translation||{}).total_tokens||0));
+ $('telBookCount').textContent=rows.length?`${fmtTokens(rows.length)} book section${rows.length===1?'':'s'}`:'';
+ $('telBookSections').innerHTML=rows.length?rows.map(telBookSection).join(''):'<div class="empty">No book sections match. Process or resume a book with this build, or clear the book search/filters.</div>'}
+function renderTelemetryViewer(t){telPayload=t;const f=t.facets||{};
+ telSetOptions('telBook',f.books||[],'All books',b=>(b.title||b.job_id)+(b.recorded?'':' (Not recorded)'));
+ telSetOptions('telModel',f.models||[],'All models');telSetOptions('telStage',f.stages||[],'All stages');telSetOptions('telStatus',f.statuses||[],'All statuses');
+ const fl=t.filters||{};if(fl.book)$('telBook').value=fl.book;if(telPendingBook&&[...$('telBook').options].some(o=>o.value===telPendingBook)){$('telBook').value=telPendingBook;telPendingBook='';setTimeout(loadTelemetryViewer,0);return}if(fl.model)$('telModel').value=fl.model;if(fl.stage)$('telStage').value=fl.stage;if(fl.status)$('telStatus').value=fl.status;
+ const p=telParams();$('telExportCsv').href='/api/telemetry/export.csv?'+p.toString();$('telExportJson').href='/api/telemetry/export.json?'+p.toString();
+ if(!t.available){$('telStatusLine').textContent='Telemetry DB unavailable; per-book totals still show from token_usage.json on My Books.';$('telCards').innerHTML='';$('telBookSections').innerHTML='<div class="empty">Telemetry DB unavailable.</div>';$('telBookCount').textContent='';return}
+ const s=t.summary||{},per=t.periods||{},cat=t.category_totals||{},db=t.db||{},meta=t.books_meta||{};
+ const catLabel=fl.category==='chat'?'Chat tokens':fl.category==='all'?'Translation + chat tokens':'Translation tokens';
+ $('telStatusLine').textContent=s.calls?`Showing ${fmtTokens(s.calls)} calls · ${fmtTokens(s.books)} book(s) · last call ${s.last_call_at||'—'}`:'No token usage matches these filters. Books processed before tracking show Not recorded below.';
+ $('telCards').innerHTML=[
+  telCard('Translation tokens',fmtTokens((cat.translation||{}).total_tokens),`${fmtTokens((cat.translation||{}).prompt_tokens)} prompt + ${fmtTokens((cat.translation||{}).output_tokens)} output`),
+  telCard('LLM calls',fmtTokens(s.calls),`${fmtTokens(s.avg_tokens_per_call)} avg tokens/call`),
+  telCard('Today',fmtTokens((per.today||{}).total_tokens),'Same filters, today only'),
+  telCard('Last 7 days',fmtTokens((per.last_7_days||{}).total_tokens),'Same filters'),
+  telCard('Chat tokens (separate)',fmtTokens((cat.chat||{}).total_tokens),`${fmtTokens((cat.chat||{}).calls)} chat calls`),
+  telCard('Books tracked',`${fmtTokens(meta.recorded_books)} of ${fmtTokens(meta.books)}`,meta.partial_books?`${fmtTokens(meta.partial_books)} since tracking started`:'Complete history where recorded'),
+ ].join('');
+ const detail=t.book_detail;
+ $('telBookDetail').innerHTML=detail?`<div class="summarybox"><b>Book detail: ${esc(detail.book.title||detail.book.job_id)}</b> — ${fmtTokens(detail.summary.total_tokens)} tokens · ${fmtTokens(detail.summary.calls)} calls · ${esc(detail.book.history_label)} · last used ${esc(detail.book.last_call_at||'—')}<br><span class="muted">Daily, model, stage, runs and recent calls below are filtered to this book. Clear filters to return to all books.</span></div>`:'';
+ renderTelBookSections(t);
+ $('telDailyChart').innerHTML=telDailySvg(t.daily||[]);
+ $('telModelChart').innerHTML=telHBars(t.by_model||[],'model','telDrillModel');
+ $('telStageChart').innerHTML=telHBars(t.by_stage||[],'stage','telDrillStage');
+ $('telDbInfo').innerHTML=`<div class="kv"><span>Database</span><b>web-data/telemetry.db</b></div><div class="kv"><span>Size</span><b>${fmtBytes(db.size_bytes||0)}</b></div><div class="kv"><span>Schema / integrity</span><b>v${esc(db.schema_version||'')} · ${db.integrity_ok?'OK':'check failed'}</b></div><div class="kv"><span>Books tracked</span><b>${fmtTokens(meta.recorded_books)} of ${fmtTokens(meta.books)}${meta.partial_books?` (${fmtTokens(meta.partial_books)} since tracking started)`:''}</b></div><p class="muted">Aggregates are read-only for view-only access. Export is editor/admin only. No prompt/response text exists in the DB.</p>`;
+ $('telBooksTable').innerHTML=telTable(
+  [{label:'Book'},{label:'Total',num:1},{label:'Prompt',num:1},{label:'Output',num:1},{label:'Calls',num:1},{label:'History'},{label:'Last used'}],
+  (t.by_book||[]).map(r=>`<tr><td><button type="button" class="tel-link" onclick="telDrillBook('${esc(r.job_id)}')">${esc(r.title||r.job_id)}</button><div class="muted">${esc(r.source_language||'')} ${esc(r.conversion_mode||'')}</div></td><td class="num"><b>${r.recorded?fmtTokens(r.total_tokens):'Not recorded'}</b></td><td class="num">${fmtTokens(r.prompt_tokens)}</td><td class="num">${fmtTokens(r.output_tokens)}</td><td class="num">${fmtTokens(r.calls)}</td><td>${esc(r.history_label||'')}</td><td>${esc(r.last_call_at||'—')}</td></tr>`),
+  'No books in telemetry DB yet. Process or resume a book with this build.');
+ const groupTable=(rows,key,drill)=>telTable(
+  [{label:key==='model'?'Model':'Stage'},{label:'Total',num:1},{label:'Prompt',num:1},{label:'Output',num:1},{label:'Calls',num:1}],
+  rows.map(r=>`<tr><td><button type="button" class="tel-link" onclick="${drill}('${esc(String(r[key]||'').replaceAll("'","\\'"))}')">${esc(r[key]||'unknown')}</button>${r.backend?`<div class="muted">${esc(r.backend)}</div>`:''}</td><td class="num"><b>${fmtTokens(r.total_tokens)}</b></td><td class="num">${fmtTokens(r.prompt_tokens)}</td><td class="num">${fmtTokens(r.output_tokens)}</td><td class="num">${fmtTokens(r.calls)}</td></tr>`),
+  'No data in this filter yet.');
+ $('telModelsTable').innerHTML=groupTable(t.by_model||[],'model','telDrillModel');
+ $('telStagesTable').innerHTML=groupTable(t.by_stage||[],'stage','telDrillStage');
+ $('telRunsTable').innerHTML=telTable(
+  [{label:'Started'},{label:'Book'},{label:'Operation / status'},{label:'Models'},{label:'Total',num:1},{label:'Calls',num:1}],
+  (t.runs||[]).map(r=>`<tr><td>${esc(r.started_at||'')}<div class="muted">${esc(r.finished_at||'running / interrupted')}</div></td><td><button type="button" class="tel-link" onclick="telDrillBook('${esc(r.job_id)}')">${esc(r.book_title||r.job_id)}</button></td><td>${esc(r.operation||'')} · ${esc(r.status||'')}<div class="muted">${esc(r.build||'')}</div></td><td>${esc(r.main_model||'')}${r.correction_model?`<div class="muted">correction: ${esc(r.correction_model)}</div>`:''}</td><td class="num"><b>${fmtTokens(r.total_tokens)}</b></td><td class="num">${fmtTokens(r.calls)}</td></tr>`),
+  'No runs recorded yet.');
+ const calls=t.calls||{items:[],page:1,pages:1,total:0};telPage=calls.page||1;
+ $('telCallsTable').innerHTML=telTable(
+  [{label:'Time'},{label:'Book'},{label:'Stage / unit'},{label:'Model'},{label:'Prompt',num:1},{label:'Output',num:1},{label:'Total',num:1},{label:'Duration',num:1},{label:'Status'}],
+  (calls.items||[]).map(r=>`<tr><td>${esc(r.ts||'')}<div class="muted">${esc(r.category||'')} · ${esc(r.source||'')}</div></td><td><button type="button" class="tel-link" onclick="telDrillBook('${esc(r.job_id)}')">${esc(r.book_title||r.job_id)}</button></td><td>${esc(String(r.stage||'').replaceAll('_',' '))}${r.unit_ref?`<div class="muted">${esc(r.unit_type||'unit')} ${esc(r.unit_ref)}</div>`:''}</td><td>${esc(r.model||'')}<div class="muted">${esc(r.backend||'')}</div></td><td class="num">${fmtTokens(r.prompt_tokens)}</td><td class="num">${fmtTokens(r.output_tokens)}</td><td class="num"><b>${fmtTokens(r.total_tokens)}</b>${r.call_count>1?`<div class="muted">${fmtTokens(r.call_count)} imported calls</div>`:''}</td><td class="num">${r.duration_seconds==null?'—':Number(r.duration_seconds).toFixed(1)+'s'}</td><td>${esc(r.status||'')}</td></tr>`),
+  'No LLM calls match these filters.');
+ $('telPageInfo').textContent=`Page ${fmtTokens(calls.page)} of ${fmtTokens(calls.pages)} · ${fmtTokens(calls.total)} call rows`;
+ $('telPrev').disabled=calls.page<=1;$('telNext').disabled=calls.page>=calls.pages;
+ setCurrentRole(currentRole)}
+async function loadTelemetryViewer(){const el=$('telStatusLine');if(!el)return;
+ try{const d=await enhJson('/api/telemetry/viewer?'+telParams().toString());renderTelemetryViewer(d.viewer||d.telemetry||{})}
+ catch(e){el.textContent='Telemetry Viewer unavailable: '+e.message}}
+window.loadTelemetryViewer=loadTelemetryViewer;
+(function initTelemetryViewer(){let debounce=null;
+ const reload=()=>{telPage=1;clearTimeout(debounce);debounce=setTimeout(loadTelemetryViewer,180)};
+ ['telRange','telFrom','telTo','telBook','telModel','telStage','telCategory','telStatus','telSort','telPageSize','telBookSort'].forEach(id=>$(id).addEventListener('change',()=>{telSyncCustom();reload()}));
+ $('telSearch').addEventListener('input',reload);
+ $('telBookSearch').addEventListener('input',()=>{if(telPayload)renderTelBookSections(telPayload)});
+ $('telRefresh').onclick=loadTelemetryViewer;
+ $('telClear').onclick=()=>{$('telRange').value='all';$('telFrom').value='';$('telTo').value='';$('telBook').value='';$('telModel').value='';$('telStage').value='';$('telCategory').value='translation';$('telStatus').value='';$('telSearch').value='';$('telBookSearch').value='';$('telBookSort').value='tokens';$('telSort').value='ts';telSyncCustom();telPage=1;loadTelemetryViewer()};
+ $('telPrev').onclick=()=>{if(telPage>1){telPage--;loadTelemetryViewer()}};
+ $('telNext').onclick=()=>{telPage++;loadTelemetryViewer()};
+ telTimer=setInterval(()=>{if(!$('view-telemetry').hidden&&$('telAutoRefresh').checked&&jobs.some(j=>['running','downloading'].includes(j.status)))loadTelemetryViewer()},10000);
+ telSyncCustom()})();
+
 function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadTelemetry();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
 (function initEnhancements(){
  let libTimer=null;const reloadLib=()=>{clearTimeout(libTimer);libTimer=setTimeout(loadLibrary,250)};

@@ -38,6 +38,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import date, timedelta
 from pathlib import Path
 
 TELEMETRY_DB_FILE = "telemetry.db"
@@ -822,6 +823,439 @@ class TelemetryDB:
                 "tokens_per_unit": (round(total / units, 1)
                                     if units else None)}
 
+
+    # -- viewer ------------------------------------------------------------
+    @staticmethod
+    def parse_viewer_filters(params: dict | None = None) -> dict:
+        """Validate/normalise Telemetry Viewer query params.
+
+        Unknown params are ignored by the Web layer; known params with
+        bad values raise ValueError so the API can return HTTP 400
+        instead of silently showing the wrong totals.
+        """
+        params = params or {}
+        def one(name, default=""):
+            value = params.get(name, default)
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else default
+            return str(value or "").strip()
+        range_name = one("range", "all").lower() or "all"
+        if range_name not in ("today", "7d", "30d", "all", "custom"):
+            raise ValueError("range must be today, 7d, 30d, all or custom")
+        today = date.today()
+        date_from = date_to = ""
+        if range_name == "today":
+            date_from = date_to = today.isoformat()
+        elif range_name == "7d":
+            date_from = (today - timedelta(days=6)).isoformat()
+            date_to = today.isoformat()
+        elif range_name == "30d":
+            date_from = (today - timedelta(days=29)).isoformat()
+            date_to = today.isoformat()
+        elif range_name == "custom":
+            date_from, date_to = one("from"), one("to")
+            for label, value in (("from", date_from), ("to", date_to)):
+                if value:
+                    try:
+                        date.fromisoformat(value)
+                    except ValueError:
+                        raise ValueError(
+                            f"{label} must be YYYY-MM-DD") from None
+            if date_from and date_to and date_from > date_to:
+                raise ValueError("from date must be on or before to date")
+        category = one("category", "translation").lower() or "translation"
+        if category not in ("translation", "chat", "all"):
+            raise ValueError("category must be translation, chat or all")
+        book_sort = one("book_sort", "tokens").lower() or "tokens"
+        if book_sort not in ("tokens", "recent", "name"):
+            raise ValueError("book_sort must be tokens, recent or name")
+        sort = one("sort", "ts").lower() or "ts"
+        if sort not in ("ts", "total_tokens", "prompt_tokens",
+                        "output_tokens", "duration_seconds"):
+            raise ValueError("unsupported sort")
+        direction = one("direction", "desc").lower() or "desc"
+        if direction not in ("asc", "desc"):
+            raise ValueError("direction must be asc or desc")
+        try:
+            page = int(one("page", "1") or 1)
+            page_size = int(one("page_size", "25") or 25)
+        except ValueError:
+            raise ValueError("page and page_size must be numbers") from None
+        return {
+            "range": range_name, "from": date_from, "to": date_to,
+            "book": one("book")[:200], "model": one("model")[:200],
+            "stage": one("stage")[:100], "category": category,
+            "status": one("status")[:50], "q": one("q")[:200],
+            "sort": sort, "direction": direction,
+            "book_sort": book_sort,
+            "page": max(1, page),
+            "page_size": min(100, max(5, page_size)),
+        }
+
+    @staticmethod
+    def _viewer_where(filters: dict, alias: str = "c",
+                      exclude_date: bool = False):
+        clauses, params = [], []
+        a = f"{alias}." if alias else ""
+        if not exclude_date:
+            if filters.get("from"):
+                clauses.append(f"{a}day >= ?"); params.append(filters["from"])
+            if filters.get("to"):
+                clauses.append(f"{a}day <= ?"); params.append(filters["to"])
+        if filters.get("book"):
+            clauses.append(f"{a}job_id = ?"); params.append(filters["book"])
+        if filters.get("model"):
+            clauses.append(f"{a}model = ?"); params.append(filters["model"])
+        if filters.get("stage"):
+            clauses.append(f"{a}stage = ?"); params.append(filters["stage"])
+        if filters.get("category") in CATEGORIES:
+            clauses.append(f"{a}category = ?")
+            params.append(filters["category"])
+        if filters.get("status"):
+            clauses.append(f"{a}status = ?"); params.append(filters["status"])
+        if filters.get("q"):
+            term = "%" + filters["q"].replace("\\", "\\\\") \
+                .replace("%", "\\%").replace("_", "\\_") + "%"
+            clauses.append(
+                f"({a}book_title LIKE ? ESCAPE '\\' OR {a}unit_ref LIKE ?"
+                f" ESCAPE '\\' OR {a}unit_type LIKE ? ESCAPE '\\'"
+                f" OR {a}model LIKE ? ESCAPE '\\'"
+                f" OR {a}stage LIKE ? ESCAPE '\\')")
+            params.extend([term] * 5)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+    def _aggregate(self, filters: dict, exclude_date: bool = False,
+                   extra_where: str = "", extra_params=()) -> dict:
+        where, params = self._viewer_where(filters, exclude_date=exclude_date)
+        if extra_where:
+            where = (where + " AND " + extra_where) if where \
+                else " WHERE " + extra_where
+            params = params + list(extra_params)
+        rows = self._rows(
+            "SELECT COALESCE(SUM(c.call_count),0) AS calls,"
+            " COALESCE(SUM(c.prompt_tokens),0) AS prompt_tokens,"
+            " COALESCE(SUM(c.output_tokens),0) AS output_tokens,"
+            " COALESCE(SUM(c.total_tokens),0) AS total_tokens,"
+            " COALESCE(SUM(c.duration_seconds),0) AS duration_seconds,"
+            " COALESCE(SUM(c.eval_seconds),0) AS eval_seconds,"
+            " COUNT(DISTINCT c.job_id) AS books,"
+            " COUNT(DISTINCT c.model) AS models,"
+            " MIN(c.ts) AS first_call_at, MAX(c.ts) AS last_call_at"
+            f" FROM llm_calls c{where}", params)
+        row = rows[0] if rows else {}
+        calls = int(row.get("calls") or 0)
+        total = int(row.get("total_tokens") or 0)
+        output = int(row.get("output_tokens") or 0)
+        eval_seconds = float(row.get("eval_seconds") or 0)
+        return {
+            "calls": calls,
+            "prompt_tokens": int(row.get("prompt_tokens") or 0),
+            "output_tokens": output, "total_tokens": total,
+            "duration_seconds": round(
+                float(row.get("duration_seconds") or 0), 3),
+            "eval_seconds": round(eval_seconds, 3),
+            "books": int(row.get("books") or 0),
+            "models": int(row.get("models") or 0),
+            "avg_tokens_per_call": round(total / calls, 1) if calls else 0,
+            "output_tokens_per_second": (
+                round(output / eval_seconds, 1) if eval_seconds > 0 else None),
+            "first_call_at": row.get("first_call_at") or "",
+            "last_call_at": row.get("last_call_at") or "",
+        }
+
+    def viewer(self, params: dict | None = None) -> dict:
+        """One filtered payload for the Telemetry Viewer page.
+
+        Read-only.  Aggregates are computed in SQL; recent calls are
+        paginated (page_size capped at 100).  Period cards (today /
+        7d / 30d) respect every filter except the date range itself.
+        """
+        filters = self.parse_viewer_filters(params)
+        if not self.available:
+            return {"available": False, "filters": filters,
+                    "summary": self._empty_aggregate(),
+                    "periods": {}, "daily": [], "by_book": [],
+                    "book_sections": [],
+                    "by_model": [], "by_stage": [], "by_category": [],
+                    "runs": [], "calls": {"items": [], "page": 1,
+                    "page_size": filters["page_size"], "total": 0,
+                    "pages": 1}, "facets": {}, "book_detail": None,
+                    "db": {"size_bytes": self.db_size_bytes(),
+                           "schema_version": 0, "integrity_ok": False}}
+        where, sql_params = self._viewer_where(filters)
+        today = date.today()
+        periods = {}
+        for name, days in (("today", 1), ("last_7_days", 7),
+                           ("last_30_days", 30)):
+            start = (today - timedelta(days=days - 1)).isoformat()
+            periods[name] = self._aggregate(
+                filters, exclude_date=True,
+                extra_where="c.day >= ? AND c.day <= ?",
+                extra_params=(start, today.isoformat()))
+        # Chat is always reported separately, even when the viewer is
+        # filtered to translation (and vice versa for translation).
+        category_totals = {}
+        for category in CATEGORIES:
+            f = dict(filters, category=category)
+            category_totals[category] = self._aggregate(f)
+        daily = self._rows(
+            "SELECT c.day, SUM(c.call_count) AS calls,"
+            " SUM(c.prompt_tokens) AS prompt_tokens,"
+            " SUM(c.output_tokens) AS output_tokens,"
+            " SUM(c.total_tokens) AS total_tokens FROM llm_calls c"
+            + where + " GROUP BY c.day ORDER BY c.day DESC LIMIT 366",
+            sql_params)
+        daily.reverse()
+        by_model = self._rows(
+            "SELECT c.model, c.backend, SUM(c.call_count) AS calls,"
+            " SUM(c.prompt_tokens) AS prompt_tokens,"
+            " SUM(c.output_tokens) AS output_tokens,"
+            " SUM(c.total_tokens) AS total_tokens,"
+            " MAX(c.ts) AS last_call_at FROM llm_calls c" + where
+            + " GROUP BY c.model, c.backend"
+              " ORDER BY total_tokens DESC LIMIT 100", sql_params)
+        by_stage = self._rows(
+            "SELECT c.stage, SUM(c.call_count) AS calls,"
+            " SUM(c.prompt_tokens) AS prompt_tokens,"
+            " SUM(c.output_tokens) AS output_tokens,"
+            " SUM(c.total_tokens) AS total_tokens,"
+            " MAX(c.ts) AS last_call_at FROM llm_calls c" + where
+            + " GROUP BY c.stage ORDER BY total_tokens DESC LIMIT 100",
+            sql_params)
+        by_category = self._rows(
+            "SELECT c.category, SUM(c.call_count) AS calls,"
+            " SUM(c.prompt_tokens) AS prompt_tokens,"
+            " SUM(c.output_tokens) AS output_tokens,"
+            " SUM(c.total_tokens) AS total_tokens FROM llm_calls c"
+            + where + " GROUP BY c.category ORDER BY total_tokens DESC",
+            sql_params)
+        # By-book keeps Not-recorded / zero rows visible (LEFT JOIN with
+        # the call filters in ON), unless a specific book is selected.
+        join_where, join_params = self._viewer_where(filters)
+        join_sql = join_where.replace(" WHERE ", " AND ", 1) \
+            if join_where else ""
+        book_where, book_params = "", []
+        if filters["book"]:
+            book_where = " WHERE b.job_id = ?"
+            book_params = [filters["book"]]
+        by_book = self._rows(
+            "SELECT b.job_id, b.title, b.source_type, b.source_language,"
+            " b.conversion_mode, b.status, b.recorded,"
+            " b.history_complete, b.tracking_since_build,"
+            " COALESCE(SUM(c.call_count),0) AS calls,"
+            " COALESCE(SUM(c.prompt_tokens),0) AS prompt_tokens,"
+            " COALESCE(SUM(c.output_tokens),0) AS output_tokens,"
+            " COALESCE(SUM(c.total_tokens),0) AS total_tokens,"
+            " MAX(c.ts) AS last_call_at FROM books b"
+            " LEFT JOIN llm_calls c ON c.job_id = b.job_id" + join_sql
+            + book_where
+            + " GROUP BY b.job_id ORDER BY total_tokens DESC,"
+              " b.title COLLATE NOCASE LIMIT 200",
+            join_params + book_params)
+        for row in by_book:
+            row["history_label"] = (
+                "Not recorded" if not row.get("recorded")
+                else "Complete" if row.get("history_complete")
+                else "Since tracking started")
+        # Visual per-book sections: translation is always the headline
+        # (chat is a separate small subtotal), even if the advanced
+        # category filter is set to chat/all.  Stage/model/daily and
+        # the newest calls/runs are grouped in SQL, not per book.
+        def _grouped(category, group_sql, select_sql, order_sql=""):
+            f = dict(filters, category=category)
+            w, prm = self._viewer_where(f)
+            return self._rows(
+                select_sql + " FROM llm_calls c" + w
+                + " GROUP BY " + group_sql + order_sql, prm)
+        _agg = ("COALESCE(SUM(c.call_count),0) AS calls,"
+                " COALESCE(SUM(c.prompt_tokens),0) AS prompt_tokens,"
+                " COALESCE(SUM(c.output_tokens),0) AS output_tokens,"
+                " COALESCE(SUM(c.total_tokens),0) AS total_tokens,"
+                " COALESCE(SUM(c.duration_seconds),0)"
+                " AS duration_seconds,"
+                " COALESCE(SUM(c.eval_seconds),0) AS eval_seconds,"
+                " MAX(c.ts) AS last_call_at")
+        trans_by_book = {r["job_id"]: r for r in _grouped(
+            "translation", "c.job_id",
+            f"SELECT c.job_id, {_agg}")}
+        chat_by_book = {r["job_id"]: r for r in _grouped(
+            "chat", "c.job_id", f"SELECT c.job_id, {_agg}")}
+        def _by_job(rows):
+            out = {}
+            for r in rows:
+                out.setdefault(r["job_id"], []).append(r)
+            return out
+        stages_by_book = _by_job(_grouped(
+            "translation", "c.job_id, c.stage",
+            f"SELECT c.job_id, c.stage, {_agg}",
+            " ORDER BY total_tokens DESC"))
+        models_by_book = _by_job(_grouped(
+            "translation", "c.job_id, c.model, c.backend",
+            f"SELECT c.job_id, c.model, c.backend, {_agg}",
+            " ORDER BY total_tokens DESC"))
+        daily_by_book = _by_job(_grouped(
+            "translation", "c.job_id, c.day",
+            "SELECT c.job_id, c.day,"
+            " COALESCE(SUM(c.call_count),0) AS calls,"
+            " COALESCE(SUM(c.prompt_tokens),0) AS prompt_tokens,"
+            " COALESCE(SUM(c.output_tokens),0) AS output_tokens,"
+            " COALESCE(SUM(c.total_tokens),0) AS total_tokens",
+            " ORDER BY c.day"))
+        trans_where, trans_params = self._viewer_where(
+            dict(filters, category="translation"))
+        recent_by_book = _by_job(self._rows(
+            "SELECT * FROM (SELECT c.job_id, c.ts, c.stage, c.model,"
+            " c.prompt_tokens, c.output_tokens, c.total_tokens,"
+            " c.call_count, c.duration_seconds, c.status, c.unit_type,"
+            " c.unit_ref, ROW_NUMBER() OVER (PARTITION BY c.job_id"
+            " ORDER BY c.ts DESC, c.id DESC) AS rn FROM llm_calls c"
+            + trans_where + ") WHERE rn <= 5"
+              " ORDER BY job_id, ts DESC", trans_params))
+        for rows in recent_by_book.values():
+            for r in rows:
+                r.pop("rn", None)
+        empty_agg = {"calls": 0, "prompt_tokens": 0,
+                     "output_tokens": 0, "total_tokens": 0,
+                     "duration_seconds": 0, "eval_seconds": 0,
+                     "last_call_at": ""}
+        book_sections = []
+        library_translation = sum(
+            int(r.get("total_tokens") or 0)
+            for r in trans_by_book.values())
+        for base in by_book:
+            jid = base["job_id"]
+            trans = {**empty_agg, **(trans_by_book.get(jid) or {})}
+            chat = {**empty_agg, **(chat_by_book.get(jid) or {})}
+            for agg in (trans, chat):
+                calls_n = int(agg.get("calls") or 0)
+                total_n = int(agg.get("total_tokens") or 0)
+                output_n = int(agg.get("output_tokens") or 0)
+                eval_s = float(agg.get("eval_seconds") or 0)
+                agg["avg_tokens_per_call"] = (
+                    round(total_n / calls_n, 1) if calls_n else 0)
+                agg["output_tokens_per_second"] = (
+                    round(output_n / eval_s, 1) if eval_s > 0 else None)
+            book_sections.append({
+                **base,
+                "cover_url": "",
+                "translation": trans, "chat": chat,
+                "share_percent": (
+                    round(100 * int(trans["total_tokens"])
+                          / library_translation, 1)
+                    if library_translation else 0),
+                "by_stage": stages_by_book.get(jid, []),
+                "by_model": models_by_book.get(jid, []),
+                "daily": daily_by_book.get(jid, [])[-30:],
+                "recent_calls": recent_by_book.get(jid, []),
+                "runs": [],
+            })
+        if filters["book_sort"] == "recent":
+            book_sections.sort(
+                key=lambda r: (r["translation"].get("last_call_at") or "",
+                               r["translation"]["total_tokens"]),
+                reverse=True)
+        elif filters["book_sort"] == "name":
+            book_sections.sort(
+                key=lambda r: (r.get("title") or r["job_id"]).casefold())
+        else:
+            book_sections.sort(
+                key=lambda r: (-r["translation"]["total_tokens"],
+                               (r.get("title") or "").casefold()))
+        runs = self._rows(
+            "SELECT r.run_id, r.job_id, b.title AS book_title,"
+            " r.started_at, r.finished_at, r.status, r.build,"
+            " r.operation, r.main_model, r.correction_model, r.backend,"
+            " r.workers, COALESCE(SUM(c.call_count),0) AS calls,"
+            " COALESCE(SUM(c.prompt_tokens),0) AS prompt_tokens,"
+            " COALESCE(SUM(c.output_tokens),0) AS output_tokens,"
+            " COALESCE(SUM(c.total_tokens),0) AS total_tokens"
+            " FROM runs r JOIN books b ON b.job_id = r.job_id"
+            " LEFT JOIN llm_calls c ON c.run_id = r.run_id"
+            + join_sql.replace("c.job_id", "c.job_id")
+            + (" WHERE r.job_id = ?" if filters["book"] else "")
+            + " GROUP BY r.run_id ORDER BY r.started_at DESC LIMIT 100",
+            join_params + book_params)
+        runs_by_book = _by_job(runs)
+        for section in book_sections:
+            section["runs"] = runs_by_book.get(section["job_id"], [])[:3]
+        # Recent calls, paginated + sortable (whitelisted sort column).
+        count_rows = self._rows(
+            "SELECT COUNT(*) AS n FROM llm_calls c" + where, sql_params)
+        total_calls = int(count_rows[0]["n"] or 0) if count_rows else 0
+        page_size = filters["page_size"]
+        pages = max(1, -(-total_calls // page_size))
+        page = min(filters["page"], pages)
+        sort_col = {"ts": "c.ts", "total_tokens": "c.total_tokens",
+                    "prompt_tokens": "c.prompt_tokens",
+                    "output_tokens": "c.output_tokens",
+                    "duration_seconds": "c.duration_seconds"}[filters["sort"]]
+        direction = "ASC" if filters["direction"] == "asc" else "DESC"
+        calls = self._rows(
+            "SELECT c.id, c.ts, c.day, c.job_id, c.run_id, c.book_title,"
+            " c.category, c.stage, c.model, c.backend, c.prompt_tokens,"
+            " c.output_tokens, c.total_tokens, c.call_count,"
+            " c.duration_seconds, c.eval_seconds, c.status, c.attempt,"
+            " c.unit_type, c.unit_ref, c.build, c.source"
+            " FROM llm_calls c" + where
+            + f" ORDER BY {sort_col} {direction}, c.id {direction}"
+              " LIMIT ? OFFSET ?",
+            sql_params + [page_size, (page - 1) * page_size])
+        facets = {
+            "books": self._rows(
+                "SELECT job_id, title, recorded, history_complete"
+                " FROM books ORDER BY title COLLATE NOCASE LIMIT 500"),
+            "models": [r["model"] for r in self._rows(
+                "SELECT DISTINCT model FROM llm_calls ORDER BY model")],
+            "stages": [r["stage"] for r in self._rows(
+                "SELECT DISTINCT stage FROM llm_calls ORDER BY stage")],
+            "statuses": [r["status"] for r in self._rows(
+                "SELECT DISTINCT status FROM llm_calls ORDER BY status")],
+        }
+        book_detail = None
+        if filters["book"]:
+            detail = next((r for r in by_book
+                           if r["job_id"] == filters["book"]), None)
+            if detail is not None:
+                book_detail = {
+                    "book": detail,
+                    "summary": self._aggregate(filters),
+                    "daily": daily, "by_model": by_model,
+                    "by_stage": by_stage, "runs": runs,
+                }
+        books_meta = self._rows(
+            "SELECT COUNT(*) AS books, COALESCE(SUM(recorded),0)"
+            " AS recorded_books, COALESCE(SUM(CASE WHEN recorded=1"
+            " AND history_complete=0 THEN 1 ELSE 0 END),0)"
+            " AS partial_books FROM books")
+        return {
+            "available": True, "filters": filters,
+            "summary": self._aggregate(filters),
+            "periods": periods, "category_totals": category_totals,
+            "daily": daily, "by_book": by_book,
+            "book_sections": book_sections, "by_model": by_model,
+            "by_stage": by_stage, "by_category": by_category,
+            "runs": runs,
+            "calls": {"items": calls, "page": page,
+                      "page_size": page_size, "total": total_calls,
+                      "pages": pages},
+            "facets": facets, "book_detail": book_detail,
+            "books_meta": books_meta[0] if books_meta else {},
+            "db": {"path": str(self.path),
+                   "size_bytes": self.db_size_bytes(),
+                   "schema_version": self.schema_version(),
+                   "integrity_ok": self.integrity_ok(),
+                   "quarantined_path": self.quarantined_path},
+        }
+
+    @staticmethod
+    def _empty_aggregate() -> dict:
+        return {"calls": 0, "prompt_tokens": 0, "output_tokens": 0,
+                "total_tokens": 0, "duration_seconds": 0,
+                "eval_seconds": 0, "books": 0, "models": 0,
+                "avg_tokens_per_call": 0,
+                "output_tokens_per_second": None,
+                "first_call_at": "", "last_call_at": ""}
+
     # -- export --------------------------------------------------------------
     _EXPORT_COLUMNS = (
         "id", "event_uuid", "ts", "day", "job_id", "run_id",
@@ -830,33 +1264,63 @@ class TelemetryDB:
         "duration_seconds", "eval_seconds", "status", "attempt",
         "unit_type", "unit_ref", "build", "source")
 
-    def export_rows(self, job_id: str = "") -> list[dict]:
-        sql = ("SELECT " + ", ".join(self._EXPORT_COLUMNS)
-               + " FROM llm_calls")
+    def export_rows(self, job_id: str = "",
+                    params: dict | None = None) -> list[dict]:
+        sql = ("SELECT " + ", ".join(
+            "c." + c for c in self._EXPORT_COLUMNS) + " FROM llm_calls c")
+        if params:
+            filters = self.parse_viewer_filters(params)
+            if job_id and not filters["book"]:
+                filters["book"] = job_id
+            where, sql_params = self._viewer_where(filters)
+            return self._rows(sql + where + " ORDER BY c.id", sql_params)
         if job_id:
-            return self._rows(sql + " WHERE job_id=? ORDER BY id",
+            return self._rows(sql + " WHERE c.job_id=? ORDER BY c.id",
                               (job_id,))
-        return self._rows(sql + " ORDER BY id")
+        return self._rows(sql + " ORDER BY c.id")
 
-    def export_csv(self, job_id: str = "") -> bytes:
+    def export_csv(self, job_id: str = "",
+                   params: dict | None = None) -> bytes:
         out = io.StringIO()
         writer = csv.DictWriter(out, fieldnames=list(self._EXPORT_COLUMNS),
                                 extrasaction="ignore")
         writer.writeheader()
-        for row in self.export_rows(job_id):
+        for row in self.export_rows(job_id, params):
             writer.writerow(row)
         return out.getvalue().encode("utf-8")
 
-    def export_json(self, job_id: str = "") -> bytes:
-        payload = {
-            "exported_at": _now(),
-            "schema_version": self.schema_version(),
-            "summary": self.summary(),
-            "books": self._rows("SELECT * FROM books ORDER BY job_id"),
-            "runs": self._rows(
-                "SELECT * FROM runs ORDER BY started_at"),
-            "llm_calls": self.export_rows(job_id),
-        }
+    def export_json(self, job_id: str = "",
+                    params: dict | None = None) -> bytes:
+        if params:
+            viewer = self.viewer(params)
+            book_ids = {r["job_id"] for r in viewer["by_book"]}
+            payload = {
+                "exported_at": _now(),
+                "schema_version": self.schema_version(),
+                "filters": viewer["filters"],
+                "summary": viewer["summary"],
+                "periods": viewer["periods"],
+                "by_book": viewer["by_book"],
+                "book_sections": viewer.get("book_sections", []),
+                "by_model": viewer["by_model"],
+                "by_stage": viewer["by_stage"],
+                "daily": viewer["daily"],
+                "books": [r for r in self._rows(
+                    "SELECT * FROM books ORDER BY job_id")
+                    if r["job_id"] in book_ids],
+                "runs": viewer["runs"],
+                "llm_calls": self.export_rows(job_id, params),
+            }
+        else:
+            payload = {
+                "exported_at": _now(),
+                "schema_version": self.schema_version(),
+                "summary": self.summary(),
+                "books": self._rows("SELECT * FROM books ORDER BY job_id"),
+                "runs": self._rows(
+                    "SELECT * FROM runs ORDER BY started_at"),
+                "llm_calls": self.export_rows(job_id),
+            }
         return json.dumps(payload, ensure_ascii=False,
                           indent=2).encode("utf-8")
 

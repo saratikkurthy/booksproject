@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedOnlyFastUiTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-17.1-telemetry-db")
+        self.assertEqual(APP_BUILD, "2026-12-17.4-telemetry-book-sections")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_dashboard_and_new_book_fast_card(self):

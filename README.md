@@ -312,8 +312,8 @@ TOC links clickable and landing on the right pages.
 - Progress, failures, report stats and downloads are shown in the UI.
   The run report records verse/paragraph counts, unreadable units,
   failures and summary-length violations honestly.
-- **Translation tokens per book + telemetry DB (build
-  2026-12-17.1):** every book card in My Books and the selected book's
+- **Translation tokens per book + Telemetry page (build
+  2026-12-17.4):** every book card in My Books and the selected book's
   Progress show **Translation tokens** — the actual prompt+output
   tokens reported by the local Ollama/llama.cpp server for correction,
   generation, review, quality re-run, introduction, image prompts and
@@ -324,8 +324,20 @@ TOC links clickable and landing on the right pages.
   one append-only row per usage-bearing LLM call with book, run,
   category, stage, model, backend, unit (page/verse/paragraph),
   timing and status — never prompt/response text.
-  **Settings → Token telemetry** shows library totals, today, by
-  model/stage, DB size/integrity, and CSV/JSON export (editor/admin).
+  **Telemetry** is its own separate side-menu page (not part of
+  Progress): compact library summary, then one visual section/card per
+  book with cover, big translation-token total, prompt/output bar,
+  calls, average/call, output speed, last used, history label,
+  by-stage mini bars, model chips, daily sparkline and separate chat
+  tokens. Book sections can be searched and sorted by tokens/recent/
+  name, and expanded for runs/recent calls. Filters/export and the
+  library charts/tables are collapsed below the book sections. The
+  **View telemetry** link on a My Books card or
+  Progress opens the viewer filtered to that book, and
+  **Settings → Token telemetry** links to it too. Auto-refresh can
+  update it every 10 seconds while a job runs. View-only family access
+  can see the read-only aggregates; filtered CSV/JSON export is
+  editor/admin only.
   The per-book `token_usage.json` remains as fallback/cache and is
   imported into the DB exactly once; Stop/Resume/restarts keep adding
   to the same total and reused checkpoints add nothing. Chat tokens

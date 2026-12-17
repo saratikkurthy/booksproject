@@ -5,13 +5,13 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-17.1-telemetry-db"
+APP_BUILD = "2026-12-17.4-telemetry-book-sections"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
-    "(local SQLite token telemetry DB in web-data/telemetry.db: "
-    "per-book translation tokens on My Books/Progress plus library "
-    "totals by model/stage/day in Settings, counted live from actual "
-    "local LLM usage; chat separate; completed checkpoints reused)")
+    "(Telemetry is a separate side-menu page showing each book section "
+    "with its translation tokens from web-data/telemetry.db; "
+    "per-book translation tokens on My Books/Progress, counted live "
+    "from actual local LLM usage; chat separate; checkpoints reused)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation
 # checkpoints are still reused on Resume (same fields/gates), so
