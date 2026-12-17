@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -205,6 +206,11 @@ class LocalLLM:
         self.usage_tracker = None
         self.usage_category = "translation"
         self.usage_stage = "generation"
+        # Optional unit reference (page/verse/paragraph) for telemetry.
+        # Thread-local via set_usage_context(): parallel workers share
+        # one client, so a plain attribute would misattribute units.
+        self.usage_unit_type = ""
+        self.usage_unit_ref = ""
         self.total_stats: dict = {
             "calls": 0,
             "prompt_tokens": 0,
@@ -232,6 +238,16 @@ class LocalLLM:
                      "output_tokens": 0, "eval_seconds": 0.0}
             self._local.stats = stats
         return dict(stats)
+
+    def set_usage_context(self, unit_type: str = "",
+                          unit_ref: str = "", attempt: int = 1) -> None:
+        """Tag this thread's next LLM calls with a unit reference."""
+        self._local.usage_context = {
+            "unit_type": unit_type or "", "unit_ref": str(unit_ref or ""),
+            "attempt": max(1, int(attempt or 1))}
+
+    def clear_usage_context(self) -> None:
+        self._local.usage_context = {}
 
     def _request(self, method: str, path: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -314,6 +330,7 @@ class LocalLLM:
         images: list[str] | None = None,
         repeat_penalty: float | None = None,
     ) -> str:
+        started = time.monotonic()
         user_message: dict = {"role": "user", "content": prompt}
         if images:
             user_message["images"] = images
@@ -370,13 +387,15 @@ class LocalLLM:
             data = self._request("POST", "/v1/chat/completions", payload)
             choices = data.get("choices") or []
             text = (choices[0].get("message") or {}).get("content", "") if choices else ""
-        self._record_stats(data)
+        self._record_stats(data, duration_seconds=time.monotonic() - started,
+                           response_text=text)
         text = text.strip()
         if not text:
             raise LLMError("Local LLM returned an empty response")
         return text
 
-    def _record_stats(self, data: dict) -> None:
+    def _record_stats(self, data: dict, duration_seconds=None,
+                      response_text: str = "") -> None:
         """Record token counts/timing when the local server reports them."""
         prompt_tokens = data.get("prompt_eval_count")
         output_tokens = data.get("eval_count")
@@ -425,12 +444,40 @@ class LocalLLM:
         # not counted, rather than estimated.
         tracker = getattr(self, "usage_tracker", None)
         if tracker is not None:
+            context = getattr(self._local, "usage_context", {}) or {}
+            if not str(response_text or "").strip():
+                status = "empty"
+            elif done_reason == "length":
+                status = "truncated"
+            else:
+                status = "success"
             try:
                 tracker.record(
                     getattr(self, "usage_category", "translation"),
                     getattr(self, "usage_stage", "generation"),
                     self.model,
                     self.last_stats["prompt_tokens"],
-                    self.last_stats["output_tokens"])
+                    self.last_stats["output_tokens"],
+                    backend=self.backend,
+                    duration_seconds=duration_seconds,
+                    eval_seconds=self.last_stats["eval_seconds"],
+                    status=status,
+                    attempt=int(context.get("attempt") or 1),
+                    unit_type=(context.get("unit_type")
+                               or getattr(self, "usage_unit_type", "")),
+                    unit_ref=(context.get("unit_ref")
+                              or getattr(self, "usage_unit_ref", "")),
+                    event_uuid=uuid.uuid4().hex)
+            except TypeError:
+                # Older/test tracker with the 5-argument signature.
+                try:
+                    tracker.record(
+                        getattr(self, "usage_category", "translation"),
+                        getattr(self, "usage_stage", "generation"),
+                        self.model,
+                        self.last_stats["prompt_tokens"],
+                        self.last_stats["output_tokens"])
+                except Exception:
+                    pass
             except Exception:
                 pass  # accounting must never break generation

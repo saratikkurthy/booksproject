@@ -282,6 +282,16 @@ class Config:
     # Cooperative stop between units (processing, YouTube fetch/
     # transcription chunks, image/bhavam regeneration).
     cancel_event: object | None = field(default=None, repr=False, compare=False)
+    # Telemetry DB identity (Web UI sets these; CLI runs derive them).
+    # telemetry_db_path is web-data/telemetry.db so token history
+    # survives code updates that preserve web-data.  None = derive
+    # from output_dir (web layout) or ./web-data (CLI).
+    telemetry_db_path: Path | None = None
+    job_id: str = ""
+    job_title: str = ""
+    source_type: str = ""
+    operation: str = "process"
+    processing_preset: str = ""
 
     def __post_init__(self) -> None:
         self.conversion_mode = (self.conversion_mode or "book").strip().lower()
@@ -529,4 +539,8 @@ class Config:
         data.pop("force_regenerate_images", None)
         data.pop("regenerate_image_target", None)
         data.pop("cancel_event", None)
+        # Telemetry identity must never invalidate checkpoints.
+        for key in ("telemetry_db_path", "job_id", "job_title",
+                    "source_type", "operation", "processing_preset"):
+            data.pop(key, None)
         return data

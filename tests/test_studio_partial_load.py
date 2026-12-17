@@ -60,7 +60,7 @@ class StudioPartialLoadTests(unittest.TestCase):
         return job
 
     def test_build_and_ui_error_detail(self):
-        self.assertEqual(APP_BUILD, "2026-12-16.1-token-usage")
+        self.assertEqual(APP_BUILD, "2026-12-17.1-telemetry-db")
         self.assertIn("Book Studio could not load", INDEX_HTML)
         self.assertIn("running job is unaffected", INDEX_HTML)
         self.assertIn("d.status.message", INDEX_HTML)

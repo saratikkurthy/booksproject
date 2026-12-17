@@ -312,20 +312,30 @@ TOC links clickable and landing on the right pages.
 - Progress, failures, report stats and downloads are shown in the UI.
   The run report records verse/paragraph counts, unreadable units,
   failures and summary-length violations honestly.
-- **Translation tokens per book (build 2026-12-16.1):** every book card
-  in My Books and the selected book's Progress show **Translation
-  tokens** — the actual prompt+output tokens reported by the local
-  Ollama/llama.cpp server for correction, generation, review, quality
-  re-run, introduction, image prompts and regeneration, updating live
-  during a run, with prompt/output/calls and by-model/by-stage
-  breakdown in Progress. The count is stored in the book's checkpoint
-  folder (`token_usage.json`), so Stop/Resume/restarts keep adding to
-  the same total and reused checkpoints add nothing. Chat tokens are
-  counted separately and never inflate the translation total. Books
-  processed before this build show **Not recorded** (old logs never
-  recorded prompt tokens, so no honest backfill is possible); if
-  tracking starts mid-book the total is labelled "since tracking
-  started".
+- **Translation tokens per book + telemetry DB (build
+  2026-12-17.1):** every book card in My Books and the selected book's
+  Progress show **Translation tokens** — the actual prompt+output
+  tokens reported by the local Ollama/llama.cpp server for correction,
+  generation, review, quality re-run, introduction, image prompts and
+  regeneration, updating live during a run, with prompt/output/calls
+  and by-model/by-stage breakdown in Progress. Counts are stored in a
+  local SQLite telemetry DB, **`web-data/telemetry.db`** (survives zip
+  updates preserving `web-data`; design in `docs/TELEMETRY_DB.md`):
+  one append-only row per usage-bearing LLM call with book, run,
+  category, stage, model, backend, unit (page/verse/paragraph),
+  timing and status — never prompt/response text.
+  **Settings → Token telemetry** shows library totals, today, by
+  model/stage, DB size/integrity, and CSV/JSON export (editor/admin).
+  The per-book `token_usage.json` remains as fallback/cache and is
+  imported into the DB exactly once; Stop/Resume/restarts keep adding
+  to the same total and reused checkpoints add nothing. Chat tokens
+  are counted separately and never inflate the translation total.
+  Books processed before token tracking show **Not recorded** (old
+  logs never recorded prompt tokens, so no honest backfill is
+  possible); if tracking starts mid-book the total is labelled "since
+  tracking started". A corrupt telemetry DB is quarantined by rename
+  and recreated with totals re-imported from JSON; checkpoints are
+  never touched.
 
 ## Images: quality presets, Hindu authenticity, regenerate
 

@@ -54,6 +54,7 @@ from .config import (
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
 from .pipeline import PipelineCancelled, run_pipeline
+from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker, read_token_usage
 from .audio import build_chapter_text, synthesize_chapter, tts_status
 from .book_tools import NotesStore, build_glossary, search_book
@@ -1054,6 +1055,15 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         website_crawl=options["website_crawl"],
         website_max_chapters=options["website_max_chapters"],
         include_glossary=options["include_glossary"],
+        # Telemetry DB lives in web-data (job_dir = web-data/jobs/<id>)
+        # so token history survives zip updates preserving web-data.
+        telemetry_db_path=job_dir.parent.parent / "telemetry.db",
+        job_id=job.get("id") or "",
+        job_title=job.get("title") or "",
+        source_type=job.get("source_type") or "",
+        operation=job.get("operation") or "process",
+        processing_preset=str(
+            (job.get("options") or {}).get("processing_preset") or ""),
     )
 
 
@@ -1072,6 +1082,9 @@ class JobManager:
         self._stop_events: dict[str, threading.Event] = {}
         self._subscribers: dict[str, list[queue.Queue]] = {}
         self.job_queue = JobQueue(self.data_dir)
+        # Local SQLite token telemetry (web-data/telemetry.db):
+        # authoritative per-book token totals across the library.
+        self.telemetry = TelemetryDB(self.data_dir / "telemetry.db")
         self._queue_worker: threading.Thread | None = None
         self._queue_worker_lock = threading.Lock()
         # Job this process is actually running right now (set by the
@@ -1088,6 +1101,7 @@ class JobManager:
         self._pending_reruns: set[str] = set()
         self._audio_stop: dict[str, threading.Event] = {}
         self._load_existing()
+        self._sync_telemetry_books()
         # Restart survival + stale-running recovery: queued jobs stay
         # queued and resume in order; a running entry from a dead
         # process is re-queued (Resume was requested) or removed
@@ -1101,6 +1115,73 @@ class JobManager:
         if not re.fullmatch(r"[a-f0-9]{12}", job_id or ""):
             raise KeyError(job_id)
         return self.jobs_dir / job_id
+
+    # -- token telemetry ---------------------------------------------------
+    def _job_telemetry_meta(self, job: dict) -> dict:
+        options = job.get("options") or {}
+        return {
+            "title": job.get("title") or "",
+            "source_type": job.get("source_type") or "",
+            "source_language": options.get("source_language") or "",
+            "conversion_mode": options.get("conversion_mode") or "book",
+            "status": job.get("status") or "",
+            "created_at": str(job.get("created_at") or ""),
+        }
+
+    def _sync_telemetry_books(self) -> None:
+        """Register existing jobs in the telemetry DB; import any
+        previous build's token_usage.json aggregate exactly once."""
+        try:
+            for job in list(self.jobs.values()):
+                meta = self._job_telemetry_meta(job)
+                checkpoint = self._checkpoint_dir(job)
+                if (checkpoint / "token_usage.json").exists():
+                    self.telemetry.import_token_usage_json(
+                        job["id"], checkpoint, build=APP_BUILD,
+                        title=meta["title"],
+                        source_type=meta["source_type"],
+                        source_language=meta["source_language"],
+                        conversion_mode=meta["conversion_mode"])
+                self.telemetry.upsert_book(
+                    job["id"], checkpoint_dir=str(checkpoint), **meta)
+        except Exception:
+            pass  # accounting must never break the Web UI
+
+    def _token_usage(self, job: dict) -> dict:
+        """DB-authoritative per-book token snapshot (JSON fallback)."""
+        checkpoint = self._checkpoint_dir(job)
+        try:
+            snap = self.telemetry.book_snapshot(job["id"])
+            json_snap = read_token_usage(checkpoint)
+            json_total = sum(
+                (json_snap.get(cat) or {}).get("total_tokens") or 0
+                for cat in ("translation", "chat"))
+            db_total = 0
+            if snap and snap.get("recorded"):
+                db_total = sum(
+                    (snap.get(cat) or {}).get("total_tokens") or 0
+                    for cat in ("translation", "chat"))
+            if json_snap.get("recorded") and json_total > db_total:
+                # JSON cache ahead of DB (upgrade import, or a DB write
+                # failed earlier): import/reconcile the delta once.
+                meta = self._job_telemetry_meta(job)
+                self.telemetry.import_token_usage_json(
+                    job["id"], checkpoint, build=APP_BUILD,
+                    title=meta["title"], source_type=meta["source_type"],
+                    source_language=meta["source_language"],
+                    conversion_mode=meta["conversion_mode"])
+                snap = self.telemetry.book_snapshot(job["id"])
+            if snap is not None and snap.get("recorded"):
+                return snap
+            return json_snap
+        except Exception:
+            return read_token_usage(checkpoint)
+
+    def telemetry_summary(self) -> dict:
+        try:
+            return self.telemetry.summary()
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
 
     def _load_existing(self) -> None:
         for path in sorted(self.jobs_dir.glob("*/job.json")):
@@ -1254,7 +1335,7 @@ class JobManager:
             and (self.job_dir(job["id"]) / "input.pdf").is_file()
             else "")
         try:
-            out["token_usage"] = read_token_usage(self._checkpoint_dir(job))
+            out["token_usage"] = self._token_usage(job)
         except Exception:
             out["token_usage"] = read_token_usage(
                 self.job_dir(job["id"]) / "output")
@@ -1528,6 +1609,14 @@ class JobManager:
         self.jobs[job_id] = job
         self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
         self._save(job)
+        try:
+            # Dimension row only: recorded stays False until the first
+            # tracked run, so a brand-new book shows Not recorded.
+            self.telemetry.upsert_book(
+                job_id, recorded=False, history_complete=False,
+                **self._job_telemetry_meta(job))
+        except Exception:
+            pass
         return job
 
 
@@ -3762,22 +3851,52 @@ class JobManager:
                 options["llm_backend"], options["model"],
                 options["llm_url"], timeout=options["llm_timeout"],
                 retries=options["llm_retries"], think=False)
-        tracker = TokenUsageTracker(self._checkpoint_dir(job),
-                                    build=APP_BUILD)
+        meta = self._job_telemetry_meta(job)
+        tracker = TokenUsageTracker(
+            self._checkpoint_dir(job), build=APP_BUILD,
+            telemetry_db=self.telemetry, job_id=job["id"],
+            title=meta["title"], source_type=meta["source_type"],
+            source_language=meta["source_language"],
+            conversion_mode=meta["conversion_mode"], status="done")
+        run_id = ""
+        try:
+            run_id = self.telemetry.start_run(
+                job["id"], build=APP_BUILD, operation="chat",
+                main_model=options.get("model") or "",
+                backend=options.get("llm_backend") or "", workers=1)
+            tracker.run_id = run_id
+        except Exception:
+            pass
         try:
             llm.usage_tracker = tracker
             llm.usage_category = "chat"
             llm.usage_stage = "chat"
+            if hasattr(llm, "set_usage_context"):
+                llm.set_usage_context("chat", job["id"])
         except Exception:
             pass
-        result = answer_question(job, self.job_dir(job["id"]), question, llm)
+        try:
+            result = answer_question(
+                job, self.job_dir(job["id"]), question, llm)
+        except Exception:
+            try:
+                self.telemetry.finish_run(run_id, "failed")
+            except Exception:
+                pass
+            raise
+        try:
+            self.telemetry.finish_run(run_id, "done")
+        except Exception:
+            pass
         if not isinstance(llm, LocalLLM):
             # Injected/test clients do not self-record; real LocalLLM
             # already recorded in _record_stats, so never double-count.
             timing0 = result.get("timing") or {}
             tracker.record("chat", "chat", options.get("model") or "",
                            int(timing0.get("prompt_tokens") or 0),
-                           int(timing0.get("output_tokens") or 0))
+                           int(timing0.get("output_tokens") or 0),
+                           backend=options.get("llm_backend") or "",
+                           unit_type="chat", unit_ref=job["id"])
         job.setdefault("chat", []).extend([
             {"role": "user", "content": question, "time": _now()},
             {"role": "assistant", "content": result["answer"],
@@ -4734,6 +4853,25 @@ class WebApp:
                             manager.data_dir), "analytics")
                         payload.setdefault("build", APP_BUILD)
                         self.send_json(payload)
+                    elif path == "/api/telemetry":
+                        self.send_json({
+                            "telemetry": manager.telemetry_summary(),
+                            "build": APP_BUILD, "role": self.role})
+                    elif path in {"/api/telemetry/export.csv",
+                                  "/api/telemetry/export.json"}:
+                        # Export contains every book title + usage row:
+                        # editor/admin only, like backup download.
+                        if not self.require_editor("settings"):
+                            return
+                        if path.endswith(".csv"):
+                            self.send_bytes(
+                                manager.telemetry.export_csv(),
+                                "token-telemetry.csv", "text/csv")
+                        else:
+                            self.send_bytes(
+                                manager.telemetry.export_json(),
+                                "token-telemetry.json",
+                                "application/json")
                     elif path == "/api/storage":
                         self.send_json(_enh_payload(_enh_call(
                             "storage_report", manager.data_dir,
@@ -4749,6 +4887,10 @@ class WebApp:
                         # contains every book/checkpoint on the Mac.
                         if not self.require_editor("settings"):
                             return
+                        try:
+                            manager.telemetry.checkpoint()
+                        except Exception:
+                            pass
                         body = _zip_bytes(_enh_call(
                             "create_backup_zip", manager.data_dir))
                         self.send_bytes(
@@ -5570,6 +5712,10 @@ class WebApp:
                     elif path == "/api/backup":
                         if not self.require_editor("settings"):
                             return
+                        try:
+                            manager.telemetry.checkpoint()
+                        except Exception:
+                            pass
                         body = _zip_bytes(_enh_call(
                             "create_backup_zip", manager.data_dir))
                         self.send_bytes(body, "telugu-book-backup.zip",
@@ -7402,6 +7548,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="secondary" data-settings-tab="backup" aria-selected="false">Backup &amp; Restore</button>
   <button type="button" class="secondary" data-settings-tab="storage" aria-selected="false">Storage cleanup</button>
   <button type="button" class="secondary" data-settings-tab="models" aria-selected="false">Model manager</button>
+  <button type="button" class="secondary" data-settings-tab="telemetry" aria-selected="false">Token telemetry</button>
   <button type="button" class="secondary" data-settings-tab="presets" aria-selected="false">Presets &amp; templates</button>
   <button type="button" class="secondary" data-settings-tab="appearance" aria-selected="false">Appearance &amp; notifications</button>
   <button type="button" class="secondary" data-settings-tab="version" aria-selected="false">Version &amp; updates</button>
@@ -7438,6 +7585,14 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <p><button type="button" class="secondary" id="testModel">Test model</button></p>
    <div id="modelTestResult" class="muted" aria-live="polite"></div>
   </div>
+ </div>
+ <div class="card" data-settings-panel="telemetry" hidden><h2>Token telemetry</h2>
+  <p class="muted">Actual local-LLM tokens stored in the local telemetry DB (<b>web-data/telemetry.db</b>). No prompt or response text is stored. Per-book totals also show on My Books cards and Progress; chat tokens are separate.</p>
+  <div id="telemetrySummary" class="muted" aria-live="polite">Loading token telemetry…</div>
+  <p data-editor-only><a class="btn" href="/api/telemetry/export.csv">Export CSV</a>
+  <a class="btn" href="/api/telemetry/export.json">Export JSON</a>
+  <button type="button" class="secondary" id="refreshTelemetry">Refresh</button></p>
+  <p class="muted" data-viewer-only hidden>View-only access can see totals but cannot export telemetry. Ask for the editor code on the Mac.</p>
  </div>
  <div class="card" data-settings-panel="presets" hidden><h2>Presets &amp; templates</h2>
   <p class="muted">Save the current New Book or Scanned PDF settings as a named preset and re-apply them later. Your last-used settings are also remembered on this device automatically.</p>
@@ -8164,7 +8319,17 @@ function detectJobTransitions(list){const next={};(list||[]).forEach(j=>{next[j.
    // Selected-job completion already notifies via the live event stream.
    if(!(done&&j.id===selected)&&localStorage.getItem('teluguBookNotify')==='1'&&window.Notification&&Notification.permission==='granted')new Notification(done?'Telugu book ready':'Telugu book failed',{body:j.title})}});
  prevJobStatus=next;jobStatusSeeded=true}
-function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
+async function loadTelemetry(){const el=$('telemetrySummary');if(!el)return;try{const d=await enhJson('/api/telemetry');const t=d.telemetry||{};if(!t.available){el.textContent='Telemetry DB unavailable; per-book token totals still show from token_usage.json.';return}
+ const lib=t.library||{},today=t.today||{},tr=lib.translation||{},ch=lib.chat||{},tt=today.translation||{};
+ const rows=(list,label)=>list&&list.length?`<h3>${label}</h3>`+list.slice(0,8).map(r=>`<div class="kv"><span>${esc(r.model||r.stage||'')} · ${esc(r.category||'')}</span><b>${Number(r.total_tokens||0).toLocaleString()} tokens · ${Number(r.calls||0).toLocaleString()} calls</b></div>`).join(''):'';
+ el.innerHTML=`<div class="kv"><span>Translation tokens (all books)</span><b>${Number(tr.total_tokens||0).toLocaleString()}</b></div>`
+ +`<div class="kv"><span>Translation tokens today</span><b>${Number(tt.total_tokens||0).toLocaleString()}</b></div>`
+ +`<div class="kv"><span>Chat tokens (separate)</span><b>${Number(ch.total_tokens||0).toLocaleString()}</b></div>`
+ +`<div class="kv"><span>Books tracked</span><b>${Number(t.recorded_books||0)} of ${Number(t.books||0)}${t.partial_books?` (${t.partial_books} since tracking started)`:''}</b></div>`
+ +`<div class="kv"><span>Telemetry DB size</span><b>${fmtBytes(t.db_size_bytes||0)} · schema v${esc(t.schema_version||'')} · ${t.integrity_ok?'integrity OK':'integrity check failed'}</b></div>`
+ +rows(t.by_model,'By model')+rows(t.by_stage,'By stage');
+}catch(e){el.textContent='Token telemetry unavailable: '+e.message}}
+function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadTelemetry();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
 (function initEnhancements(){
  let libTimer=null;const reloadLib=()=>{clearTimeout(libTimer);libTimer=setTimeout(loadLibrary,250)};
  ['librarySearch','libraryTag','libraryCollection'].forEach(id=>$(id).addEventListener('input',reloadLib));
@@ -8191,6 +8356,7 @@ function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets
   const fd=new FormData();fd.append('backup',f);$('restoreResult').textContent='Restoring…';
   try{const d=await enhJson('/api/restore',{method:'POST',body:fd});$('restoreResult').textContent='Restore complete. '+(d.jobs!==undefined?d.jobs+' job(s) now in Library.':'');toast('Backup restored');loadJobs();loadLibrary()}catch(e){$('restoreResult').textContent='Restore failed: '+e.message}};
  $('refreshStorage').onclick=()=>{loadCleanup();loadDashboardEnhancements(true)};
+ const rt=$('refreshTelemetry');if(rt)rt.onclick=loadTelemetry;
  $('runCleanup').onclick=async()=>{const cats=[...document.querySelectorAll('.cleanup-check:checked')].map(x=>x.value);
   if(!cats.length)return alert('Choose at least one cleanup category');
   if(!confirm('Clean selected categories? This deletes those files.'))return;

@@ -26,6 +26,7 @@ Web UI Regenerate bhavam action updates a processed book explicitly.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -61,6 +62,7 @@ from .pdf_pages import (
     preprocess,
     render_page,
 )
+from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker
 from .prose_text import (
     clean_telugu_transcript, garbled_transcript_issue,
@@ -252,20 +254,91 @@ def _attach_usage(llm, checkpoint, stage: str):
     return llm
 
 
+def _set_usage_unit(llm, unit_type: str, unit_ref) -> None:
+    """Tag this worker thread's LLM calls with page/verse/paragraph."""
+    setter = getattr(llm, "set_usage_context", None)
+    if callable(setter):
+        try:
+            setter(unit_type, str(unit_ref))
+        except Exception:
+            pass
+
+
 def _usage_snapshot(checkpoint) -> dict | None:
     tracker = getattr(checkpoint, "token_tracker", None)
     return tracker.snapshot() if tracker is not None else None
 
 
-def _start_token_tracking(checkpoint, log) -> None:
-    """Open (or create) this book's token_usage.json and log the total.
+def _telemetry_db_path(config):
+    """web-data/telemetry.db for web jobs; explicit path wins.
 
-    Existing books without the file keep their history honestly
-    unrecorded: the tracker marks history_complete=False when the
-    checkpoint folder already holds work, and the UI says so.
+    Direct pipeline/test calls without an explicit path and outside
+    the web layout keep JSON-only accounting (no surprise files).
     """
-    tracker = TokenUsageTracker(checkpoint.root, build=APP_BUILD)
+    explicit = getattr(config, "telemetry_db_path", None)
+    if explicit:
+        return Path(explicit)
+    output = Path(config.output_dir)
+    # web-data/jobs/<id>/output -> web-data/telemetry.db
+    if (len(output.parents) >= 3 and output.name == "output"
+            and output.parent.parent.name == "jobs"):
+        return output.parent.parent.parent / "telemetry.db"
+    return None
+
+
+def _start_token_tracking(config, checkpoint, log) -> None:
+    """Open token tracking: telemetry DB (authoritative) + JSON cache.
+
+    Existing books without token history keep it honestly unrecorded:
+    the tracker marks history_complete=False when the checkpoint
+    folder already holds work, and the UI says so.  A previous build's
+    token_usage.json aggregate is imported into the DB exactly once.
+    """
+    db_path = _telemetry_db_path(config)
+    db = TelemetryDB(db_path) if db_path else None
+    job_id = getattr(config, "job_id", "") or ""
+    if db is not None and not job_id:
+        digest = hashlib.sha256(
+            f"{checkpoint.root.resolve()}|{config.output_name}"
+            .encode("utf-8")).hexdigest()[:12]
+        job_id = f"local-{digest}"
+    title = getattr(config, "job_title", "") or config.book_title
+    source_type = getattr(config, "source_type", "") or (
+        "youtube" if config.is_youtube else
+        "website" if config.is_website else "upload")
+    operation = getattr(config, "operation", "") or (
+        "regenerate-bhavam" if config.bhavam_only else
+        "regenerate-images" if config.images_only else "process")
+    tracker = TokenUsageTracker(
+        checkpoint.root, build=APP_BUILD, telemetry_db=db,
+        job_id=job_id, title=title, source_type=source_type,
+        source_language=config.source_language,
+        conversion_mode=config.conversion_mode, status="running")
     checkpoint.token_tracker = tracker
+    checkpoint.telemetry_db = db
+    checkpoint.telemetry_job_id = job_id
+    run_id = ""
+    if db is not None and db.available:
+        try:
+            run_id = db.start_run(
+                job_id, build=APP_BUILD, operation=operation,
+                preset=getattr(config, "processing_preset", "") or "",
+                main_model=config.llm_model,
+                correction_model=config.correction_model or "",
+                quality_model=config.quality_model or "",
+                review_model=config.review_model or "",
+                vision_model=config.vision_model or "",
+                backend=config.llm_backend,
+                workers=config.effective_workers)
+        except Exception:
+            run_id = ""
+    tracker.run_id = run_id
+    checkpoint.telemetry_run_id = run_id
+    if db is not None and db.quarantined_path:
+        log("Token telemetry DB was corrupt and was quarantined to "
+            f"{db.quarantined_path}; a fresh DB was created and the "
+            "per-book token totals were re-imported from "
+            "token_usage.json. Book checkpoints are untouched.")
     snap = tracker.snapshot()
     total = snap["translation"]["total_tokens"]
     if total:
@@ -278,8 +351,21 @@ def _start_token_tracking(checkpoint, log) -> None:
     elif not snap["history_complete"]:
         log("Token tracking starts with this build: tokens used by "
             "earlier work on this book were not recorded; new LLM "
-            "calls from now on are counted per book.")
+            "calls from now on are counted per book in the local "
+            "telemetry DB (web-data/telemetry.db).")
 
+
+def _finish_token_tracking(checkpoint, status: str) -> None:
+    db = getattr(checkpoint, "telemetry_db", None)
+    run_id = getattr(checkpoint, "telemetry_run_id", "")
+    if db is not None and run_id:
+        try:
+            db.finish_run(run_id, status)
+            job_id = getattr(checkpoint, "telemetry_job_id", "")
+            if job_id:
+                db.upsert_book(job_id, status=status)
+        except Exception:
+            pass  # accounting must never break book processing
 
 def _log_aggregate_stats(log, label: str, before: dict | None, llm,
                          started: float, workers: int) -> None:
@@ -1234,6 +1320,7 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
             return
         log(f"Regenerate bhavam {index}/{total}: verse "
             f"{verse.global_index} detailed bhavam")
+        _set_usage_unit(llm, "verse", verse.id)
         candidate = Verse.from_dict(verse.to_dict())
         old_note = verse.note
         candidate.bhavam = ""
@@ -1616,6 +1703,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             corrected = raw
         else:
             log(f"page {i}/{len(raw_pages)}: OCR correction")
+            _set_usage_unit(llm, "page", page_no)
             correction_error = None
             try:
                 corrected, correction_error = correct_ocr_page_with_status(
@@ -2154,13 +2242,19 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
-        _start_token_tracking(checkpoint, log)
+        _start_token_tracking(config, checkpoint, log)
+        _run_status = "done"
         try:
             return _run_bhavam_only(config, checkpoint, log, llm)
         except PipelineCancelled as exc:
+            _run_status = "interrupted"
             log(str(exc))
             raise
+        except Exception:
+            _run_status = "failed"
+            raise
         finally:
+            _finish_token_tracking(checkpoint, _run_status)
             log.close()
     if config.images_only:
         # Already-processed book: source file/website is not needed and
@@ -2171,14 +2265,20 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
-        _start_token_tracking(checkpoint, log)
+        _start_token_tracking(config, checkpoint, log)
+        _run_status = "done"
         try:
             return _run_images_only(
                 config, checkpoint, log, llm, image_generator)
         except PipelineCancelled as exc:
+            _run_status = "interrupted"
             log(str(exc))
             raise
+        except Exception:
+            _run_status = "failed"
+            raise
         finally:
+            _finish_token_tracking(checkpoint, _run_status)
             log.close()
     if config.is_youtube:
         if not config.youtube_url:
@@ -2198,24 +2298,32 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         resume=config.resume,
         log=log,
     )
-    _start_token_tracking(checkpoint, log)
+    _start_token_tracking(config, checkpoint, log)
+    _run_status = "done"
     try:
         if config.is_telugu_text:
             return _run_telugu_text(config, checkpoint, log, llm)
         return _run(config, checkpoint, log, llm, image_generator)
     except (PipelineCancelled, YouTubeCancelled) as exc:
+        _run_status = "interrupted"
         log(str(exc))
         raise
     except KeyboardInterrupt:
+        _run_status = "interrupted"
         log("Interrupted. Completed pages/verses/images are checkpointed; "
             "re-run the same command to resume from where it stopped.")
         raise
     except LLMUnavailableError as exc:
+        _run_status = "interrupted"
         log(f"Stopped because the local LLM is unavailable: {exc} "
             "Completed pages/verses/images are checkpointed and unfinished "
             "work was not marked failed; restart Ollama, then Resume.")
         raise
+    except Exception:
+        _run_status = "failed"
+        raise
     finally:
+        _finish_token_tracking(checkpoint, _run_status)
         log.close()
 
 
@@ -2786,6 +2894,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 log(f"page {leader['index']}/{len(raw_pages)}: "
                     "OCR correction (local LLM)")
                 stats_before = _llm_stats_snapshot(correction_llm)
+                _set_usage_unit(correction_llm, "page", leader["page_no"])
                 error: Exception | None = None
                 try:
                     corrected, correction_error = \
@@ -2999,6 +3108,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             def correct_verse_group(group: list[Verse]) -> None:
                 _check_cancelled(config)
                 leader = group[0]
+                _set_usage_unit(correction_llm, "verse", leader.id)
                 try:
                     corrected = correct_verse_text(
                         correction_llm, leader.devanagari,
@@ -3292,6 +3402,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 + ("Telugu translation" if config.is_prose
                    else "pratipadartha/tatparyam/vivaranam/bhavam"))
             stats_before = _llm_stats_snapshot(llm)
+            _set_usage_unit(llm, unit, verse.id)
+            if review_llm is not None:
+                _set_usage_unit(review_llm, unit, verse.id)
             try:
                 if config.is_prose:
                     translate_paragraph(
@@ -3487,6 +3600,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     candidate.telugu = ""
                 candidate.status = "pending"
                 candidate.error = ""
+                _set_usage_unit(quality_llm, unit, leader.id)
                 try:
                     if config.is_prose:
                         translate_paragraph(
