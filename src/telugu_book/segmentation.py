@@ -12,7 +12,10 @@ from __future__ import annotations
 import re
 
 from .models import UNREADABLE, Chapter, Verse
-from .prose_text import is_separator_block, is_tiny_noncontent
+from .prose_text import (dedupe_adjacent_sentences, is_plausible_heading,
+                         is_publisher_matter, is_separator_block,
+                         is_tiny_noncontent, normalize_om_misreads,
+                         publisher_matter_score)
 from .transliteration import (
     contains_devanagari, contains_telugu, devanagari_to_telugu)
 
@@ -806,6 +809,8 @@ def segment_pages(pages: list[tuple[int, str]],
                 if rest:
                     buffer = [rest]
                 continue
+            if buffer and line == buffer[-1] and len(line) >= 25:
+                continue  # adjacent duplicate OCR line
             if not buffer:
                 buffer_page = page_no
             buffer.append(line)
@@ -872,6 +877,8 @@ def _is_prose_heading(line: str, source_language: str) -> bool:
     text = line.strip(" \t")
     if not text or len(text) > 110:
         return False
+    if not is_plausible_heading(text, source_language):
+        return False
     if source_language == "english":
         if _ENGLISH_CHAPTER_RE.match(text):
             return True
@@ -881,8 +888,13 @@ def _is_prose_heading(line: str, source_language: str) -> bool:
             return bool(words) and sum(
                 1 for w in words if w[:1].isupper()) >= max(1, len(words) // 2)
         return False
-    return bool(_HINDI_CHAPTER_RE.match(text)
-                or _HINDI_NUMBERED_HEADING_RE.match(text))
+    if _HINDI_CHAPTER_RE.match(text) or _HINDI_NUMBERED_HEADING_RE.match(text):
+        return True
+    # Ritual/prose section headings are often parenthesised, e.g.
+    # "(प्रातःकालका विनियोग और मन्त्र)" -- a real section, not a paragraph.
+    if re.fullmatch(r"\([^।.!?]{4,80}\)", text):
+        return True
+    return False
 
 
 def _join_wrapped(lines: list[str]) -> str:
@@ -926,7 +938,7 @@ def segment_prose_pages(
         return chapters[-1]
 
     def add_paragraph(text: str, page: int | None) -> None:
-        text = text.strip()
+        text = dedupe_adjacent_sentences(normalize_om_misreads(text.strip()))
         if not text or is_tiny_noncontent(text):
             # Separators / standalone numbers / punctuation-only blocks
             # are not paragraphs; short real words are kept.
@@ -943,6 +955,12 @@ def segment_prose_pages(
             for chunk in _split_long(text, max_chars=1600):
                 add_paragraph(chunk, page)
             return
+        if verses and text != UNREADABLE:
+            prev = re.sub(r"[^\w\u0900-\u097f]+", "",
+                          (verses[-1].source_text or "").lower())
+            cur = re.sub(r"[^\w\u0900-\u097f]+", "", text.lower())
+            if len(cur) >= 20 and cur == prev:
+                return  # adjacent duplicate paragraph (OCR/correction)
         chapter = ensure_chapter(page)
         own = chapter_counts.get(chapter.index, 0)
         unreadable = text == UNREADABLE
@@ -984,6 +1002,14 @@ def segment_prose_pages(
         if progress and (page_index == 1 or page_index % 25 == 0
                          or page_index == len(pages)):
             progress(page_index, len(pages), len(verses))
+        # Publisher/printer/price/shop-ad pages at the very front/back
+        # are front/back matter, not body chapters.  Only the first/
+        # last three selected pages can be excluded this way, and only
+        # with several independent publisher signals.
+        edge = page_index <= 3 or page_index > len(pages) - 3
+        if edge and len(pages) >= 5 and publisher_matter_score(text) >= 3:
+            flush()
+            continue
         raw_lines = text.splitlines()
         lengths = sorted(len(ln.strip()) for ln in raw_lines
                          if len(ln.strip()) >= 30)
@@ -997,6 +1023,9 @@ def segment_prose_pages(
                 continue
             if line in repeated:
                 continue
+            if re.search(r"CC-0\b.*Digitized by|Digitized by\s+\S+.*Collection",
+                         line, re.IGNORECASE):
+                continue  # digitizer watermark, not book content
             if re.fullmatch(r"[0-9०-९]{1,4}", line):
                 continue  # printed page number
             if is_separator_block(line):
@@ -1005,6 +1034,10 @@ def segment_prose_pages(
                 continue
             if is_tiny_noncontent(line):
                 continue  # punctuation/number fragment, not a paragraph
+            if is_publisher_matter(line):
+                flush()
+                previous_line = ""
+                continue  # shop/publisher ad line, never a chapter/body
             if _is_prose_heading(line, source_language):
                 flush()
                 current = ensure_chapter(page_no)
@@ -1042,10 +1075,18 @@ def segment_prose_pages(
                     and (len(buffer) >= 2
                          or len(_join_wrapped(buffer)) > typical * 1.2)):
                 flush()
+            if buffer and line == buffer[-1] and len(line) >= 25:
+                continue  # adjacent duplicate OCR line
             if not buffer:
                 buffer_page = page_no
             buffer.append(line)
             previous_line = line
+            # A mantra/verse block ending in double danda is its own
+            # paragraph: keep it separate from the following Hindi
+            # instruction so translation preserves it as a mantra.
+            if line.rstrip().endswith("॥") and len(_join_wrapped(buffer)) >= 30:
+                flush()
+                previous_line = ""
         # Page end: keep an unfinished paragraph open for the next page
         # (no terminal punctuation), otherwise close it.
         if buffer and re.search(r"[.!?।॥][\"'”’)]?$",
@@ -1320,6 +1361,8 @@ def segment_telugu_pages(
                     buffer = []
                     pending_speaker = ""
                 continue
+            if buffer and line == buffer[-1] and len(line) >= 25:
+                continue  # adjacent duplicate OCR line
             if not buffer:
                 buffer_page = page_no
             buffer.append(line)

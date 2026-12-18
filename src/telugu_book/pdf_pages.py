@@ -267,12 +267,51 @@ def _contrast_normalize(gray):
         else int((p - low) * 255 / (high - low)))
 
 
+def is_two_page_spread(image) -> bool:
+    """True only for a real two-page spread, not a landscape page.
+
+    Small-format books (e.g. Gita Press Sandhya) scan as one wide
+    landscape page whose text lines cross the centre.  Aspect ratio
+    alone split those pages down the middle and destroyed every line.
+    A real spread has a near-empty vertical gutter near the centre
+    with substantial ink on both sides.
+    """
+    from PIL import ImageOps
+    if image.width <= image.height * 1.12:
+        return False
+    gray = ImageOps.grayscale(image)
+    # Downscale for speed; column ink fractions are what matters.
+    scale = max(1, gray.width // 800)
+    small = gray.resize((max(1, gray.width // scale),
+                         max(1, gray.height // scale)))
+    w, h = small.size
+    pixels = small.load()
+    col_ink = []
+    for x in range(w):
+        ink = sum(1 for y in range(h) if pixels[x, y] < 140)
+        col_ink.append(ink / max(1, h))
+    lo, hi = int(w * 0.40), int(w * 0.60)
+    # Widest contiguous low-ink band inside the central region.
+    best = run = 0
+    for x in range(lo, hi):
+        if col_ink[x] < 0.004:
+            run += 1
+            best = max(best, run)
+        else:
+            run = 0
+    gutter_fraction = best / max(1, w)
+    left_ink = sum(col_ink[:lo]) / max(1, lo)
+    right_ink = sum(col_ink[hi:]) / max(1, w - hi)
+    return (gutter_fraction >= 0.018 and left_ink > 0.01
+            and right_ink > 0.01)
+
+
 def preprocess(image, split_spreads: str = "auto", enabled: bool = True):
     """Return a list of page images (1, or 2 for a spread)."""
     from PIL import ImageFilter, ImageOps
 
     image = _normalize_polarity(_crop_to_bright_page(image))
-    is_spread = image.width > image.height * 1.25
+    is_spread = is_two_page_spread(image)
     if not enabled:
         if split_spreads == "always" or (split_spreads == "auto" and is_spread):
             return _split_spread(image)
@@ -283,10 +322,24 @@ def preprocess(image, split_spreads: str = "auto", enabled: bool = True):
         parts = _split_spread(image)
     out = []
     for part in parts:
+        # Small landscape pages (pocket books scanned wide) render with
+        # tiny glyphs at 300 DPI; upscale before OCR so conjuncts and
+        # ॐ survive.  Only small pages are enlarged, never shrunk.
+        if part.width > part.height and part.width < 2600:
+            scale = min(2.0, 2600 / max(1, part.width))
+            if scale > 1.15:
+                from PIL import Image as _Image
+                part = part.resize(
+                    (int(part.width * scale), int(part.height * scale)),
+                    _Image.LANCZOS)
         part = ImageOps.grayscale(part)
         part = _contrast_normalize(part)
         part = part.filter(ImageFilter.MedianFilter(size=3))  # light denoise
+        part = part.filter(ImageFilter.UnsharpMask(radius=1.2, percent=80,
+                                                  threshold=2))
         part = _auto_crop(part.convert("RGB"))
+        # White border: Tesseract drops glyphs touching the edge.
+        part = ImageOps.expand(part, border=24, fill="white")
         out.append(part)
     return out
 

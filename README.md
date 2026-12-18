@@ -976,3 +976,33 @@ guarantee that table contents were extracted. Audio-sync timings are
 estimates unless real narration timestamps exist, the manifest does
 not itself create or word-align audio, and glossary pronunciations
 inherit the transliteration limits above.
+
+
+## Archive OCR quality (build 2026-12-17.6)
+
+For Archive.org sources, Advanced -> Archive OCR **Auto** (default)
+cross-checks local OCR against Archive's full OCR text per leaf and
+uses the cleaner text only when clearly better (Prefer/Off also
+available); the choice and scores are logged per page and the source
+note/report say Archive OCR was cross-checked. Hindi instructions +
+Sanskrit mantras: leave OCR languages blank -- warn/bad pages
+cross-check hin vs san+hin (psm 6/4) by deterministic score. Small
+landscape pocket-book pages are upscaled with a white border.
+Publisher/printer/price/shop-ad front/back matter is excluded from
+body chapters, adjacent duplicate lines/paragraphs/sentences are
+dropped, and ॐ misreads (3%/३») are repaired only in mantra context
+-- doubtful mantras are marked, never completed. The report's
+`ocr_quality` counts unreadable/garbage/unclear markers; warn/fail
+means the sample does not pass yet.
+
+## OCR garbage gate (build 2026-12-17.5)
+
+Landscape pages are split only when a real centre gutter exists, so a
+wide small-format single page is not cut in half. After segmentation,
+mostly-garbled OCR stops before generation with Web UI remedies;
+individual garbled paragraphs are marked unreadable instead of being
+translated into invented prose. Archive.org PDF-link Pre-check shows
+the clean title, detected language (e.g. Hindi for Hindi instructions
++ Sanskrit mantras), leaf count and whether Archive full OCR text
+exists as a fallback reference. Raw OCR checkpoints from older
+preprocessing are not reused.

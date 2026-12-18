@@ -65,9 +65,11 @@ from .pdf_pages import (
 from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker
 from .prose_text import (
-    clean_telugu_transcript, garbled_transcript_issue,
-    has_repetition_loop, is_telugu_text,
-    is_tiny_noncontent, source_word_count, translation_length_issue)
+    choose_cleaner_ocr, clean_telugu_transcript, garbled_transcript_issue,
+    has_repetition_loop, is_garbage_source, is_telugu_text,
+    is_tiny_noncontent, normalize_om_misreads, ocr_candidate_score,
+    publisher_matter_score, source_text_quality, source_word_count,
+    split_archive_ocr_pages, translation_length_issue)
 from .prompts import (
     book_introduction, cover_prompt, image_caption, image_prompt,
     translate_heading)
@@ -85,6 +87,50 @@ from .book_tools import NotesStore, build_glossary
 from . import book_processing as _bproc
 from .youtube import (YouTubeCancelled, clean_youtube_title,
                       load_youtube_book, segment_youtube)
+
+
+def _fetch_archive_ocr_pages(config, checkpoint, log, total_pages):
+    """Archive djvu.txt split into leaves, cached in checkpoints.
+
+    Returns [] when disabled/unavailable/misaligned; local OCR then
+    remains the source.  Only archive.org download URLs are fetched
+    (validated in Config), size-capped, no prompt/response text.
+    """
+    mode = getattr(config, "archive_ocr_mode", "auto")
+    url = getattr(config, "archive_text_url", None)
+    if mode == "off" or not url:
+        return []
+    cached = checkpoint.read_text("archive-ocr.txt") if config.resume else None
+    meta = checkpoint.read_json("archive-ocr.json") or {}
+    text = cached if cached and meta.get("url") == url else None
+    if text is None:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "telugu-book-local/0.1"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                final = resp.geturl()
+                if not final.startswith(("https://archive.org/",
+                                         "https://www.archive.org/")):
+                    raise ValueError("Archive OCR redirected off archive.org")
+                data = resp.read(10 * 1024 * 1024 + 1)
+            if len(data) > 10 * 1024 * 1024:
+                raise ValueError("Archive OCR text larger than 10 MB")
+            text = data.decode("utf-8", "replace")
+            checkpoint.write_text(text, "archive-ocr.txt")
+            checkpoint.write_json({"url": url}, "archive-ocr.json")
+        except Exception as exc:
+            log(f"Archive OCR text unavailable ({exc}); local OCR only")
+            return []
+    pages = split_archive_ocr_pages(text, expected_pages=total_pages)
+    if not pages:
+        log("Archive OCR text could not be split into leaves safely; "
+            "local OCR only (no page misalignment risk)")
+        return []
+    log(f"Archive OCR cross-check ({mode}): {len(pages)} leaf text(s) "
+        f"for {total_pages} PDF page(s); per page the cleaner of "
+        "local/Archive OCR is used and logged")
+    return pages
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -2585,6 +2631,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         [m for m in config.previous_llm_models if m and m != config.llm_model]
         if config.keep_completed_on_model_change else [])
 
+    archive_used_pages: list[int] = []
     if website is not None or youtube is not None:
         # Clean digital text / local transcript: no OCR and no LLM page
         # correction. Raw/corrected files still written so downloads/
@@ -2641,6 +2688,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "ocr_langs": config.ocr_langs,
             "preprocess": config.preprocess, "split": config.split_spreads,
             "preprocess_version": PREPROCESS_VERSION,
+            "archive_ocr_mode": getattr(config, "archive_ocr_mode", "auto"),
+            "archive_text_url": getattr(config, "archive_text_url", None),
         }
         if config.source_language != "sanskrit":
             # Sanskrit keeps its legacy fingerprint so existing checkpoints
@@ -2648,6 +2697,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             # or with each other.
             source_fp_data["source_language"] = config.source_language
         source_fp = fingerprint(source_fp_data)
+        archive_pages = _fetch_archive_ocr_pages(
+            config, checkpoint, log, total_pages)
         raw_pages: list[tuple[int, str]] = []
         for i, page_no in enumerate(pages, 1):
             _check_cancelled(config)
@@ -2708,15 +2759,21 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             f"{len(text)} chars")
                     else:
                         text = "\n".join(ocr_image(part, config.ocr_langs) for part in parts)
-                    if (not config.vision_model
-                            and _source_letter_count(
-                                text, config.source_language) < 500):
+                    _ocr_quality = source_text_quality(
+                        text, config.source_language)
+                    if (not config.vision_model and (
+                            _source_letter_count(
+                                text, config.source_language) < 500
+                            or _ocr_quality["verdict"] != "good")):
                         # A dense printed page should yield far more. Retry with
                         # untouched halves and other page-segmentation modes,
                         # keeping whichever reads the most source letters.
-                        log(f"  OCR yielded only "
-                            f"{_source_letter_count(text, config.source_language)} "
-                            "source letters; trying OCR fallback variants")
+                        log(f"  OCR quality {_ocr_quality['verdict']} "
+                            f"({_source_letter_count(text, config.source_language)} "
+                            "source letters, "
+                            f"{_ocr_quality['garbage_token_ratio']:.0%} garbage "
+                            "tokens); trying OCR fallback variants "
+                            "(cleaner deterministic score wins)")
                         raw_parts = preprocess(image, config.split_spreads, False)
                         from PIL import Image as PILImage
 
@@ -2737,6 +2794,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             ]
                         else:
                             variants = [
+                                ("preprocessed, san+hin, psm 6", parts,
+                                 "san+hin", 6),
+                                ("preprocessed, hin, psm 6", parts,
+                                 "hin", 6),
+                                ("preprocessed, san+hin, psm 4", parts,
+                                 "san+hin", 4),
                                 ("mirrored halves, psm 6",
                                  transformed(parts, PILImage.FLIP_LEFT_RIGHT),
                                  config.ocr_langs, 6),
@@ -2765,13 +2828,26 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             except Exception as exc:
                                 log(f"    {label}: failed ({exc})")
                                 continue
+                            cand_score = ocr_candidate_score(
+                                candidate, config.source_language)
                             log(f"    {label}: "
                                 f"{_source_letter_count(candidate, config.source_language)} "
-                                "source letters")
-                            if (_source_letter_count(candidate, config.source_language)
-                                    > _source_letter_count(
-                                        text, config.source_language)):
+                                f"source letters, score {cand_score:.0f}")
+                            if cand_score > ocr_candidate_score(
+                                    text, config.source_language) + 20:
                                 text = candidate
+                text = normalize_om_misreads(text)
+                if archive_pages and 1 <= page_no <= len(archive_pages):
+                    chosen, src, local_score, arch_score = choose_cleaner_ocr(
+                        text, archive_pages[page_no - 1],
+                        config.source_language,
+                        getattr(config, "archive_ocr_mode", "auto"))
+                    log(f"  OCR cross-check page {page_no}: local score "
+                        f"{local_score:.0f}, Archive score {arch_score:.0f} "
+                        f"-> using {src} OCR")
+                    if src == "archive":
+                        archive_used_pages.append(page_no)
+                    text = chosen
                 log(f"  raw OCR page {page_no}: {len(text)} chars")
                 checkpoint.write_guarded_text(name, text, source_fp, {"page": page_no})
                 checkpoint.clear_failed(name)
@@ -3030,6 +3106,49 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
          "verses": [v.to_dict() for v in verses]},
         "segmentation.json",
     )
+    # OCR garbage gate: never send a mostly-garbled book to generation,
+    # where the model invents fluent text from fragments.  Individual
+    # bad paragraphs are marked unreadable in the generation scan; a
+    # mostly-bad book stops here with the exact Web UI remedy.
+    if website is None and youtube is None and not config.is_telugu_text:
+        _readable = [v for v in verses if not v.is_unreadable
+                     and len((v.source_text or v.devanagari or "").strip()) >= 80]
+        if len(_readable) >= 5:
+            _bad = [v for v in _readable if is_garbage_source(
+                v.source_text or v.devanagari, config.source_language)]
+            _quality = source_text_quality(
+                "\n".join(v.source_text or v.devanagari for v in _readable),
+                config.source_language)
+            log(f"OCR quality gate: {len(_bad)}/{len(_readable)} "
+                f"segment(s) look like OCR garbage; aggregate "
+                f"{_quality['expected_ratio']:.0%} expected script, "
+                f"{_quality['garbage_token_ratio']:.0%} garbage tokens")
+            _unreadable_n = sum(1 for v in verses if v.is_unreadable)
+            _bad_ratio = (len(_bad) + _unreadable_n) / max(1, len(verses))
+            if _bad_ratio >= 0.15:
+                log(f"QUALITY WARNING: {_unreadable_n} unreadable + "
+                    f"{len(_bad)} garbage segment(s) = {_bad_ratio:.0%} "
+                    "of this run; sample does NOT pass yet. Try Web UI: "
+                    "Archive OCR Auto/Prefer (Archive sources), OCR "
+                    "languages san+hin for Hindi+mantra books, DPI 400, "
+                    "Split spreads Never/Auto as appropriate, then a "
+                    "new 5-page sample before the full book.")
+            if len(_bad) / len(_readable) >= 0.35:
+                raise ValueError(
+                    "OCR quality gate stopped this job before generation: "
+                    f"{len(_bad)} of {len(_readable)} segments look like "
+                    "OCR garbage (mixed scripts/digits/symbols/fragments), "
+                    "so translating them would invent text. In the Web UI "
+                    "create a new job (do not Resume these checkpoints) or "
+                    "Resume after changing Advanced options: Source "
+                    "language Hindi for Hindi instructions + Sanskrit "
+                    "mantras (OCR languages hin; try san+hin only if "
+                    "mantras dominate), Split two-page spreads Auto "
+                    "(Never for a landscape single-page book; Always only "
+                    "for a true two-page spread), Force OCR ON if a damaged "
+                    "text layer was used, DPI 300, preprocessing ON, and "
+                    "run a 5-page Sample first. Check the sample raw OCR "
+                    "before the full book.")
     old_verses = (old_segmentation.get("verses")
                   if isinstance(old_segmentation, dict) else None) or []
     tiny_old = [v for v in old_verses if isinstance(v, dict)
@@ -3187,6 +3306,21 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if verse.is_unreadable:
             save_verse(verse)
             generation_resolved += 1
+            continue
+        if config.is_prose and website is None and youtube is None and \
+                is_garbage_source(verse.source_text or verse.devanagari,
+                                  config.source_language):
+            # One garbled paragraph (cover/publisher page, watermark,
+            # split-line fragments) must not become invented prose.
+            verse.kind = "unreadable"
+            verse.status = "unreadable"
+            verse.translation = UNREADABLE
+            verse.telugu = UNREADABLE
+            verse.error = "OCR garbage gate: marked unreadable, not translated"
+            save_verse(verse)
+            generation_resolved += 1
+            log(f"{unit} {verse.global_index}: OCR garbage gate marked "
+                "this paragraph unreadable instead of translating it")
             continue
         if config.is_prose:
             verse.source_text = verse.source_text or verse.devanagari
@@ -3836,6 +3970,35 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         reuse_existing_images=bool(prose_repair_count))
 
     # ---- Stage 10: DOCX first, LibreOffice PDF, TOC page-number pass -----
+    _marker_count = sum(
+        (v.translation or v.tatparyam or "").count("అస్పష్టంగా ఉంది")
+        + (v.translation or v.tatparyam or "").lower().count("unreadable")
+        for v in verses)
+    _garbage_n = sum(1 for v in verses if not v.is_unreadable and
+                     is_garbage_source(v.source_text or v.devanagari,
+                                       config.source_language))
+    _unreadable_n = sum(1 for v in verses if v.is_unreadable)
+    _quality_ratio = (_unreadable_n + _garbage_n) / max(1, len(verses))
+    ocr_quality_report = {
+        "segments": len(verses), "unreadable": _unreadable_n,
+        "garbage_segments": _garbage_n,
+        "unclear_markers_in_output": _marker_count,
+        "bad_ratio": round(_quality_ratio, 3),
+        "verdict": ("fail" if _quality_ratio >= 0.35 else
+                    "warn" if _quality_ratio >= 0.15 or _marker_count >= 10
+                    else "pass"),
+        "archive_ocr_mode": getattr(config, "archive_ocr_mode", "auto"),
+        "archive_ocr_pages_used": list(archive_used_pages),
+        "recommendation": (
+            "Sample does not pass: try Archive OCR Auto/Prefer, OCR "
+            "languages san+hin, DPI 400, correct Split spreads, new "
+            "5-page sample." if _quality_ratio >= 0.15 else ""),
+    }
+    if ocr_quality_report["verdict"] != "pass":
+        log(f"QUALITY {ocr_quality_report['verdict'].upper()}: "
+            f"{_unreadable_n} unreadable, {_garbage_n} garbage, "
+            f"{_marker_count} unclear marker(s) in output; "
+            f"{ocr_quality_report['recommendation']}")
     report_base = {
         "build": APP_BUILD,
         "title": config.book_title,
@@ -3872,6 +4035,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "unreadable_verses": sum(1 for v in verses if v.is_unreadable),
         "failed_verses": sum(1 for v in verses if v.status == "failed"),
         "quality_flagged_verses": flagged_count,
+        "ocr_quality": ocr_quality_report,
+        "archive_ocr_pages_used": list(archive_used_pages),
         "quality_rerun_improved_verses": quality_rerun_count,
         "quality_model": config.quality_model,
         "note": ("Machine-generated Telugu translation from a local "

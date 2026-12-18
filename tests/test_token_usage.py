@@ -138,7 +138,7 @@ class LLMRecordingTests(unittest.TestCase):
 
 class WebUITests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-17.4-telemetry-book-sections")
+        self.assertEqual(APP_BUILD, "2026-12-17.6-archive-ocr-quality")
 
     def test_card_and_progress_show_translation_tokens(self):
         self.assertIn("Translation tokens", INDEX_HTML)

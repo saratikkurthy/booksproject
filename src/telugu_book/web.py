@@ -268,6 +268,57 @@ def choose_archive_pdf(files: list[dict]) -> dict | None:
     return max(pdfs, key=score)
 
 
+def clean_archive_title(title: str, identifier: str = "") -> str:
+    """Human title from Archive metadata/filename, never the raw id."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text or text == identifier:
+        text = re.sub(r"^[A-Za-z0-9]{3,6}_", "", identifier)
+        text = text.replace("_", " ").replace("-", " ")
+    text = re.sub(r"\.(pdf|epub|txt)$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" -_")
+    return text.title() if text.islower() else text
+
+
+_ARCHIVE_LANG = {"hi": "hindi", "hin": "hindi", "sa": "sanskrit",
+                 "san": "sanskrit", "te": "telugu", "tel": "telugu",
+                 "en": "english", "eng": "english"}
+
+
+def archive_hints(metadata: dict, identifier: str) -> dict:
+    """Title/language/full-text hints from Archive metadata (no download)."""
+    meta = metadata.get("metadata") or {}
+    files = metadata.get("files") or []
+    lang_raw = str(meta.get("ocr_detected_lang")
+                   or meta.get("language") or "").strip().lower()
+    if isinstance(meta.get("language"), list) and meta["language"]:
+        lang_raw = str(meta["language"][0]).strip().lower()
+    full_text = next((f for f in files if str(f.get("name", ""))
+                      .lower().endswith("_djvu.txt")), None)
+    page_count = None
+    for f in files:
+        if str(f.get("format", "")).lower().startswith("single page"):
+            try:
+                page_count = int(f.get("filecount") or 0) or None
+            except (TypeError, ValueError):
+                pass
+    return {
+        "identifier": identifier,
+        "title": clean_archive_title(meta.get("title") or "", identifier),
+        "creator": str(meta.get("creator") or ""),
+        "language_hint": _ARCHIVE_LANG.get(lang_raw, ""),
+        "ocr_detected_lang": lang_raw,
+        "ocr_detected_script": meta.get("ocr_detected_script") or [],
+        "page_count": page_count,
+        "full_text_file": (full_text or {}).get("name", ""),
+        "full_text_size": int((full_text or {}).get("size") or 0) or None,
+        "full_text_url": (
+            "https://archive.org/download/"
+            f"{urllib.parse.quote(identifier)}/"
+            f"{urllib.parse.quote(full_text['name'])}"
+            if full_text else ""),
+    }
+
+
 def _assert_public_url(url: str) -> None:
     assert_public_url(url)
 
@@ -293,10 +344,11 @@ def resolve_pdf_url(url: str, opener=None) -> dict:
             "https://archive.org/download/"
             f"{urllib.parse.quote(identifier)}/{urllib.parse.quote(filename)}"
         )
-        title = (metadata.get("metadata") or {}).get("title") or identifier
+        hints = archive_hints(metadata, identifier)
         return {"download_url": download_url, "filename": _safe_filename(filename),
-                "title": str(title), "page_hint": page_hint,
-                "size": int(chosen.get("size") or 0) or None}
+                "title": hints["title"], "page_hint": page_hint,
+                "size": int(chosen.get("size") or 0) or None,
+                "archive": hints}
     filename = _safe_filename(Path(urllib.parse.urlparse(url).path).name or "book.pdf")
     return {"download_url": url, "filename": filename,
             "title": Path(filename).stem, "page_hint": page_hint, "size": None}
@@ -644,6 +696,7 @@ def _default_web_options() -> dict:
         "ocr": cfg.ocr,
         "force_ocr": cfg.force_ocr,
         "ocr_langs": None,  # blank = automatic for the source language
+        "archive_ocr_mode": cfg.archive_ocr_mode,
         "ocr_correction": cfg.ocr_correction,
         "preprocess": cfg.preprocess,
         "split_spreads": cfg.split_spreads,
@@ -811,6 +864,9 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "ocr": _bool_from(merged["ocr"], "OCR"),
         "force_ocr": _bool_from(merged["force_ocr"], "Force OCR"),
         "ocr_langs": _text_from(merged["ocr_langs"], "OCR languages", 100),
+        "archive_ocr_mode": _choice_from(
+            merged.get("archive_ocr_mode") or "auto", "Archive OCR",
+            {"auto", "prefer", "off"}),
         "ocr_correction": _bool_from(
             merged["ocr_correction"], "OCR correction"),
         "preprocess": _bool_from(merged["preprocess"], "Scan preprocessing"),
@@ -934,6 +990,7 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         scanned_rename_by_title=options["scanned_rename_by_title"],
         scanned_bookmarks=options["scanned_bookmarks"],
         ocr_langs=options["ocr_langs"],
+        archive_ocr_mode=options["archive_ocr_mode"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
         image_every=options["image_every"],
@@ -1015,6 +1072,9 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
+        archive_ocr_mode=options["archive_ocr_mode"],
+        archive_text_url=(job.get("archive_hints") or {}).get("full_text_url") or None,
+        archive_identifier=(job.get("archive_hints") or {}).get("identifier") or None,
         ocr_correction=options["ocr_correction"],
         preprocess=options["preprocess"],
         split_spreads=options["split_spreads"],
@@ -3790,6 +3850,32 @@ class JobManager:
                     job["status"] = "downloading"
                     resolved = resolve_pdf_url(job["source_url"])
                     job["resolved_url"] = resolved["download_url"]
+                    hints = resolved.get("archive") or {}
+                    if hints:
+                        job["archive_hints"] = hints
+                        if not job["options"].get("title") and hints.get("title"):
+                            job["title"] = hints["title"]
+                            job["options"]["title"] = hints["title"]
+                        if not job["options"].get("source_note"):
+                            job["options"]["source_note"] = (
+                                f"Source: archive.org item "
+                                f"{hints.get('identifier')}"
+                                + (f" ({hints['creator']})"
+                                   if hints.get("creator") else "")
+                                + ". OCR: local OCR cross-checked with "
+                                  "Archive.org OCR text per page "
+                                  "(cleaner text used; see log/report).")
+                        self.emit(
+                            job, "progress",
+                            f"Archive.org: {hints.get('title')!r}, "
+                            f"{hints.get('page_count') or '?'} leaves, "
+                            f"detected language "
+                            f"{hints.get('language_hint') or 'unknown'}"
+                            + ("; Archive OCR cross-check "
+                               f"{job['options'].get('archive_ocr_mode','auto')} "
+                               "(cleaner page text wins, logged per page)"
+                               if hints.get("full_text_url") else ""),
+                            stage="download", progress=1)
                     if not job["options"].get("pages") and resolved.get("page_hint"):
                         start = resolved["page_hint"]
                         job["options"]["pages"] = f"{start}-{start + 4}"
@@ -5438,6 +5524,46 @@ class WebApp:
                         analysis["time_estimate"] = estimate_time(
                             units, model=payload.get("model"),
                             workers=_workers_from(payload.get("workers", 4)))
+                        self.send_json({"precheck": analysis})
+                    elif path == "/api/precheck/pdf-url":
+                        if not self.require_role("create"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        url = str(payload.get("url") or "").strip()
+                        if not url:
+                            raise ValueError("Paste a PDF / archive.org link first")
+                        resolved = resolve_pdf_url(url)
+                        hints = resolved.get("archive") or {}
+                        warnings = []
+                        if hints.get("language_hint") == "hindi":
+                            warnings.append(
+                                "Archive detected Hindi: choose Source "
+                                "language Hindi (Hindi instructions + "
+                                "Sanskrit mantras), OCR languages blank "
+                                "(auto cross-checks hin vs san+hin), "
+                                "Archive OCR Auto, Split spreads Auto "
+                                "(Never for landscape single pages), "
+                                "DPI 400 for small pocket books, Sample first.")
+                        if hints.get("full_text_url"):
+                            warnings.append(
+                                "Archive full OCR text exists: Advanced "
+                                "-> Archive OCR Auto uses it per page only "
+                                "when clearly cleaner than local OCR "
+                                "(Prefer = use when usable, Off = local "
+                                "only). Watermarks are stripped; Om "
+                                "misreads are repaired only in mantra "
+                                "context, doubtful mantras stay marked.")
+                        analysis = {
+                            "ok": True, "title": resolved.get("title"),
+                            "page_count": hints.get("page_count"),
+                            "estimated_units": None,
+                            "archive": hints, "warnings": warnings,
+                            "sample_recommendation": {
+                                "page_spec": "Sample (first 5 pages)",
+                                "reason": "Check OCR quality before full book"},
+                            "time_estimate": {"minutes_low": None,
+                                              "minutes_high": None},
+                        }
                         self.send_json({"precheck": analysis})
                     elif path == "/api/precheck/pdf":
                         if not self.require_role("create"):
@@ -7398,6 +7524,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Split two-page spreads</label><select id="SplitSpreads" data-scope="new" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="Dpi" data-scope="new" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
   <label>OCR languages (blank = automatic)</label><input id="OcrLangs" data-scope="new" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
+  <p class="helptext">Hindi instructions + Sanskrit mantras: leave blank — each page cross-checks hin vs san+hin and keeps the cleaner OCR. Type san+hin only to force it.</p><label>Archive.org OCR text</label><select data-scope="new" data-option="archive_ocr_mode"><option value="auto" selected>Auto — use per page only if cleaner than local OCR</option><option value="prefer">Prefer Archive OCR when usable</option><option value="off">Off — local OCR only</option></select>
   <label class="check"><input id="OcrOnly" data-scope="new" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="SummaryMinWords" data-scope="new" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -7608,6 +7735,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Split two-page spreads</label><select id="moreSplitSpreads" data-scope="more" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="moreDpi" data-scope="more" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
   <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
+  <p class="helptext">Hindi instructions + Sanskrit mantras: leave blank — each page cross-checks hin vs san+hin and keeps the cleaner OCR. Type san+hin only to force it.</p><label>Archive.org OCR text</label><select data-scope="more" data-option="archive_ocr_mode"><option value="auto" selected>Auto — use per page only if cleaner than local OCR</option><option value="prefer">Prefer Archive OCR when usable</option><option value="off">Off — local OCR only</option></select>
   <label class="check"><input id="moreOcrOnly" data-scope="more" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="moreSummaryMinWords" data-scope="more" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -8043,7 +8171,7 @@ let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=nul
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',archive_ocr_mode:'auto',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -8406,7 +8534,8 @@ $('precheckBtn').onclick=async()=>{const o=options();const out=$('precheckResult
 try{let d;if(mode==='youtube'){if(!$('youtubeUrl').value.trim()){out.textContent='Paste a YouTube URL first.';return}const r=await fetch('/api/precheck/youtube',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...o,url:$('youtubeUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('websiteUrl').value.trim(),website_crawl:o.website_crawl,website_max_chapters:o.website_max_chapters,model:o.model,workers:o.workers})});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);fd.append('conversion_mode','book');const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
-else{out.textContent='Pre-check works for a PDF file, Webpage or YouTube source.';return}
+else if(mode==='url'&&$('pdfUrl').value.trim()){const r=await fetch('/api/precheck/pdf-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('pdfUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error);const a=(d.precheck||{}).archive||{};if(a.title&&!$('title').value)$('title').value=a.title;if(a.language_hint&&$('sourceLanguage').value==='sanskrit'){$('sourceLanguage').value=a.language_hint;$('sourceLanguage').dispatchEvent(new Event('change'))}}
+else{out.textContent='Pre-check works for a PDF file, PDF/archive.org link, Webpage or YouTube source.';return}
 const p=d.precheck||{};const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
 const ytInfo=p.kind==='youtube'||p.video_count?`${esc(p.title||'')} · ${esc(p.video_count)} video(s) · duration ${esc(p.duration_label||'?')} · captions: ${esc((p.caption_languages||[]).join(', ')||'none listed')} · transcription ${esc(p.transcription?p.transcription.model+' ('+p.transcription.engine+')':'')} · `:'';
 out.innerHTML=`<b>Pre-check:</b> ${ytInfo}${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||p.sample_recommendation.reason||''):''}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
