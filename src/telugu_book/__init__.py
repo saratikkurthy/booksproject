@@ -5,13 +5,13 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-17.6-archive-ocr-quality"
+APP_BUILD = "2026-12-18.8-completeness-audit"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
-    "(Archive OCR cross-check per page when cleaner; publisher/shop "
-    "front-back matter excluded; Om misreads repaired in mantra "
-    "context; small landscape pages upscaled; quality report warns "
-    "when unreadable/garbage is high; Telemetry side menu)")
+    "(completeness audit: selected/segmented/retained/excluded counts "
+    "logged and in report, front-matter sample and paragraph-cap "
+    "truncation warned, cover garbage excluded not unreadable; "
+    "Archive OCR cross-check; Telemetry side menu)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation
 # checkpoints are still reused on Resume (same fields/gates), so

@@ -532,7 +532,7 @@ def is_plausible_heading(text: str, source_language: str = "hindi") -> bool:
 
 # ---- OCR candidate choice, Om misreads, publisher matter -------------
 _OM_MISREAD_RE = re.compile(
-    r"(?<![\w])(?:3%|३%|3»|३»|3>|३>|3%7|३%7|30\.|३०\.)(?=\s*[\u0900-\u097f'‘’\"(])")
+    r"(?<![\w])(?:3%|३%|3»|३»|3>|३>|3\*|३\*|3%7|३%7|30\.|३०\.)(?=\s*[\u0900-\u097f'‘’\"(])")
 _OM_CONTEXT_RE = re.compile(
     r"(मन्त्र|मंत्र|गायत्री|विनियोग|॥|अपवित्र|पृथ्वि|ऋतं|सूर्यश्च|आपः|भूर्भुव|तत्सवितुर|हरिः|ओङ्कार|ओंकार)")
 
@@ -550,7 +550,7 @@ def normalize_om_misreads(text: str) -> str:
         if _OM_MISREAD_RE.search(line) and _OM_CONTEXT_RE.search(line):
             line = _OM_MISREAD_RE.sub("ॐ", line)
         # Quoted instruction form: ‘3%’ के साथ गायत्री-मन्त्र
-        line = re.sub(r"([‘'\"])(?:3%|३%|3»|३»)([’'\"]\s*के\s+साथ\s+गायत्री)",
+        line = re.sub(r"([‘'\"])(?:3%|३%|3»|३»|3\*|३\*)([’'\"]\s*के\s+साथ\s+गायत्री)",
                       r"\1ॐ\2", line)
         out.append(line)
     return "\n".join(out)
@@ -650,6 +650,37 @@ def split_archive_ocr_pages(text: str, expected_pages: int | None = None) -> lis
             return []
         return pages
     return []
+
+
+def _token_overlap(a: str, b: str) -> float:
+    ta = {t for t in re.findall(r"[\u0900-\u097f]{3,}", a or "")}
+    tb = {t for t in re.findall(r"[\u0900-\u097f]{3,}", b or "")}
+    if len(ta) < 8 or len(tb) < 8:
+        return 0.0
+    return len(ta & tb) / min(len(ta), len(tb))
+
+
+def archive_alignment_warning(local: str, archive_pages: list[str],
+                              page_no: int) -> int | None:
+    """Neighbour leaf that matches local OCR far better than same leaf.
+
+    Returns the neighbour page number when Archive leaf alignment looks
+    shifted (same-leaf overlap near zero, neighbour overlap strong);
+    None when alignment looks fine or there is too little text to tell.
+    Warning only -- callers must not silently shift pages.
+    """
+    if not archive_pages or not (1 <= page_no <= len(archive_pages)):
+        return None
+    same = _token_overlap(local, archive_pages[page_no - 1])
+    best_page, best = None, 0.0
+    for neighbour in (page_no - 1, page_no + 1):
+        if 1 <= neighbour <= len(archive_pages):
+            score = _token_overlap(local, archive_pages[neighbour - 1])
+            if score > best:
+                best_page, best = neighbour, score
+    if best >= 0.35 and best > same + 0.25:
+        return best_page
+    return None
 
 
 def dedupe_adjacent_sentences(text: str) -> str:

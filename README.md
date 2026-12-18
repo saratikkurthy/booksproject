@@ -978,6 +978,24 @@ not itself create or word-align audio, and glossary pronunciations
 inherit the transliteration limits above.
 
 
+## Archive OCR redirect + checkpoints (build 2026-12-18.7)
+
+Archive djvu.txt downloads redirect from archive.org to a storage
+host (ia*.us.archive.org); redirects are now followed hop by hop,
+each hop required to be https on archive.org/*.archive.org and to
+resolve to public IPs only, and the final host/status is logged.
+OCR checkpoints are per page and fingerprinted with DPI, OCR
+languages, split mode, preprocessing version, Force OCR, source
+language, Archive OCR mode/URL, Archive availability and the Archive
+text hash -- changing any of them (or Archive text becoming
+reachable after a failed fetch) redoes OCR and, when the raw text
+changes, correction. The selected page range is not in the
+fingerprint, so Process-more-pages reuses finished pages. Every job
+logs a Job options summary (build, pages, source, OCR languages,
+DPI, split, Archive mode, models, workers). The OCR quality gate
+evaluates body segments only (front matter excluded) and logs every
+denominator; sample body pages, not cover/publisher leaves.
+
 ## Archive OCR quality (build 2026-12-17.6)
 
 For Archive.org sources, Advanced -> Archive OCR **Auto** (default)
