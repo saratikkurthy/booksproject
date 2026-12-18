@@ -26,6 +26,7 @@ Web UI Regenerate bhavam action updates a processed book explicitly.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -61,11 +62,14 @@ from .pdf_pages import (
     preprocess,
     render_page,
 )
+from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker
 from .prose_text import (
-    clean_telugu_transcript, garbled_transcript_issue,
-    has_repetition_loop, is_telugu_text,
-    is_tiny_noncontent, source_word_count, translation_length_issue)
+    choose_cleaner_ocr, clean_telugu_transcript, garbled_transcript_issue,
+    has_repetition_loop, is_garbage_source, is_telugu_text,
+    is_tiny_noncontent, normalize_om_misreads, ocr_candidate_score,
+    publisher_matter_score, source_text_quality, source_word_count,
+    split_archive_ocr_pages, translation_length_issue)
 from .prompts import (
     book_introduction, cover_prompt, image_caption, image_prompt,
     translate_heading)
@@ -83,6 +87,50 @@ from .book_tools import NotesStore, build_glossary
 from . import book_processing as _bproc
 from .youtube import (YouTubeCancelled, clean_youtube_title,
                       load_youtube_book, segment_youtube)
+
+
+def _fetch_archive_ocr_pages(config, checkpoint, log, total_pages):
+    """Archive djvu.txt split into leaves, cached in checkpoints.
+
+    Returns [] when disabled/unavailable/misaligned; local OCR then
+    remains the source.  Only archive.org download URLs are fetched
+    (validated in Config), size-capped, no prompt/response text.
+    """
+    mode = getattr(config, "archive_ocr_mode", "auto")
+    url = getattr(config, "archive_text_url", None)
+    if mode == "off" or not url:
+        return []
+    cached = checkpoint.read_text("archive-ocr.txt") if config.resume else None
+    meta = checkpoint.read_json("archive-ocr.json") or {}
+    text = cached if cached and meta.get("url") == url else None
+    if text is None:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "telugu-book-local/0.1"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                final = resp.geturl()
+                if not final.startswith(("https://archive.org/",
+                                         "https://www.archive.org/")):
+                    raise ValueError("Archive OCR redirected off archive.org")
+                data = resp.read(10 * 1024 * 1024 + 1)
+            if len(data) > 10 * 1024 * 1024:
+                raise ValueError("Archive OCR text larger than 10 MB")
+            text = data.decode("utf-8", "replace")
+            checkpoint.write_text(text, "archive-ocr.txt")
+            checkpoint.write_json({"url": url}, "archive-ocr.json")
+        except Exception as exc:
+            log(f"Archive OCR text unavailable ({exc}); local OCR only")
+            return []
+    pages = split_archive_ocr_pages(text, expected_pages=total_pages)
+    if not pages:
+        log("Archive OCR text could not be split into leaves safely; "
+            "local OCR only (no page misalignment risk)")
+        return []
+    log(f"Archive OCR cross-check ({mode}): {len(pages)} leaf text(s) "
+        f"for {total_pages} PDF page(s); per page the cleaner of "
+        "local/Archive OCR is used and logged")
+    return pages
 
 
 def _digital_text(config, page_no: int) -> str:
@@ -252,20 +300,91 @@ def _attach_usage(llm, checkpoint, stage: str):
     return llm
 
 
+def _set_usage_unit(llm, unit_type: str, unit_ref) -> None:
+    """Tag this worker thread's LLM calls with page/verse/paragraph."""
+    setter = getattr(llm, "set_usage_context", None)
+    if callable(setter):
+        try:
+            setter(unit_type, str(unit_ref))
+        except Exception:
+            pass
+
+
 def _usage_snapshot(checkpoint) -> dict | None:
     tracker = getattr(checkpoint, "token_tracker", None)
     return tracker.snapshot() if tracker is not None else None
 
 
-def _start_token_tracking(checkpoint, log) -> None:
-    """Open (or create) this book's token_usage.json and log the total.
+def _telemetry_db_path(config):
+    """web-data/telemetry.db for web jobs; explicit path wins.
 
-    Existing books without the file keep their history honestly
-    unrecorded: the tracker marks history_complete=False when the
-    checkpoint folder already holds work, and the UI says so.
+    Direct pipeline/test calls without an explicit path and outside
+    the web layout keep JSON-only accounting (no surprise files).
     """
-    tracker = TokenUsageTracker(checkpoint.root, build=APP_BUILD)
+    explicit = getattr(config, "telemetry_db_path", None)
+    if explicit:
+        return Path(explicit)
+    output = Path(config.output_dir)
+    # web-data/jobs/<id>/output -> web-data/telemetry.db
+    if (len(output.parents) >= 3 and output.name == "output"
+            and output.parent.parent.name == "jobs"):
+        return output.parent.parent.parent / "telemetry.db"
+    return None
+
+
+def _start_token_tracking(config, checkpoint, log) -> None:
+    """Open token tracking: telemetry DB (authoritative) + JSON cache.
+
+    Existing books without token history keep it honestly unrecorded:
+    the tracker marks history_complete=False when the checkpoint
+    folder already holds work, and the UI says so.  A previous build's
+    token_usage.json aggregate is imported into the DB exactly once.
+    """
+    db_path = _telemetry_db_path(config)
+    db = TelemetryDB(db_path) if db_path else None
+    job_id = getattr(config, "job_id", "") or ""
+    if db is not None and not job_id:
+        digest = hashlib.sha256(
+            f"{checkpoint.root.resolve()}|{config.output_name}"
+            .encode("utf-8")).hexdigest()[:12]
+        job_id = f"local-{digest}"
+    title = getattr(config, "job_title", "") or config.book_title
+    source_type = getattr(config, "source_type", "") or (
+        "youtube" if config.is_youtube else
+        "website" if config.is_website else "upload")
+    operation = getattr(config, "operation", "") or (
+        "regenerate-bhavam" if config.bhavam_only else
+        "regenerate-images" if config.images_only else "process")
+    tracker = TokenUsageTracker(
+        checkpoint.root, build=APP_BUILD, telemetry_db=db,
+        job_id=job_id, title=title, source_type=source_type,
+        source_language=config.source_language,
+        conversion_mode=config.conversion_mode, status="running")
     checkpoint.token_tracker = tracker
+    checkpoint.telemetry_db = db
+    checkpoint.telemetry_job_id = job_id
+    run_id = ""
+    if db is not None and db.available:
+        try:
+            run_id = db.start_run(
+                job_id, build=APP_BUILD, operation=operation,
+                preset=getattr(config, "processing_preset", "") or "",
+                main_model=config.llm_model,
+                correction_model=config.correction_model or "",
+                quality_model=config.quality_model or "",
+                review_model=config.review_model or "",
+                vision_model=config.vision_model or "",
+                backend=config.llm_backend,
+                workers=config.effective_workers)
+        except Exception:
+            run_id = ""
+    tracker.run_id = run_id
+    checkpoint.telemetry_run_id = run_id
+    if db is not None and db.quarantined_path:
+        log("Token telemetry DB was corrupt and was quarantined to "
+            f"{db.quarantined_path}; a fresh DB was created and the "
+            "per-book token totals were re-imported from "
+            "token_usage.json. Book checkpoints are untouched.")
     snap = tracker.snapshot()
     total = snap["translation"]["total_tokens"]
     if total:
@@ -278,8 +397,21 @@ def _start_token_tracking(checkpoint, log) -> None:
     elif not snap["history_complete"]:
         log("Token tracking starts with this build: tokens used by "
             "earlier work on this book were not recorded; new LLM "
-            "calls from now on are counted per book.")
+            "calls from now on are counted per book in the local "
+            "telemetry DB (web-data/telemetry.db).")
 
+
+def _finish_token_tracking(checkpoint, status: str) -> None:
+    db = getattr(checkpoint, "telemetry_db", None)
+    run_id = getattr(checkpoint, "telemetry_run_id", "")
+    if db is not None and run_id:
+        try:
+            db.finish_run(run_id, status)
+            job_id = getattr(checkpoint, "telemetry_job_id", "")
+            if job_id:
+                db.upsert_book(job_id, status=status)
+        except Exception:
+            pass  # accounting must never break book processing
 
 def _log_aggregate_stats(log, label: str, before: dict | None, llm,
                          started: float, workers: int) -> None:
@@ -1234,6 +1366,7 @@ def _run_bhavam_only(config, checkpoint, log, llm) -> dict:
             return
         log(f"Regenerate bhavam {index}/{total}: verse "
             f"{verse.global_index} detailed bhavam")
+        _set_usage_unit(llm, "verse", verse.id)
         candidate = Verse.from_dict(verse.to_dict())
         old_note = verse.note
         candidate.bhavam = ""
@@ -1616,6 +1749,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             corrected = raw
         else:
             log(f"page {i}/{len(raw_pages)}: OCR correction")
+            _set_usage_unit(llm, "page", page_no)
             correction_error = None
             try:
                 corrected, correction_error = correct_ocr_page_with_status(
@@ -2154,13 +2288,19 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
-        _start_token_tracking(checkpoint, log)
+        _start_token_tracking(config, checkpoint, log)
+        _run_status = "done"
         try:
             return _run_bhavam_only(config, checkpoint, log, llm)
         except PipelineCancelled as exc:
+            _run_status = "interrupted"
             log(str(exc))
             raise
+        except Exception:
+            _run_status = "failed"
+            raise
         finally:
+            _finish_token_tracking(checkpoint, _run_status)
             log.close()
     if config.images_only:
         # Already-processed book: source file/website is not needed and
@@ -2171,14 +2311,20 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         checkpoint = CheckpointStore(
             config.output_dir / f".checkpoint-{config.output_name}",
             resume=True, log=log)
-        _start_token_tracking(checkpoint, log)
+        _start_token_tracking(config, checkpoint, log)
+        _run_status = "done"
         try:
             return _run_images_only(
                 config, checkpoint, log, llm, image_generator)
         except PipelineCancelled as exc:
+            _run_status = "interrupted"
             log(str(exc))
             raise
+        except Exception:
+            _run_status = "failed"
+            raise
         finally:
+            _finish_token_tracking(checkpoint, _run_status)
             log.close()
     if config.is_youtube:
         if not config.youtube_url:
@@ -2198,24 +2344,32 @@ def run_pipeline(config: Config, llm=None, image_generator=None,
         resume=config.resume,
         log=log,
     )
-    _start_token_tracking(checkpoint, log)
+    _start_token_tracking(config, checkpoint, log)
+    _run_status = "done"
     try:
         if config.is_telugu_text:
             return _run_telugu_text(config, checkpoint, log, llm)
         return _run(config, checkpoint, log, llm, image_generator)
     except (PipelineCancelled, YouTubeCancelled) as exc:
+        _run_status = "interrupted"
         log(str(exc))
         raise
     except KeyboardInterrupt:
+        _run_status = "interrupted"
         log("Interrupted. Completed pages/verses/images are checkpointed; "
             "re-run the same command to resume from where it stopped.")
         raise
     except LLMUnavailableError as exc:
+        _run_status = "interrupted"
         log(f"Stopped because the local LLM is unavailable: {exc} "
             "Completed pages/verses/images are checkpointed and unfinished "
             "work was not marked failed; restart Ollama, then Resume.")
         raise
+    except Exception:
+        _run_status = "failed"
+        raise
     finally:
+        _finish_token_tracking(checkpoint, _run_status)
         log.close()
 
 
@@ -2477,6 +2631,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         [m for m in config.previous_llm_models if m and m != config.llm_model]
         if config.keep_completed_on_model_change else [])
 
+    archive_used_pages: list[int] = []
     if website is not None or youtube is not None:
         # Clean digital text / local transcript: no OCR and no LLM page
         # correction. Raw/corrected files still written so downloads/
@@ -2533,6 +2688,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             "ocr_langs": config.ocr_langs,
             "preprocess": config.preprocess, "split": config.split_spreads,
             "preprocess_version": PREPROCESS_VERSION,
+            "archive_ocr_mode": getattr(config, "archive_ocr_mode", "auto"),
+            "archive_text_url": getattr(config, "archive_text_url", None),
         }
         if config.source_language != "sanskrit":
             # Sanskrit keeps its legacy fingerprint so existing checkpoints
@@ -2540,6 +2697,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             # or with each other.
             source_fp_data["source_language"] = config.source_language
         source_fp = fingerprint(source_fp_data)
+        archive_pages = _fetch_archive_ocr_pages(
+            config, checkpoint, log, total_pages)
         raw_pages: list[tuple[int, str]] = []
         for i, page_no in enumerate(pages, 1):
             _check_cancelled(config)
@@ -2600,15 +2759,21 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             f"{len(text)} chars")
                     else:
                         text = "\n".join(ocr_image(part, config.ocr_langs) for part in parts)
-                    if (not config.vision_model
-                            and _source_letter_count(
-                                text, config.source_language) < 500):
+                    _ocr_quality = source_text_quality(
+                        text, config.source_language)
+                    if (not config.vision_model and (
+                            _source_letter_count(
+                                text, config.source_language) < 500
+                            or _ocr_quality["verdict"] != "good")):
                         # A dense printed page should yield far more. Retry with
                         # untouched halves and other page-segmentation modes,
                         # keeping whichever reads the most source letters.
-                        log(f"  OCR yielded only "
-                            f"{_source_letter_count(text, config.source_language)} "
-                            "source letters; trying OCR fallback variants")
+                        log(f"  OCR quality {_ocr_quality['verdict']} "
+                            f"({_source_letter_count(text, config.source_language)} "
+                            "source letters, "
+                            f"{_ocr_quality['garbage_token_ratio']:.0%} garbage "
+                            "tokens); trying OCR fallback variants "
+                            "(cleaner deterministic score wins)")
                         raw_parts = preprocess(image, config.split_spreads, False)
                         from PIL import Image as PILImage
 
@@ -2629,6 +2794,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             ]
                         else:
                             variants = [
+                                ("preprocessed, san+hin, psm 6", parts,
+                                 "san+hin", 6),
+                                ("preprocessed, hin, psm 6", parts,
+                                 "hin", 6),
+                                ("preprocessed, san+hin, psm 4", parts,
+                                 "san+hin", 4),
                                 ("mirrored halves, psm 6",
                                  transformed(parts, PILImage.FLIP_LEFT_RIGHT),
                                  config.ocr_langs, 6),
@@ -2657,13 +2828,26 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             except Exception as exc:
                                 log(f"    {label}: failed ({exc})")
                                 continue
+                            cand_score = ocr_candidate_score(
+                                candidate, config.source_language)
                             log(f"    {label}: "
                                 f"{_source_letter_count(candidate, config.source_language)} "
-                                "source letters")
-                            if (_source_letter_count(candidate, config.source_language)
-                                    > _source_letter_count(
-                                        text, config.source_language)):
+                                f"source letters, score {cand_score:.0f}")
+                            if cand_score > ocr_candidate_score(
+                                    text, config.source_language) + 20:
                                 text = candidate
+                text = normalize_om_misreads(text)
+                if archive_pages and 1 <= page_no <= len(archive_pages):
+                    chosen, src, local_score, arch_score = choose_cleaner_ocr(
+                        text, archive_pages[page_no - 1],
+                        config.source_language,
+                        getattr(config, "archive_ocr_mode", "auto"))
+                    log(f"  OCR cross-check page {page_no}: local score "
+                        f"{local_score:.0f}, Archive score {arch_score:.0f} "
+                        f"-> using {src} OCR")
+                    if src == "archive":
+                        archive_used_pages.append(page_no)
+                    text = chosen
                 log(f"  raw OCR page {page_no}: {len(text)} chars")
                 checkpoint.write_guarded_text(name, text, source_fp, {"page": page_no})
                 checkpoint.clear_failed(name)
@@ -2786,6 +2970,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 log(f"page {leader['index']}/{len(raw_pages)}: "
                     "OCR correction (local LLM)")
                 stats_before = _llm_stats_snapshot(correction_llm)
+                _set_usage_unit(correction_llm, "page", leader["page_no"])
                 error: Exception | None = None
                 try:
                     corrected, correction_error = \
@@ -2921,6 +3106,49 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
          "verses": [v.to_dict() for v in verses]},
         "segmentation.json",
     )
+    # OCR garbage gate: never send a mostly-garbled book to generation,
+    # where the model invents fluent text from fragments.  Individual
+    # bad paragraphs are marked unreadable in the generation scan; a
+    # mostly-bad book stops here with the exact Web UI remedy.
+    if website is None and youtube is None and not config.is_telugu_text:
+        _readable = [v for v in verses if not v.is_unreadable
+                     and len((v.source_text or v.devanagari or "").strip()) >= 80]
+        if len(_readable) >= 5:
+            _bad = [v for v in _readable if is_garbage_source(
+                v.source_text or v.devanagari, config.source_language)]
+            _quality = source_text_quality(
+                "\n".join(v.source_text or v.devanagari for v in _readable),
+                config.source_language)
+            log(f"OCR quality gate: {len(_bad)}/{len(_readable)} "
+                f"segment(s) look like OCR garbage; aggregate "
+                f"{_quality['expected_ratio']:.0%} expected script, "
+                f"{_quality['garbage_token_ratio']:.0%} garbage tokens")
+            _unreadable_n = sum(1 for v in verses if v.is_unreadable)
+            _bad_ratio = (len(_bad) + _unreadable_n) / max(1, len(verses))
+            if _bad_ratio >= 0.15:
+                log(f"QUALITY WARNING: {_unreadable_n} unreadable + "
+                    f"{len(_bad)} garbage segment(s) = {_bad_ratio:.0%} "
+                    "of this run; sample does NOT pass yet. Try Web UI: "
+                    "Archive OCR Auto/Prefer (Archive sources), OCR "
+                    "languages san+hin for Hindi+mantra books, DPI 400, "
+                    "Split spreads Never/Auto as appropriate, then a "
+                    "new 5-page sample before the full book.")
+            if len(_bad) / len(_readable) >= 0.35:
+                raise ValueError(
+                    "OCR quality gate stopped this job before generation: "
+                    f"{len(_bad)} of {len(_readable)} segments look like "
+                    "OCR garbage (mixed scripts/digits/symbols/fragments), "
+                    "so translating them would invent text. In the Web UI "
+                    "create a new job (do not Resume these checkpoints) or "
+                    "Resume after changing Advanced options: Source "
+                    "language Hindi for Hindi instructions + Sanskrit "
+                    "mantras (OCR languages hin; try san+hin only if "
+                    "mantras dominate), Split two-page spreads Auto "
+                    "(Never for a landscape single-page book; Always only "
+                    "for a true two-page spread), Force OCR ON if a damaged "
+                    "text layer was used, DPI 300, preprocessing ON, and "
+                    "run a 5-page Sample first. Check the sample raw OCR "
+                    "before the full book.")
     old_verses = (old_segmentation.get("verses")
                   if isinstance(old_segmentation, dict) else None) or []
     tiny_old = [v for v in old_verses if isinstance(v, dict)
@@ -2999,6 +3227,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             def correct_verse_group(group: list[Verse]) -> None:
                 _check_cancelled(config)
                 leader = group[0]
+                _set_usage_unit(correction_llm, "verse", leader.id)
                 try:
                     corrected = correct_verse_text(
                         correction_llm, leader.devanagari,
@@ -3077,6 +3306,21 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         if verse.is_unreadable:
             save_verse(verse)
             generation_resolved += 1
+            continue
+        if config.is_prose and website is None and youtube is None and \
+                is_garbage_source(verse.source_text or verse.devanagari,
+                                  config.source_language):
+            # One garbled paragraph (cover/publisher page, watermark,
+            # split-line fragments) must not become invented prose.
+            verse.kind = "unreadable"
+            verse.status = "unreadable"
+            verse.translation = UNREADABLE
+            verse.telugu = UNREADABLE
+            verse.error = "OCR garbage gate: marked unreadable, not translated"
+            save_verse(verse)
+            generation_resolved += 1
+            log(f"{unit} {verse.global_index}: OCR garbage gate marked "
+                "this paragraph unreadable instead of translating it")
             continue
         if config.is_prose:
             verse.source_text = verse.source_text or verse.devanagari
@@ -3292,6 +3536,9 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 + ("Telugu translation" if config.is_prose
                    else "pratipadartha/tatparyam/vivaranam/bhavam"))
             stats_before = _llm_stats_snapshot(llm)
+            _set_usage_unit(llm, unit, verse.id)
+            if review_llm is not None:
+                _set_usage_unit(review_llm, unit, verse.id)
             try:
                 if config.is_prose:
                     translate_paragraph(
@@ -3487,6 +3734,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     candidate.telugu = ""
                 candidate.status = "pending"
                 candidate.error = ""
+                _set_usage_unit(quality_llm, unit, leader.id)
                 try:
                     if config.is_prose:
                         translate_paragraph(
@@ -3722,6 +3970,35 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         reuse_existing_images=bool(prose_repair_count))
 
     # ---- Stage 10: DOCX first, LibreOffice PDF, TOC page-number pass -----
+    _marker_count = sum(
+        (v.translation or v.tatparyam or "").count("అస్పష్టంగా ఉంది")
+        + (v.translation or v.tatparyam or "").lower().count("unreadable")
+        for v in verses)
+    _garbage_n = sum(1 for v in verses if not v.is_unreadable and
+                     is_garbage_source(v.source_text or v.devanagari,
+                                       config.source_language))
+    _unreadable_n = sum(1 for v in verses if v.is_unreadable)
+    _quality_ratio = (_unreadable_n + _garbage_n) / max(1, len(verses))
+    ocr_quality_report = {
+        "segments": len(verses), "unreadable": _unreadable_n,
+        "garbage_segments": _garbage_n,
+        "unclear_markers_in_output": _marker_count,
+        "bad_ratio": round(_quality_ratio, 3),
+        "verdict": ("fail" if _quality_ratio >= 0.35 else
+                    "warn" if _quality_ratio >= 0.15 or _marker_count >= 10
+                    else "pass"),
+        "archive_ocr_mode": getattr(config, "archive_ocr_mode", "auto"),
+        "archive_ocr_pages_used": list(archive_used_pages),
+        "recommendation": (
+            "Sample does not pass: try Archive OCR Auto/Prefer, OCR "
+            "languages san+hin, DPI 400, correct Split spreads, new "
+            "5-page sample." if _quality_ratio >= 0.15 else ""),
+    }
+    if ocr_quality_report["verdict"] != "pass":
+        log(f"QUALITY {ocr_quality_report['verdict'].upper()}: "
+            f"{_unreadable_n} unreadable, {_garbage_n} garbage, "
+            f"{_marker_count} unclear marker(s) in output; "
+            f"{ocr_quality_report['recommendation']}")
     report_base = {
         "build": APP_BUILD,
         "title": config.book_title,
@@ -3758,6 +4035,8 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "unreadable_verses": sum(1 for v in verses if v.is_unreadable),
         "failed_verses": sum(1 for v in verses if v.status == "failed"),
         "quality_flagged_verses": flagged_count,
+        "ocr_quality": ocr_quality_report,
+        "archive_ocr_pages_used": list(archive_used_pages),
         "quality_rerun_improved_verses": quality_rerun_count,
         "quality_model": config.quality_model,
         "note": ("Machine-generated Telugu translation from a local "

@@ -312,20 +312,42 @@ TOC links clickable and landing on the right pages.
 - Progress, failures, report stats and downloads are shown in the UI.
   The run report records verse/paragraph counts, unreadable units,
   failures and summary-length violations honestly.
-- **Translation tokens per book (build 2026-12-16.1):** every book card
-  in My Books and the selected book's Progress show **Translation
-  tokens** — the actual prompt+output tokens reported by the local
-  Ollama/llama.cpp server for correction, generation, review, quality
-  re-run, introduction, image prompts and regeneration, updating live
-  during a run, with prompt/output/calls and by-model/by-stage
-  breakdown in Progress. The count is stored in the book's checkpoint
-  folder (`token_usage.json`), so Stop/Resume/restarts keep adding to
-  the same total and reused checkpoints add nothing. Chat tokens are
-  counted separately and never inflate the translation total. Books
-  processed before this build show **Not recorded** (old logs never
-  recorded prompt tokens, so no honest backfill is possible); if
-  tracking starts mid-book the total is labelled "since tracking
-  started".
+- **Translation tokens per book + Telemetry page (build
+  2026-12-17.4):** every book card in My Books and the selected book's
+  Progress show **Translation tokens** — the actual prompt+output
+  tokens reported by the local Ollama/llama.cpp server for correction,
+  generation, review, quality re-run, introduction, image prompts and
+  regeneration, updating live during a run, with prompt/output/calls
+  and by-model/by-stage breakdown in Progress. Counts are stored in a
+  local SQLite telemetry DB, **`web-data/telemetry.db`** (survives zip
+  updates preserving `web-data`; design in `docs/TELEMETRY_DB.md`):
+  one append-only row per usage-bearing LLM call with book, run,
+  category, stage, model, backend, unit (page/verse/paragraph),
+  timing and status — never prompt/response text.
+  **Telemetry** is its own separate side-menu page (not part of
+  Progress): compact library summary, then one visual section/card per
+  book with cover, big translation-token total, prompt/output bar,
+  calls, average/call, output speed, last used, history label,
+  by-stage mini bars, model chips, daily sparkline and separate chat
+  tokens. Book sections can be searched and sorted by tokens/recent/
+  name, and expanded for runs/recent calls. Filters/export and the
+  library charts/tables are collapsed below the book sections. The
+  **View telemetry** link on a My Books card or
+  Progress opens the viewer filtered to that book, and
+  **Settings → Token telemetry** links to it too. Auto-refresh can
+  update it every 10 seconds while a job runs. View-only family access
+  can see the read-only aggregates; filtered CSV/JSON export is
+  editor/admin only.
+  The per-book `token_usage.json` remains as fallback/cache and is
+  imported into the DB exactly once; Stop/Resume/restarts keep adding
+  to the same total and reused checkpoints add nothing. Chat tokens
+  are counted separately and never inflate the translation total.
+  Books processed before token tracking show **Not recorded** (old
+  logs never recorded prompt tokens, so no honest backfill is
+  possible); if tracking starts mid-book the total is labelled "since
+  tracking started". A corrupt telemetry DB is quarantined by rename
+  and recreated with totals re-imported from JSON; checkpoints are
+  never touched.
 
 ## Images: quality presets, Hindu authenticity, regenerate
 
@@ -954,3 +976,33 @@ guarantee that table contents were extracted. Audio-sync timings are
 estimates unless real narration timestamps exist, the manifest does
 not itself create or word-align audio, and glossary pronunciations
 inherit the transliteration limits above.
+
+
+## Archive OCR quality (build 2026-12-17.6)
+
+For Archive.org sources, Advanced -> Archive OCR **Auto** (default)
+cross-checks local OCR against Archive's full OCR text per leaf and
+uses the cleaner text only when clearly better (Prefer/Off also
+available); the choice and scores are logged per page and the source
+note/report say Archive OCR was cross-checked. Hindi instructions +
+Sanskrit mantras: leave OCR languages blank -- warn/bad pages
+cross-check hin vs san+hin (psm 6/4) by deterministic score. Small
+landscape pocket-book pages are upscaled with a white border.
+Publisher/printer/price/shop-ad front/back matter is excluded from
+body chapters, adjacent duplicate lines/paragraphs/sentences are
+dropped, and ॐ misreads (3%/३») are repaired only in mantra context
+-- doubtful mantras are marked, never completed. The report's
+`ocr_quality` counts unreadable/garbage/unclear markers; warn/fail
+means the sample does not pass yet.
+
+## OCR garbage gate (build 2026-12-17.5)
+
+Landscape pages are split only when a real centre gutter exists, so a
+wide small-format single page is not cut in half. After segmentation,
+mostly-garbled OCR stops before generation with Web UI remedies;
+individual garbled paragraphs are marked unreadable instead of being
+translated into invented prose. Archive.org PDF-link Pre-check shows
+the clean title, detected language (e.g. Hindi for Hindi instructions
++ Sanskrit mantras), leaf count and whether Archive full OCR text
+exists as a fallback reference. Raw OCR checkpoints from older
+preprocessing are not reused.

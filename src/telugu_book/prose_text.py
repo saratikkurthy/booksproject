@@ -397,3 +397,270 @@ def garbled_transcript_issue(text: str, language: str = "telugu") -> str:
                 return (f"{suspicious}/{len(telugu_words)} Telugu words "
                         "look orthographically invalid")
     return ""
+
+
+# ---- OCR/source garbage gate ---------------------------------------------
+# A landscape single page that was wrongly split down the middle (or a
+# scan OCR'd with the wrong language) still contains many Devanagari
+# letters, so letter-count checks pass while every line is fragments,
+# digits and symbols.  Sending that to the translator makes the model
+# invent fluent text (Sarat's Sandhya job invented a poor-farmer story
+# from cover-page garbage).  These deterministic metrics are the gate:
+# bad units are marked unreadable and a mostly-bad book stops before
+# generation with a Web UI remedy instead of producing a fake book.
+_EXPECTED_SCRIPT = {
+    "hindi": "devanagari", "sanskrit": "devanagari",
+    "marathi": "devanagari", "telugu": "telugu", "english": "latin",
+}
+_GARBAGE_SYMBOL_RE = re.compile(r"[^\w\s\u0900-\u097f\u0c00-\u0c7f।॥.,;:!?()'\"“”‘’\-–—/]", re.UNICODE)
+
+
+def source_text_quality(text: str, source_language: str = "hindi") -> dict:
+    """Deterministic OCR quality verdict for one page/paragraph.
+
+    Returns metrics plus ``verdict`` in {good, warn, bad} and plain
+    ``reasons``.  Short clean headings/mantras are not punished: the
+    bad verdict needs enough text or several independent signals.
+    """
+    raw = text or ""
+    stripped = raw.strip()
+    tokens = [t for t in re.split(r"\s+", stripped) if t]
+    counts = script_counts(raw)
+    letters = sum(counts.values())
+    expected_name = _EXPECTED_SCRIPT.get(
+        (source_language or "").lower(), "devanagari")
+    expected = counts.get(expected_name, 0)
+    expected_ratio = expected / letters if letters else 0.0
+    foreign = len(_FOREIGN_SCRIPT_RE.findall(raw))
+    replacement = raw.count("\ufffd")
+    digits = sum(ch.isdigit() for ch in raw)
+    symbols = len(_GARBAGE_SYMBOL_RE.findall(raw))
+    nonspace = max(1, len(re.sub(r"\s+", "", raw)))
+    digit_symbol_ratio = (digits + symbols) / nonspace
+    # Tokens with no expected-script letter, or mostly digits/symbols,
+    # or 1-2 chars: line fragments from a split/garbled OCR pass.
+    def _expected_in(token: str) -> int:
+        if expected_name == "devanagari":
+            return len(re.findall(r"[\u0900-\u097f]", token))
+        if expected_name == "telugu":
+            return len(re.findall(r"[\u0c00-\u0c7f]", token))
+        return len(re.findall(r"[A-Za-z]", token))
+    garbage_tokens = 0
+    short_tokens = 0
+    for token in tokens:
+        core = token.strip(".,;:!?|()[]{}\"'“”‘’।॥-")
+        if not core:
+            garbage_tokens += 1
+            continue
+        exp = _expected_in(core)
+        junk = sum(ch.isdigit() or not ch.isalnum() for ch in core)
+        if exp == 0 or junk > exp:
+            garbage_tokens += 1
+        if len(core) <= 2:
+            short_tokens += 1
+    garbage_ratio = garbage_tokens / len(tokens) if tokens else 0.0
+    short_ratio = short_tokens / len(tokens) if tokens else 0.0
+    reasons: list[str] = []
+    score = 0
+    if replacement >= 2:
+        score += 2; reasons.append(f"{replacement} replacement characters")
+    if foreign >= 4:
+        score += 2; reasons.append(f"{foreign} foreign-script characters")
+    if letters >= 80 and expected_ratio < 0.55:
+        score += 2; reasons.append(
+            f"only {expected_ratio:.0%} {expected_name} letters")
+    elif letters >= 80 and expected_ratio < 0.75:
+        score += 1; reasons.append(
+            f"only {expected_ratio:.0%} {expected_name} letters")
+    if len(tokens) >= 12 and garbage_ratio >= 0.38:
+        score += 2; reasons.append(
+            f"{garbage_ratio:.0%} garbage/digit/symbol tokens")
+    elif len(tokens) >= 12 and garbage_ratio >= 0.25:
+        score += 1; reasons.append(
+            f"{garbage_ratio:.0%} garbage/digit/symbol tokens")
+    if len(stripped) >= 160 and digit_symbol_ratio >= 0.22:
+        score += 2; reasons.append(
+            f"{digit_symbol_ratio:.0%} digits/symbols")
+    elif len(stripped) >= 160 and digit_symbol_ratio >= 0.14:
+        score += 1; reasons.append(
+            f"{digit_symbol_ratio:.0%} digits/symbols")
+    if len(tokens) >= 24 and short_ratio >= 0.55:
+        score += 1; reasons.append(
+            f"{short_ratio:.0%} one/two-character fragments")
+    if has_repetition_loop(raw):
+        score += 1; reasons.append("repetition loop")
+    verdict = "bad" if score >= 3 else "warn" if score else "good"
+    return {
+        "verdict": verdict, "score": score, "reasons": reasons,
+        "expected_script": expected_name,
+        "expected_ratio": round(expected_ratio, 3),
+        "garbage_token_ratio": round(garbage_ratio, 3),
+        "digit_symbol_ratio": round(digit_symbol_ratio, 3),
+        "short_token_ratio": round(short_ratio, 3),
+        "tokens": len(tokens), "letters": letters,
+    }
+
+
+def is_garbage_source(text: str, source_language: str = "hindi") -> bool:
+    return source_text_quality(text, source_language)["verdict"] == "bad"
+
+
+def is_plausible_heading(text: str, source_language: str = "hindi") -> bool:
+    """Reject OCR-garbage chapter headings (digits/symbols/fragments).
+
+    Real headings are short, mostly expected-script words, and do not
+    end like a sentence.  ``306. 54 स्प अबाह नषा हि 0`` is not a heading.
+    """
+    stripped = re.sub(r"\s+", " ", (text or "")).strip()
+    if not stripped or len(stripped) > 110:
+        return False
+    quality = source_text_quality(stripped, source_language)
+    if quality["verdict"] == "bad":
+        return False
+    tokens = stripped.split()
+    digits = sum(ch.isdigit() for ch in stripped)
+    if digits >= 4 and digits > max(2, len(stripped) // 8):
+        return False
+    if quality["garbage_token_ratio"] >= 0.3:
+        return False
+    if len(tokens) >= 4 and quality["short_token_ratio"] >= 0.5:
+        return False
+    if is_publisher_matter(stripped):
+        return False
+    return True
+
+
+# ---- OCR candidate choice, Om misreads, publisher matter -------------
+_OM_MISREAD_RE = re.compile(
+    r"(?<![\w])(?:3%|३%|3»|३»|3>|३>|3%7|३%7|30\.|३०\.)(?=\s*[\u0900-\u097f'‘’\"(])")
+_OM_CONTEXT_RE = re.compile(
+    r"(मन्त्र|मंत्र|गायत्री|विनियोग|॥|अपवित्र|पृथ्वि|ऋतं|सूर्यश्च|आपः|भूर्भुव|तत्सवितुर|हरिः|ओङ्कार|ओंकार)")
+
+
+def normalize_om_misreads(text: str) -> str:
+    """Repair only context-certain OCR misreads of ॐ.
+
+    Archive/local OCR commonly renders ॐ as ``3%``/``३»``.  Replace it
+    only when the same line/paragraph is clearly a mantra/instruction
+    context; a real number elsewhere is never rewritten, and no mantra
+    words are completed or invented.
+    """
+    out = []
+    for line in (text or "").splitlines():
+        if _OM_MISREAD_RE.search(line) and _OM_CONTEXT_RE.search(line):
+            line = _OM_MISREAD_RE.sub("ॐ", line)
+        # Quoted instruction form: ‘3%’ के साथ गायत्री-मन्त्र
+        line = re.sub(r"([‘'\"])(?:3%|३%|3»|३»)([’'\"]\s*के\s+साथ\s+गायत्री)",
+                      r"\1ॐ\2", line)
+        out.append(line)
+    return "\n".join(out)
+
+
+_PUBLISHER_SIGNALS = (
+    "प्रकाशक", "मुद्रक", "मूल्य", "संस्करण", "गीताप्रेस", "गोबिन्दभवन",
+    "गोविन्दभवन", "पुस्तक-दूकान", "पुस्तक दूकान", "निजी दूकान", "दूकानें",
+    "फोन", "फैक्स", "फ़ोन", "e-mail", "email", "publisher", "printer",
+    "price", "edition", "book shop", "bookshop", "shop;", "दुकाणं",
+)
+
+
+def publisher_matter_score(text: str) -> int:
+    low = (text or "").lower()
+    score = sum(1 for sig in _PUBLISHER_SIGNALS if sig.lower() in low)
+    if re.search(r"\b\d{6}\b", text or ""):
+        score += 1  # Indian PIN code in an address/shop list
+    if re.search(r"\(0\d{2,4}\)\s*\d{5,}", text or ""):
+        score += 2  # STD phone/fax
+    if len(re.findall(r"[0-9०-९]{5,}", text or "")) >= 3:
+        score += 1
+    return score
+
+
+def is_publisher_matter(text: str) -> bool:
+    """Publisher/printer/price/shop-ad text, not book body/chapter."""
+    return publisher_matter_score(text) >= 2
+
+
+def ocr_candidate_score(text: str, source_language: str = "hindi") -> float:
+    """Deterministic cleaner-OCR score (higher is better).
+
+    Rewards expected-script letters and penalises garbage tokens,
+    foreign script, digit/symbol noise, Om misreads and watermarks.
+    Used to choose between local OCR variants and Archive OCR for the
+    same page; it never merges/invents text.
+    """
+    raw = normalize_om_misreads(text or "")
+    quality = source_text_quality(raw, source_language)
+    letters = quality["letters"]
+    if letters < 10:
+        return -1000.0 + letters
+    score = letters * quality["expected_ratio"]
+    score -= letters * quality["garbage_token_ratio"] * 1.4
+    score -= letters * quality["digit_symbol_ratio"] * 0.8
+    score -= quality["score"] * 35
+    score -= len(_FOREIGN_SCRIPT_RE.findall(raw)) * 8
+    score -= len(_OM_MISREAD_RE.findall(text or "")) * 12
+    if re.search(r"Digitized by|CC-0\b", raw, re.IGNORECASE):
+        score -= 80
+    # A page with many short fragments is worse than the same letter
+    # count in whole lines.
+    score -= letters * quality["short_token_ratio"] * 0.25
+    return round(score, 2)
+
+
+def choose_cleaner_ocr(local: str, archive: str,
+                       source_language: str = "hindi",
+                       mode: str = "auto") -> tuple[str, str, float, float]:
+    """Return (chosen_text, source_label, local_score, archive_score).
+
+    auto: Archive wins only when clearly cleaner (margin avoids
+    flipping pages on noise).  prefer: Archive wins when usable.
+    off: local always.
+    """
+    local_score = ocr_candidate_score(local, source_language)
+    archive_score = ocr_candidate_score(archive, source_language)
+    if mode == "off" or not (archive or "").strip():
+        return local, "local", local_score, archive_score
+    margin = 0 if mode == "prefer" else max(40.0, abs(local_score) * 0.08)
+    if archive_score > local_score + margin:
+        return normalize_om_misreads(archive), "archive", local_score, archive_score
+    return local, "local", local_score, archive_score
+
+
+def split_archive_ocr_pages(text: str, expected_pages: int | None = None) -> list[str]:
+    """Split Archive djvu.txt into leaf texts.
+
+    Form feeds when present; otherwise the repeated digitizer
+    watermark line is the page separator (Sandhya: 19 watermarks ->
+    20 leaves).  Watermarks are removed.  If neither yields a plausible
+    split, return [] so callers do not misalign pages.
+    """
+    raw = text or ""
+    if "\f" in raw:
+        pages = [p.strip() for p in raw.split("\f")]
+        while pages and not pages[-1]:
+            pages.pop()
+        if pages:
+            return pages
+    parts = re.split(
+        r"CC-0\.?\s+.*?Digitized by\s+\S+", raw, flags=re.IGNORECASE)
+    if len(parts) >= 3:
+        pages = [p.strip() for p in parts]
+        if expected_pages and abs(len(pages) - expected_pages) > 2:
+            return []
+        return pages
+    return []
+
+
+def dedupe_adjacent_sentences(text: str) -> str:
+    """Drop an immediately repeated sentence/clause (OCR/correction dup)."""
+    parts = re.split(r"(?<=[।.!?॥])\s+", (text or "").strip())
+    kept, seen_prev = [], ""
+    for part in parts:
+        norm = re.sub(r"[^\w\u0900-\u097f\u0c00-\u0c7f]+", "", part.lower())
+        if norm and norm == seen_prev and len(norm) >= 8:
+            continue
+        kept.append(part)
+        if norm:
+            seen_prev = norm
+    return " ".join(kept).strip()

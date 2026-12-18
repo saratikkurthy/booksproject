@@ -199,6 +199,13 @@ class Config:
     # An explicit value is always respected.
     ocr_langs: str | None = None
     ocr_correction: bool = True
+    # Archive.org full OCR text (djvu.txt) cross-check for Archive
+    # sources: auto = use per page only when clearly cleaner than
+    # local OCR; prefer = use when usable; off = local OCR only.
+    # Fetching the source text is allowed; translation stays local.
+    archive_ocr_mode: str = "auto"  # auto | prefer | off
+    archive_text_url: str | None = None
+    archive_identifier: str | None = None
     preprocess: bool = True
     split_spreads: str = "auto"  # auto | always | never
 
@@ -282,6 +289,16 @@ class Config:
     # Cooperative stop between units (processing, YouTube fetch/
     # transcription chunks, image/bhavam regeneration).
     cancel_event: object | None = field(default=None, repr=False, compare=False)
+    # Telemetry DB identity (Web UI sets these; CLI runs derive them).
+    # telemetry_db_path is web-data/telemetry.db so token history
+    # survives code updates that preserve web-data.  None = derive
+    # from output_dir (web layout) or ./web-data (CLI).
+    telemetry_db_path: Path | None = None
+    job_id: str = ""
+    job_title: str = ""
+    source_type: str = ""
+    operation: str = "process"
+    processing_preset: str = ""
 
     def __post_init__(self) -> None:
         self.conversion_mode = (self.conversion_mode or "book").strip().lower()
@@ -431,6 +448,13 @@ class Config:
             raise ValueError("--generation-mode must be single or multi")
         if self.review_mode not in {"flagged", "full", "none"}:
             raise ValueError("--review-mode must be flagged, full or none")
+        self.archive_ocr_mode = (self.archive_ocr_mode or "auto").strip().lower()
+        if self.archive_ocr_mode not in {"auto", "prefer", "off"}:
+            raise ValueError("Archive OCR must be auto, prefer or off")
+        if self.archive_text_url and not str(self.archive_text_url).startswith(
+                ("https://archive.org/download/",
+                 "https://www.archive.org/download/")):
+            raise ValueError("Archive OCR text URL must be an archive.org download URL")
         if self.split_spreads not in {"auto", "always", "never"}:
             raise ValueError("--split-spreads must be auto, always or never")
         if self.image_frequency not in {"scene", "chapter", "verse", "section"}:
@@ -529,4 +553,8 @@ class Config:
         data.pop("force_regenerate_images", None)
         data.pop("regenerate_image_target", None)
         data.pop("cancel_event", None)
+        # Telemetry identity must never invalidate checkpoints.
+        for key in ("telemetry_db_path", "job_id", "job_title",
+                    "source_type", "operation", "processing_preset"):
+            data.pop(key, None)
         return data

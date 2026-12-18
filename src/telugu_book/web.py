@@ -54,6 +54,7 @@ from .config import (
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
 from .pipeline import PipelineCancelled, run_pipeline
+from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker, read_token_usage
 from .audio import build_chapter_text, synthesize_chapter, tts_status
 from .book_tools import NotesStore, build_glossary, search_book
@@ -267,6 +268,57 @@ def choose_archive_pdf(files: list[dict]) -> dict | None:
     return max(pdfs, key=score)
 
 
+def clean_archive_title(title: str, identifier: str = "") -> str:
+    """Human title from Archive metadata/filename, never the raw id."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not text or text == identifier:
+        text = re.sub(r"^[A-Za-z0-9]{3,6}_", "", identifier)
+        text = text.replace("_", " ").replace("-", " ")
+    text = re.sub(r"\.(pdf|epub|txt)$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip(" -_")
+    return text.title() if text.islower() else text
+
+
+_ARCHIVE_LANG = {"hi": "hindi", "hin": "hindi", "sa": "sanskrit",
+                 "san": "sanskrit", "te": "telugu", "tel": "telugu",
+                 "en": "english", "eng": "english"}
+
+
+def archive_hints(metadata: dict, identifier: str) -> dict:
+    """Title/language/full-text hints from Archive metadata (no download)."""
+    meta = metadata.get("metadata") or {}
+    files = metadata.get("files") or []
+    lang_raw = str(meta.get("ocr_detected_lang")
+                   or meta.get("language") or "").strip().lower()
+    if isinstance(meta.get("language"), list) and meta["language"]:
+        lang_raw = str(meta["language"][0]).strip().lower()
+    full_text = next((f for f in files if str(f.get("name", ""))
+                      .lower().endswith("_djvu.txt")), None)
+    page_count = None
+    for f in files:
+        if str(f.get("format", "")).lower().startswith("single page"):
+            try:
+                page_count = int(f.get("filecount") or 0) or None
+            except (TypeError, ValueError):
+                pass
+    return {
+        "identifier": identifier,
+        "title": clean_archive_title(meta.get("title") or "", identifier),
+        "creator": str(meta.get("creator") or ""),
+        "language_hint": _ARCHIVE_LANG.get(lang_raw, ""),
+        "ocr_detected_lang": lang_raw,
+        "ocr_detected_script": meta.get("ocr_detected_script") or [],
+        "page_count": page_count,
+        "full_text_file": (full_text or {}).get("name", ""),
+        "full_text_size": int((full_text or {}).get("size") or 0) or None,
+        "full_text_url": (
+            "https://archive.org/download/"
+            f"{urllib.parse.quote(identifier)}/"
+            f"{urllib.parse.quote(full_text['name'])}"
+            if full_text else ""),
+    }
+
+
 def _assert_public_url(url: str) -> None:
     assert_public_url(url)
 
@@ -292,10 +344,11 @@ def resolve_pdf_url(url: str, opener=None) -> dict:
             "https://archive.org/download/"
             f"{urllib.parse.quote(identifier)}/{urllib.parse.quote(filename)}"
         )
-        title = (metadata.get("metadata") or {}).get("title") or identifier
+        hints = archive_hints(metadata, identifier)
         return {"download_url": download_url, "filename": _safe_filename(filename),
-                "title": str(title), "page_hint": page_hint,
-                "size": int(chosen.get("size") or 0) or None}
+                "title": hints["title"], "page_hint": page_hint,
+                "size": int(chosen.get("size") or 0) or None,
+                "archive": hints}
     filename = _safe_filename(Path(urllib.parse.urlparse(url).path).name or "book.pdf")
     return {"download_url": url, "filename": filename,
             "title": Path(filename).stem, "page_hint": page_hint, "size": None}
@@ -643,6 +696,7 @@ def _default_web_options() -> dict:
         "ocr": cfg.ocr,
         "force_ocr": cfg.force_ocr,
         "ocr_langs": None,  # blank = automatic for the source language
+        "archive_ocr_mode": cfg.archive_ocr_mode,
         "ocr_correction": cfg.ocr_correction,
         "preprocess": cfg.preprocess,
         "split_spreads": cfg.split_spreads,
@@ -810,6 +864,9 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "ocr": _bool_from(merged["ocr"], "OCR"),
         "force_ocr": _bool_from(merged["force_ocr"], "Force OCR"),
         "ocr_langs": _text_from(merged["ocr_langs"], "OCR languages", 100),
+        "archive_ocr_mode": _choice_from(
+            merged.get("archive_ocr_mode") or "auto", "Archive OCR",
+            {"auto", "prefer", "off"}),
         "ocr_correction": _bool_from(
             merged["ocr_correction"], "OCR correction"),
         "preprocess": _bool_from(merged["preprocess"], "Scan preprocessing"),
@@ -933,6 +990,7 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         scanned_rename_by_title=options["scanned_rename_by_title"],
         scanned_bookmarks=options["scanned_bookmarks"],
         ocr_langs=options["ocr_langs"],
+        archive_ocr_mode=options["archive_ocr_mode"],
         dpi=options["dpi"], workers=options["workers"],
         image_frequency=options["image_frequency"],
         image_every=options["image_every"],
@@ -1014,6 +1072,9 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
+        archive_ocr_mode=options["archive_ocr_mode"],
+        archive_text_url=(job.get("archive_hints") or {}).get("full_text_url") or None,
+        archive_identifier=(job.get("archive_hints") or {}).get("identifier") or None,
         ocr_correction=options["ocr_correction"],
         preprocess=options["preprocess"],
         split_spreads=options["split_spreads"],
@@ -1054,6 +1115,15 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         website_crawl=options["website_crawl"],
         website_max_chapters=options["website_max_chapters"],
         include_glossary=options["include_glossary"],
+        # Telemetry DB lives in web-data (job_dir = web-data/jobs/<id>)
+        # so token history survives zip updates preserving web-data.
+        telemetry_db_path=job_dir.parent.parent / "telemetry.db",
+        job_id=job.get("id") or "",
+        job_title=job.get("title") or "",
+        source_type=job.get("source_type") or "",
+        operation=job.get("operation") or "process",
+        processing_preset=str(
+            (job.get("options") or {}).get("processing_preset") or ""),
     )
 
 
@@ -1072,6 +1142,9 @@ class JobManager:
         self._stop_events: dict[str, threading.Event] = {}
         self._subscribers: dict[str, list[queue.Queue]] = {}
         self.job_queue = JobQueue(self.data_dir)
+        # Local SQLite token telemetry (web-data/telemetry.db):
+        # authoritative per-book token totals across the library.
+        self.telemetry = TelemetryDB(self.data_dir / "telemetry.db")
         self._queue_worker: threading.Thread | None = None
         self._queue_worker_lock = threading.Lock()
         # Job this process is actually running right now (set by the
@@ -1088,6 +1161,7 @@ class JobManager:
         self._pending_reruns: set[str] = set()
         self._audio_stop: dict[str, threading.Event] = {}
         self._load_existing()
+        self._sync_telemetry_books()
         # Restart survival + stale-running recovery: queued jobs stay
         # queued and resume in order; a running entry from a dead
         # process is re-queued (Resume was requested) or removed
@@ -1101,6 +1175,115 @@ class JobManager:
         if not re.fullmatch(r"[a-f0-9]{12}", job_id or ""):
             raise KeyError(job_id)
         return self.jobs_dir / job_id
+
+    # -- token telemetry ---------------------------------------------------
+    def _job_telemetry_meta(self, job: dict) -> dict:
+        options = job.get("options") or {}
+        return {
+            "title": job.get("title") or "",
+            "source_type": job.get("source_type") or "",
+            "source_language": options.get("source_language") or "",
+            "conversion_mode": options.get("conversion_mode") or "book",
+            "status": job.get("status") or "",
+            "created_at": str(job.get("created_at") or ""),
+        }
+
+    def _sync_telemetry_books(self) -> None:
+        """Register existing jobs in the telemetry DB; import any
+        previous build's token_usage.json aggregate exactly once."""
+        try:
+            for job in list(self.jobs.values()):
+                meta = self._job_telemetry_meta(job)
+                checkpoint = self._checkpoint_dir(job)
+                if (checkpoint / "token_usage.json").exists():
+                    self.telemetry.import_token_usage_json(
+                        job["id"], checkpoint, build=APP_BUILD,
+                        title=meta["title"],
+                        source_type=meta["source_type"],
+                        source_language=meta["source_language"],
+                        conversion_mode=meta["conversion_mode"])
+                self.telemetry.upsert_book(
+                    job["id"], checkpoint_dir=str(checkpoint), **meta)
+        except Exception:
+            pass  # accounting must never break the Web UI
+
+    def _token_usage(self, job: dict) -> dict:
+        """DB-authoritative per-book token snapshot (JSON fallback)."""
+        checkpoint = self._checkpoint_dir(job)
+        try:
+            snap = self.telemetry.book_snapshot(job["id"])
+            json_snap = read_token_usage(checkpoint)
+            json_total = sum(
+                (json_snap.get(cat) or {}).get("total_tokens") or 0
+                for cat in ("translation", "chat"))
+            db_total = 0
+            if snap and snap.get("recorded"):
+                db_total = sum(
+                    (snap.get(cat) or {}).get("total_tokens") or 0
+                    for cat in ("translation", "chat"))
+            if json_snap.get("recorded") and json_total > db_total:
+                # JSON cache ahead of DB (upgrade import, or a DB write
+                # failed earlier): import/reconcile the delta once.
+                meta = self._job_telemetry_meta(job)
+                self.telemetry.import_token_usage_json(
+                    job["id"], checkpoint, build=APP_BUILD,
+                    title=meta["title"], source_type=meta["source_type"],
+                    source_language=meta["source_language"],
+                    conversion_mode=meta["conversion_mode"])
+                snap = self.telemetry.book_snapshot(job["id"])
+            if snap is not None and snap.get("recorded"):
+                return snap
+            return json_snap
+        except Exception:
+            return read_token_usage(checkpoint)
+
+    def telemetry_summary(self) -> dict:
+        try:
+            return self.telemetry.summary()
+        except Exception as exc:
+            return {"available": False, "error": str(exc)}
+
+    def telemetry_viewer(self, params: dict | None = None) -> dict:
+        """Filtered Telemetry Viewer payload (read-only aggregates)."""
+        self._sync_telemetry_books()
+        payload = self.telemetry.viewer(params or {})
+        for section in payload.get("book_sections") or []:
+            job = self.jobs.get(section.get("job_id") or "")
+            if not job:
+                continue
+            cover = self._checkpoint_dir(job) / "images" / "cover.png"
+            if cover.is_file():
+                section["cover_url"] = (
+                    f"/api/jobs/{job['id']}/telemetry-cover")
+            elif ((job.get("options") or {}).get("conversion_mode")
+                    == "telugu-text"
+                    and (self.job_dir(job["id"]) / "input.pdf").is_file()):
+                section["cover_url"] = (
+                    f"/api/jobs/{job['id']}/scanned-thumbnail")
+        return payload
+
+    def telemetry_cover(self, job) -> bytes:
+        """Small cached JPEG of a book cover for Telemetry cards."""
+        cover = self._checkpoint_dir(job) / "images" / "cover.png"
+        if not cover.is_file():
+            raise ValueError("Cover not available")
+        cache = self.job_dir(job["id"]) / "telemetry-cover-thumb.jpg"
+        if (cache.is_file()
+                and cache.stat().st_mtime >= cover.stat().st_mtime):
+            return cache.read_bytes()
+        import io
+        from PIL import Image
+        with Image.open(cover) as image:
+            image = image.convert("RGB")
+            image.thumbnail((240, 360))
+            buf = io.BytesIO()
+            image.save(buf, format="JPEG", quality=76)
+        data = buf.getvalue()
+        try:
+            cache.write_bytes(data)
+        except OSError:
+            pass
+        return data
 
     def _load_existing(self) -> None:
         for path in sorted(self.jobs_dir.glob("*/job.json")):
@@ -1254,7 +1437,7 @@ class JobManager:
             and (self.job_dir(job["id"]) / "input.pdf").is_file()
             else "")
         try:
-            out["token_usage"] = read_token_usage(self._checkpoint_dir(job))
+            out["token_usage"] = self._token_usage(job)
         except Exception:
             out["token_usage"] = read_token_usage(
                 self.job_dir(job["id"]) / "output")
@@ -1528,6 +1711,14 @@ class JobManager:
         self.jobs[job_id] = job
         self.job_dir(job_id).mkdir(parents=True, exist_ok=True)
         self._save(job)
+        try:
+            # Dimension row only: recorded stays False until the first
+            # tracked run, so a brand-new book shows Not recorded.
+            self.telemetry.upsert_book(
+                job_id, recorded=False, history_complete=False,
+                **self._job_telemetry_meta(job))
+        except Exception:
+            pass
         return job
 
 
@@ -3659,6 +3850,32 @@ class JobManager:
                     job["status"] = "downloading"
                     resolved = resolve_pdf_url(job["source_url"])
                     job["resolved_url"] = resolved["download_url"]
+                    hints = resolved.get("archive") or {}
+                    if hints:
+                        job["archive_hints"] = hints
+                        if not job["options"].get("title") and hints.get("title"):
+                            job["title"] = hints["title"]
+                            job["options"]["title"] = hints["title"]
+                        if not job["options"].get("source_note"):
+                            job["options"]["source_note"] = (
+                                f"Source: archive.org item "
+                                f"{hints.get('identifier')}"
+                                + (f" ({hints['creator']})"
+                                   if hints.get("creator") else "")
+                                + ". OCR: local OCR cross-checked with "
+                                  "Archive.org OCR text per page "
+                                  "(cleaner text used; see log/report).")
+                        self.emit(
+                            job, "progress",
+                            f"Archive.org: {hints.get('title')!r}, "
+                            f"{hints.get('page_count') or '?'} leaves, "
+                            f"detected language "
+                            f"{hints.get('language_hint') or 'unknown'}"
+                            + ("; Archive OCR cross-check "
+                               f"{job['options'].get('archive_ocr_mode','auto')} "
+                               "(cleaner page text wins, logged per page)"
+                               if hints.get("full_text_url") else ""),
+                            stage="download", progress=1)
                     if not job["options"].get("pages") and resolved.get("page_hint"):
                         start = resolved["page_hint"]
                         job["options"]["pages"] = f"{start}-{start + 4}"
@@ -3762,22 +3979,52 @@ class JobManager:
                 options["llm_backend"], options["model"],
                 options["llm_url"], timeout=options["llm_timeout"],
                 retries=options["llm_retries"], think=False)
-        tracker = TokenUsageTracker(self._checkpoint_dir(job),
-                                    build=APP_BUILD)
+        meta = self._job_telemetry_meta(job)
+        tracker = TokenUsageTracker(
+            self._checkpoint_dir(job), build=APP_BUILD,
+            telemetry_db=self.telemetry, job_id=job["id"],
+            title=meta["title"], source_type=meta["source_type"],
+            source_language=meta["source_language"],
+            conversion_mode=meta["conversion_mode"], status="done")
+        run_id = ""
+        try:
+            run_id = self.telemetry.start_run(
+                job["id"], build=APP_BUILD, operation="chat",
+                main_model=options.get("model") or "",
+                backend=options.get("llm_backend") or "", workers=1)
+            tracker.run_id = run_id
+        except Exception:
+            pass
         try:
             llm.usage_tracker = tracker
             llm.usage_category = "chat"
             llm.usage_stage = "chat"
+            if hasattr(llm, "set_usage_context"):
+                llm.set_usage_context("chat", job["id"])
         except Exception:
             pass
-        result = answer_question(job, self.job_dir(job["id"]), question, llm)
+        try:
+            result = answer_question(
+                job, self.job_dir(job["id"]), question, llm)
+        except Exception:
+            try:
+                self.telemetry.finish_run(run_id, "failed")
+            except Exception:
+                pass
+            raise
+        try:
+            self.telemetry.finish_run(run_id, "done")
+        except Exception:
+            pass
         if not isinstance(llm, LocalLLM):
             # Injected/test clients do not self-record; real LocalLLM
             # already recorded in _record_stats, so never double-count.
             timing0 = result.get("timing") or {}
             tracker.record("chat", "chat", options.get("model") or "",
                            int(timing0.get("prompt_tokens") or 0),
-                           int(timing0.get("output_tokens") or 0))
+                           int(timing0.get("output_tokens") or 0),
+                           backend=options.get("llm_backend") or "",
+                           unit_type="chat", unit_ref=job["id"])
         job.setdefault("chat", []).extend([
             {"role": "user", "content": question, "time": _now()},
             {"role": "assistant", "content": result["answer"],
@@ -4684,6 +4931,19 @@ class WebApp:
                                 self.send_header("Cache-Control", "private, max-age=86400")
                                 self.send_header("Content-Length", str(len(body)))
                                 self.end_headers(); self.wfile.write(body)
+                    elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/telemetry-cover", path):
+                        job = self.job_or_404(match.group(1))
+                        if job:
+                            try:
+                                body = manager.telemetry_cover(job)
+                            except Exception:
+                                self.send_json({"error": "Cover not available"}, 404)
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Type", "image/jpeg")
+                                self.send_header("Cache-Control", "private, max-age=86400")
+                                self.send_header("Content-Length", str(len(body)))
+                                self.end_headers(); self.wfile.write(body)
                     elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{12})/scanned-page", path):
                         job = self.job_or_404(match.group(1))
                         if job:
@@ -4734,6 +4994,67 @@ class WebApp:
                             manager.data_dir), "analytics")
                         payload.setdefault("build", APP_BUILD)
                         self.send_json(payload)
+                    elif path in {"/api/telemetry",
+                                  "/api/telemetry/viewer",
+                                  "/api/telemetry/calls",
+                                  "/api/telemetry/books",
+                                  "/api/telemetry/runs"}:
+                        # Viewer aggregates are read-only: view-only
+                        # family access may see them; export below
+                        # stays editor/admin only.
+                        query = {k: v[0] for k, v in
+                                 urllib.parse.parse_qs(
+                                     parsed.query).items()}
+                        try:
+                            viewer = manager.telemetry_viewer(query)
+                        except ValueError as exc:
+                            self.send_json({"error": str(exc)}, 400)
+                            return
+                        if path == "/api/telemetry/calls":
+                            payload = {"calls": viewer["calls"],
+                                       "filters": viewer["filters"]}
+                        elif path == "/api/telemetry/books":
+                            payload = {"by_book": viewer["by_book"],
+                                       "book_sections": viewer.get(
+                                           "book_sections", []),
+                                       "facets": viewer["facets"],
+                                       "filters": viewer["filters"]}
+                        elif path == "/api/telemetry/runs":
+                            payload = {"runs": viewer["runs"],
+                                       "filters": viewer["filters"]}
+                        elif path == "/api/telemetry/viewer" or query:
+                            payload = {"telemetry": viewer,
+                                       "viewer": viewer}
+                        else:
+                            payload = {
+                                "telemetry": manager.telemetry_summary()}
+                        payload.update({"build": APP_BUILD,
+                                        "role": self.role})
+                        self.send_json(payload)
+                    elif path in {"/api/telemetry/export.csv",
+                                  "/api/telemetry/export.json"}:
+                        # Export contains every book title + usage row:
+                        # editor/admin only, like backup download.
+                        if not self.require_editor("settings"):
+                            return
+                        query = {k: v[0] for k, v in
+                                 urllib.parse.parse_qs(
+                                     parsed.query).items()}
+                        try:
+                            if path.endswith(".csv"):
+                                body = manager.telemetry.export_csv(
+                                    params=query or None)
+                                self.send_bytes(
+                                    body, "token-telemetry.csv",
+                                    "text/csv")
+                            else:
+                                body = manager.telemetry.export_json(
+                                    params=query or None)
+                                self.send_bytes(
+                                    body, "token-telemetry.json",
+                                    "application/json")
+                        except ValueError as exc:
+                            self.send_json({"error": str(exc)}, 400)
                     elif path == "/api/storage":
                         self.send_json(_enh_payload(_enh_call(
                             "storage_report", manager.data_dir,
@@ -4749,6 +5070,10 @@ class WebApp:
                         # contains every book/checkpoint on the Mac.
                         if not self.require_editor("settings"):
                             return
+                        try:
+                            manager.telemetry.checkpoint()
+                        except Exception:
+                            pass
                         body = _zip_bytes(_enh_call(
                             "create_backup_zip", manager.data_dir))
                         self.send_bytes(
@@ -5200,6 +5525,46 @@ class WebApp:
                             units, model=payload.get("model"),
                             workers=_workers_from(payload.get("workers", 4)))
                         self.send_json({"precheck": analysis})
+                    elif path == "/api/precheck/pdf-url":
+                        if not self.require_role("create"):
+                            return
+                        payload = json.loads(self.read_body() or b"{}")
+                        url = str(payload.get("url") or "").strip()
+                        if not url:
+                            raise ValueError("Paste a PDF / archive.org link first")
+                        resolved = resolve_pdf_url(url)
+                        hints = resolved.get("archive") or {}
+                        warnings = []
+                        if hints.get("language_hint") == "hindi":
+                            warnings.append(
+                                "Archive detected Hindi: choose Source "
+                                "language Hindi (Hindi instructions + "
+                                "Sanskrit mantras), OCR languages blank "
+                                "(auto cross-checks hin vs san+hin), "
+                                "Archive OCR Auto, Split spreads Auto "
+                                "(Never for landscape single pages), "
+                                "DPI 400 for small pocket books, Sample first.")
+                        if hints.get("full_text_url"):
+                            warnings.append(
+                                "Archive full OCR text exists: Advanced "
+                                "-> Archive OCR Auto uses it per page only "
+                                "when clearly cleaner than local OCR "
+                                "(Prefer = use when usable, Off = local "
+                                "only). Watermarks are stripped; Om "
+                                "misreads are repaired only in mantra "
+                                "context, doubtful mantras stay marked.")
+                        analysis = {
+                            "ok": True, "title": resolved.get("title"),
+                            "page_count": hints.get("page_count"),
+                            "estimated_units": None,
+                            "archive": hints, "warnings": warnings,
+                            "sample_recommendation": {
+                                "page_spec": "Sample (first 5 pages)",
+                                "reason": "Check OCR quality before full book"},
+                            "time_estimate": {"minutes_low": None,
+                                              "minutes_high": None},
+                        }
+                        self.send_json({"precheck": analysis})
                     elif path == "/api/precheck/pdf":
                         if not self.require_role("create"):
                             return
@@ -5570,6 +5935,10 @@ class WebApp:
                     elif path == "/api/backup":
                         if not self.require_editor("settings"):
                             return
+                        try:
+                            manager.telemetry.checkpoint()
+                        except Exception:
+                            pass
                         body = _zip_bytes(_enh_call(
                             "create_backup_zip", manager.data_dir))
                         self.send_bytes(body, "telugu-book-backup.zip",
@@ -6571,6 +6940,56 @@ main{padding:18px 13px 104px}.topbar{padding:11px 14px}.card{padding:18px;border
 .bulkbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px;padding:12px;border:1px dashed var(--line2);border-radius:14px}
 .settings-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
 .settings-tabs button[aria-selected="true"]{background:linear-gradient(135deg,var(--blue),var(--violet));color:#fff}
+
+/* ---------- telemetry viewer ---------- */
+.tel-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:12px;align-items:end}
+.tel-filters label{margin:0}.tel-actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin-top:14px}
+.tel-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:13px;margin:16px 0}
+.tel-card{background:linear-gradient(180deg,#fff,#f7f9ff);border:1.5px solid var(--line);border-radius:16px;padding:15px;box-shadow:var(--shadow);min-width:0}
+.tel-card small{display:block;color:var(--muted);font-weight:750;text-transform:uppercase;letter-spacing:.05em;font-size:11px}
+.tel-card b{display:block;color:var(--navy);font-size:25px;line-height:1.15;margin:5px 0;overflow-wrap:anywhere}
+.tel-card span{color:var(--muted);font-size:13px;line-height:1.45}
+.tel-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:16px}
+.tel-tablewrap{overflow:auto;max-width:100%;border:1px solid var(--line);border-radius:13px}
+.tel-table{border-collapse:collapse;width:100%;min-width:680px;font-size:13.5px}
+.tel-table th,.tel-table td{border-bottom:1px solid var(--line);padding:9px 10px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.tel-table th{background:#f4f7ff;color:var(--navy);position:sticky;top:0;z-index:1}
+.tel-table td.num,.tel-table th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tel-link{background:none;border:0;box-shadow:none;color:var(--blue);padding:0;font:inherit;font-weight:750;text-align:left;cursor:pointer}
+.tel-link:hover{text-decoration:underline;filter:none;transform:none}
+.tel-chart{width:100%;height:auto;display:block}.tel-bar{cursor:pointer}.tel-bar:hover{opacity:.78}
+.tel-hbars{display:grid;gap:9px}.tel-hbar{display:grid;grid-template-columns:minmax(110px,34%) 1fr auto;gap:10px;align-items:center;width:100%;background:none;border:0;box-shadow:none;color:inherit;padding:3px 0;text-align:left;cursor:pointer}
+.tel-hbar:hover{filter:none;transform:none}.tel-hbar .track{height:15px;background:#e6ebf7;border-radius:99px;overflow:hidden;display:flex}
+.tel-hbar .prompt{background:var(--blue)}.tel-hbar .output{background:var(--gold)}
+.tel-legend{display:flex;gap:16px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin:8px 0}
+.tel-legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.tel-pager{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+body.dark .tel-card{background:var(--card)}body.dark .tel-table th{background:#121a3d}
+/* Telemetry: separate side-menu page, one visual section per book */
+.tel-book-toolbar{display:grid;grid-template-columns:minmax(220px,1fr) minmax(180px,260px) auto;gap:12px;align-items:end;margin:16px 0 6px}
+.tel-book-toolbar label{margin:0}.tel-book-count{color:var(--muted);font-weight:700;padding-bottom:12px;white-space:nowrap}
+.tel-book-sections{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(430px,100%),1fr));gap:16px;margin:12px 0 18px;align-items:start}
+.tel-book-section{border:1.5px solid var(--line);border-radius:19px;padding:17px;background:linear-gradient(180deg,var(--card),#f8faff);box-shadow:var(--shadow);min-width:0;overflow:hidden}
+body.dark .tel-book-section{background:var(--card)}
+.tel-book-head{display:grid;grid-template-columns:76px minmax(0,1fr);gap:15px;align-items:start}
+.tel-book-cover{width:76px;height:108px;border-radius:10px;overflow:hidden;background:linear-gradient(150deg,#16265c,#3157d5 62%,#7a5c08);color:var(--gold2);display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:900;box-shadow:inset 4px 0 0 rgba(236,210,122,.8),0 8px 18px -10px rgba(16,29,77,.7)}
+.tel-book-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.tel-book-title{font-size:19px;line-height:1.3;color:var(--navy);font-weight:850;overflow-wrap:anywhere}
+.tel-book-meta{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0}.tel-chip{display:inline-flex;align-items:center;border:1px solid var(--line);background:#eef3ff;color:#2446b8;border-radius:99px;padding:2px 9px;font-size:12px;font-weight:700;max-width:100%;overflow-wrap:anywhere}
+body.dark .tel-chip{background:#26397e;color:#dbe4ff}.tel-chip.warn{background:#fff3cd;color:#664d03;border-color:#ffecb5}.tel-chip.chat{background:#eef7ee;color:#27632a}
+.tel-book-total{font-size:34px;line-height:1.05;font-weight:900;color:var(--navy);letter-spacing:-.02em}.tel-book-total small{display:block;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:3px}
+.tel-share{height:8px;background:#e6ebf7;border-radius:99px;overflow:hidden;margin:12px 0 5px}.tel-share i{display:block;height:100%;background:linear-gradient(90deg,var(--blue),var(--gold));border-radius:99px}
+.tel-po-bar{display:flex;height:18px;border-radius:99px;overflow:hidden;background:#e6ebf7;margin:12px 0 7px}.tel-po-bar .prompt{background:var(--blue)}.tel-po-bar .output{background:var(--gold)}
+.tel-po-labels{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:13px;flex-wrap:wrap}
+.tel-book-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:14px 0}.tel-book-stats div{background:rgba(49,87,213,.06);border:1px solid var(--line);border-radius:12px;padding:9px;min-width:0}.tel-book-stats small{display:block;color:var(--muted);font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:.04em}.tel-book-stats b{display:block;color:var(--navy);font-size:16px;overflow-wrap:anywhere}
+.tel-mini-title{font-size:12px;font-weight:850;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:13px 0 7px}
+.tel-stage-bars{display:grid;gap:7px}.tel-stage-row{display:grid;grid-template-columns:minmax(92px,32%) 1fr auto;gap:9px;align-items:center;font-size:13px}.tel-stage-row .track{height:11px;background:#e6ebf7;border-radius:99px;overflow:hidden;display:flex}.tel-stage-row .prompt{background:var(--blue)}.tel-stage-row .output{background:var(--gold)}
+.tel-model-chips{display:flex;flex-wrap:wrap;gap:6px}.tel-spark{display:flex;align-items:end;gap:3px;height:52px;padding-top:6px;border-bottom:1px solid var(--line)}.tel-spark i{flex:1;min-width:3px;background:linear-gradient(180deg,var(--gold),var(--blue));border-radius:4px 4px 0 0;display:block}
+.tel-book-expand{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}.tel-book-expand>summary{cursor:pointer;font-weight:800;color:var(--blue)}.tel-detail-list{display:grid;gap:7px;margin:10px 0;font-size:13px}.tel-detail-list div{border-bottom:1px solid var(--line);padding-bottom:7px;overflow-wrap:anywhere}
+.tel-advanced{margin:14px 0}.tel-advanced>summary,.tel-detail-tables>summary{cursor:pointer;font-weight:850;color:var(--navy);padding:6px 0}
+@media(max-width:700px){.tel-book-toolbar{grid-template-columns:1fr}.tel-book-count{padding:0}.tel-book-sections{grid-template-columns:1fr}.tel-book-head{grid-template-columns:62px minmax(0,1fr);gap:12px}.tel-book-cover{width:62px;height:90px}.tel-book-total{font-size:28px}.tel-book-stats{grid-template-columns:1fr 1fr}.tel-stage-row{grid-template-columns:1fr;gap:3px}}
+
+@media(max-width:700px){.tel-filters{grid-template-columns:1fr 1fr}.tel-card b{font-size:21px}.tel-hbar{grid-template-columns:1fr;gap:4px}}
 .kv{display:flex;justify-content:space-between;gap:14px;padding:7px 0;border-bottom:1px solid var(--line)}
 .kv b{text-align:right;overflow-wrap:anywhere}
 .modal-backdrop{position:fixed;inset:0;background:rgba(10,18,48,.55);z-index:80;display:grid;place-items:center;padding:18px}
@@ -6599,6 +7018,8 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="navitem active" data-nav="dashboard"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span><span class="navlabel">Home</span></button>
   <button type="button" class="navitem" data-nav="jobs"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4a2 2 0 0 0-2-2H6.5A2.5 2.5 0 0 0 4 4.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span><span class="navlabel">My Books</span></button>
   <button type="button" class="navitem" data-nav="log"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span class="navlabel">Progress</span></button>
+  <div class="navgroup">Telemetry</div>
+  <button type="button" class="navitem" data-nav="telemetry"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></span><span class="navlabel">Telemetry</span></button>
   <div class="navgroup">Create</div>
   <button type="button" class="navitem" data-nav="new"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg></span><span class="navlabel">Telugu Book</span></button>
   <button type="button" class="navitem" data-nav="scanned"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><span class="navlabel">Text PDF only</span></button>
@@ -7103,6 +7524,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Split two-page spreads</label><select id="SplitSpreads" data-scope="new" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="Dpi" data-scope="new" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
   <label>OCR languages (blank = automatic)</label><input id="OcrLangs" data-scope="new" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
+  <p class="helptext">Hindi instructions + Sanskrit mantras: leave blank — each page cross-checks hin vs san+hin and keeps the cleaner OCR. Type san+hin only to force it.</p><label>Archive.org OCR text</label><select data-scope="new" data-option="archive_ocr_mode"><option value="auto" selected>Auto — use per page only if cleaner than local OCR</option><option value="prefer">Prefer Archive OCR when usable</option><option value="off">Off — local OCR only</option></select>
   <label class="check"><input id="OcrOnly" data-scope="new" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="SummaryMinWords" data-scope="new" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -7313,6 +7735,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Split two-page spreads</label><select id="moreSplitSpreads" data-scope="more" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="moreDpi" data-scope="more" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
   <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
+  <p class="helptext">Hindi instructions + Sanskrit mantras: leave blank — each page cross-checks hin vs san+hin and keeps the cleaner OCR. Type san+hin only to force it.</p><label>Archive.org OCR text</label><select data-scope="more" data-option="archive_ocr_mode"><option value="auto" selected>Auto — use per page only if cleaner than local OCR</option><option value="prefer">Prefer Archive OCR when usable</option><option value="off">Off — local OCR only</option></select>
   <label class="check"><input id="moreOcrOnly" data-scope="more" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="moreSummaryMinWords" data-scope="more" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -7394,6 +7817,61 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <button class="secondary" id="stopImages2" disabled>Stop image regeneration</button></div>
  <h3>Existing images</h3><div id="imageList" class="muted">Select a processed job to list its cover/scene images.</div></div>
 </section>
+
+<section class="view" id="view-telemetry" data-view="telemetry" hidden>
+ <div class="card">
+  <h2>Telemetry — tokens by book</h2>
+  <p class="muted">A separate page for token consumption from <b>web-data/telemetry.db</b>. Each book below is its own section with its translation tokens. No prompt or response text is stored; chat is separate.</p>
+  <div id="telStatusLine" class="muted" aria-live="polite">Loading telemetry…</div>
+  <div id="telCards" class="tel-cards"></div>
+  <div id="telBookDetail"></div>
+  <div class="tel-book-toolbar" role="search" aria-label="Find a book section">
+   <label>Search books<input id="telBookSearch" type="search" placeholder="Search book title, status, source…"></label>
+   <label>Sort book sections<select id="telBookSort"><option value="tokens" selected>Most translation tokens</option><option value="recent">Recently used</option><option value="name">Book name</option></select></label>
+   <div class="tel-book-count" id="telBookCount"></div>
+  </div>
+  <div id="telBookSections" class="tel-book-sections" aria-label="Token consumption by book"></div>
+  <details class="compact tel-advanced" id="telAdvancedFilters">
+   <summary>Filters, refresh &amp; export</summary>
+   <div class="tel-filters" aria-label="Telemetry filters" style="margin-top:14px">
+    <label>Date range<select id="telRange"><option value="all" selected>All time</option><option value="today">Today</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="custom">Custom dates</option></select></label>
+    <label id="telFromWrap" hidden>From<input id="telFrom" type="date"></label>
+    <label id="telToWrap" hidden>To<input id="telTo" type="date"></label>
+    <label>Book<select id="telBook"><option value="">All books</option></select></label>
+    <label>Model<select id="telModel"><option value="">All models</option></select></label>
+    <label>Stage<select id="telStage"><option value="">All stages</option></select></label>
+    <label>Category<select id="telCategory"><option value="translation" selected>Translation</option><option value="chat">Chat</option><option value="all">Translation + chat</option></select></label>
+    <label>Status<select id="telStatus"><option value="">All statuses</option></select></label>
+    <label>Search book / unit<input id="telSearch" type="search" placeholder="Book, verse 1.5, page…"></label>
+    <label>Recent calls sort<select id="telSort"><option value="ts">Newest first</option><option value="total_tokens">Most total tokens</option><option value="prompt_tokens">Most prompt tokens</option><option value="output_tokens">Most output tokens</option><option value="duration_seconds">Longest duration</option></select></label>
+    <label>Calls per page<select id="telPageSize"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
+   </div>
+   <div class="tel-actions">
+    <button type="button" id="telRefresh">Refresh</button>
+    <button type="button" class="secondary" id="telClear">Clear filters</button>
+    <label class="check" style="margin:0"><input type="checkbox" id="telAutoRefresh" checked> Auto-refresh every 10s while a job runs</label>
+    <span data-editor-only><a class="btn" id="telExportCsv" href="/api/telemetry/export.csv">Export filtered CSV</a>
+    <a class="btn" id="telExportJson" href="/api/telemetry/export.json">Export filtered JSON</a></span>
+    <span class="muted" data-viewer-only hidden>View-only access can see aggregates; export is editor/admin only.</span>
+   </div>
+  </details>
+ </div>
+ <details class="compact tel-detail-tables" id="telDetailTables">
+  <summary>Library charts &amp; detailed tables</summary>
+  <div class="tel-grid" style="margin-top:14px">
+   <div class="card"><h2>Daily tokens</h2><div class="tel-legend"><span><i style="background:var(--blue)"></i>Prompt</span><span><i style="background:var(--gold)"></i>Output</span></div><div id="telDailyChart"></div></div>
+   <div class="card"><h2>By model</h2><div id="telModelChart"></div></div>
+   <div class="card"><h2>By stage</h2><div id="telStageChart"></div></div>
+   <div class="card"><h2>Database</h2><div id="telDbInfo" class="muted"></div></div>
+  </div>
+  <div class="card"><h2>By book</h2><div id="telBooksTable"></div></div>
+  <div class="card"><h2>By model &amp; stage</h2><div class="tel-grid"><div id="telModelsTable"></div><div id="telStagesTable"></div></div></div>
+  <div class="card"><h2>Runs</h2><div id="telRunsTable"></div></div>
+  <div class="card"><h2>Recent LLM calls</h2><div id="telCallsTable"></div>
+   <div class="tel-pager"><button type="button" class="secondary" id="telPrev">← Previous</button><span id="telPageInfo" class="muted"></span><button type="button" class="secondary" id="telNext">Next →</button></div>
+  </div>
+ </details>
+</section>
 <section class="view" id="view-settings" data-view="settings" hidden>
  <div class="card"><h2>Telugu Book build</h2>
   <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
@@ -7402,6 +7880,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="secondary" data-settings-tab="backup" aria-selected="false">Backup &amp; Restore</button>
   <button type="button" class="secondary" data-settings-tab="storage" aria-selected="false">Storage cleanup</button>
   <button type="button" class="secondary" data-settings-tab="models" aria-selected="false">Model manager</button>
+  <button type="button" class="secondary" data-settings-tab="telemetry" aria-selected="false">Token telemetry</button>
   <button type="button" class="secondary" data-settings-tab="presets" aria-selected="false">Presets &amp; templates</button>
   <button type="button" class="secondary" data-settings-tab="appearance" aria-selected="false">Appearance &amp; notifications</button>
   <button type="button" class="secondary" data-settings-tab="version" aria-selected="false">Version &amp; updates</button>
@@ -7438,6 +7917,15 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <p><button type="button" class="secondary" id="testModel">Test model</button></p>
    <div id="modelTestResult" class="muted" aria-live="polite"></div>
   </div>
+ </div>
+ <div class="card" data-settings-panel="telemetry" hidden><h2>Token telemetry</h2>
+  <p class="muted">Actual local-LLM tokens stored in the local telemetry DB (<b>web-data/telemetry.db</b>). No prompt or response text is stored. Per-book totals also show on My Books cards and Progress; chat tokens are separate.</p>
+  <div id="telemetrySummary" class="muted" aria-live="polite">Loading token telemetry…</div>
+  <p><button type="button" onclick="showView('telemetry')">Open Telemetry Viewer</button></p>
+  <p data-editor-only><a class="btn" href="/api/telemetry/export.csv">Export CSV</a>
+  <a class="btn" href="/api/telemetry/export.json">Export JSON</a>
+  <button type="button" class="secondary" id="refreshTelemetry">Refresh</button></p>
+  <p class="muted" data-viewer-only hidden>View-only access can see totals but cannot export telemetry. Ask for the editor code on the Mac.</p>
  </div>
  <div class="card" data-settings-panel="presets" hidden><h2>Presets &amp; templates</h2>
   <p class="muted">Save the current New Book or Scanned PDF settings as a named preset and re-apply them later. Your last-used settings are also remembered on this device automatically.</p>
@@ -7565,16 +8053,16 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 <div id="toast" role="status" aria-live="polite"></div>
 <script>
 const $=id=>document.getElementById(id);
-const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','downloads','settings','help'];
-const VIEW_TITLES={dashboard:'Home',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Telugu Book',scanned:'Text PDF only',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
-const VIEW_SUBS={dashboard:'Choose Telugu Book (slow) or Text PDF only (fast)',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Scanned PDF → searchable text PDF. Plain OCR only, no translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
+const VIEWS=['dashboard','library','productivity','studio','new','scanned','jobs','log','review','chat','telemetry','downloads','settings','help'];
+const VIEW_TITLES={dashboard:'Home',library:'Library',productivity:'Productivity',studio:'Book Studio',new:'New Telugu Book',scanned:'Text PDF only',jobs:'My Books',log:'Progress',review:'Review',chat:'Chat',telemetry:'Telemetry',downloads:'Downloads',settings:'Settings & Access',help:'Help'};
+const VIEW_SUBS={dashboard:'Choose Telugu Book (slow) or Text PDF only (fast)',library:'All books, scanned PDFs, websites and YouTube jobs — search, tags, collections, duplicates',productivity:'Read, search all books, quality queue, flashcards, inbox and overnight queue',studio:'Book creation & processing: preflight, segmentation, OCR, models, design, print',new:'Select a PDF, webpage or YouTube video, choose language and settings, then Process',scanned:'Scanned PDF → searchable text PDF. Plain OCR only, no translation.',jobs:'Your books and jobs — tap one to see what to do next',log:'What is happening now, in plain language',review:'Check and edit processed verses / paragraphs',chat:'Chat with the processed file; answers show sources',telemetry:'Each book section with its translation tokens — separate Telemetry page',downloads:'Telugu PDF, Word and source files for the selected job',settings:'Setup health, other-device access and new-book defaults',help:'Everything is done in this Web UI — no command prompt'};
 const TOOLS_VIEWS=['library','productivity','studio','downloads'];
 function showView(name){if(!VIEWS.includes(name))name='dashboard';
 document.querySelectorAll('.view').forEach(v=>v.hidden=v.dataset.view!==name);
-document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));$('bottomCreate').classList.toggle('active',name==='new'||name==='scanned');if(TOOLS_VIEWS.includes(name))setToolsOpen(true);$('toolsToggle').classList.toggle('active',TOOLS_VIEWS.includes(name));
+document.querySelectorAll('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===name));document.querySelectorAll('.bottomnav [data-go]').forEach(b=>b.classList.toggle('active',b.dataset.go===name));$('bottomCreate').classList.toggle('active',name==='new'||name==='scanned');if(TOOLS_VIEWS.includes(name))setToolsOpen(true);$('toolsToggle').classList.toggle('active',TOOLS_VIEWS.includes(name));const activeNav=document.querySelector('.menu [data-nav="'+name+'"]');if(activeNav&&activeNav.scrollIntoView)activeNav.scrollIntoView({block:'nearest'});
 $('pageTitle').textContent=VIEW_TITLES[name];$('pageSub').textContent=VIEW_SUBS[name]||'';document.body.classList.remove('nav-open');
 if(location.hash!=='#'+name)history.pushState(null,'','#'+name);
-if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
+if(name==='log'&&$('autoScroll').checked)$('log').scrollTop=$('log').scrollHeight;window.scrollTo(0,0);if(name==='library'&&window.loadLibrary)loadLibrary();if(name==='productivity'&&window.loadProductivity)loadProductivity();if(name==='studio'&&window.loadStudio)loadStudio();if(name==='telemetry'&&window.loadTelemetryViewer)loadTelemetryViewer();if(name==='settings'&&window.loadSettingsEnhancements)loadSettingsEnhancements();if(name==='dashboard'&&window.loadDashboardEnhancements)loadDashboardEnhancements()}
 document.querySelectorAll('[data-nav]').forEach(b=>b.onclick=()=>showView(b.dataset.nav));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{closeCreateSheet();showView(b.dataset.go)});
 function setToolsOpen(open){$('toolsNav').hidden=!open;$('toolsToggle').setAttribute('aria-expanded',open?'true':'false')}
@@ -7637,8 +8125,8 @@ function fmtTokens(n){return Number(n||0).toLocaleString('en-US')}
 function tokenUsageHtml(j,detail){const u=j.token_usage||{};const scanned=(j.options||{}).conversion_mode==='telugu-text';
 const label=scanned?'LLM tokens (OCR correction only)':'Translation tokens';
 if(!u.recorded){if(['queued','running','downloading'].includes(j.status))return `<div class="jobtokens"><b>${label}: 0</b> <span class="muted">— counting starts when it runs</span></div>`;
-return `<div class="jobtokens"><b>${label}: Not recorded</b> <span class="muted">— processed before token tracking; new work from this build is counted</span></div>`}
-const t=u.translation||{};let h=`<div class="jobtokens"><b>${label}: ${fmtTokens(t.total_tokens)}</b>`;
+return `<div class="jobtokens"><b>${label}: Not recorded</b> <button type="button" class="tel-link" onclick="event.stopPropagation();openTelemetryForBook('${j.id}')">View telemetry</button> <span class="muted">— processed before token tracking; new work from this build is counted</span></div>`}
+const t=u.translation||{};let h=`<div class="jobtokens"><b>${label}: ${fmtTokens(t.total_tokens)}</b> <button type="button" class="tel-link" onclick="event.stopPropagation();openTelemetryForBook('${j.id}')">View telemetry</button>`;
 if(!u.history_complete)h+=' <span class="muted">(since tracking started; earlier work not recorded)</span>';
 if(detail){h+=`<div class="muted" style="font-size:13px">Prompt ${fmtTokens(t.prompt_tokens)} · Output ${fmtTokens(t.output_tokens)} · ${fmtTokens(t.calls)} LLM calls`;
 const models=Object.entries(t.by_model||{});if(models.length)h+='<br>By model: '+models.map(([m,v])=>esc(m)+' '+fmtTokens(v.total_tokens)).join(' · ');
@@ -7683,7 +8171,7 @@ let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=nul
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',archive_ocr_mode:'auto',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -8046,7 +8534,8 @@ $('precheckBtn').onclick=async()=>{const o=options();const out=$('precheckResult
 try{let d;if(mode==='youtube'){if(!$('youtubeUrl').value.trim()){out.textContent='Paste a YouTube URL first.';return}const r=await fetch('/api/precheck/youtube',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...o,url:$('youtubeUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('websiteUrl').value.trim(),website_crawl:o.website_crawl,website_max_chapters:o.website_max_chapters,model:o.model,workers:o.workers})});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);fd.append('conversion_mode','book');const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
-else{out.textContent='Pre-check works for a PDF file, Webpage or YouTube source.';return}
+else if(mode==='url'&&$('pdfUrl').value.trim()){const r=await fetch('/api/precheck/pdf-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('pdfUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error);const a=(d.precheck||{}).archive||{};if(a.title&&!$('title').value)$('title').value=a.title;if(a.language_hint&&$('sourceLanguage').value==='sanskrit'){$('sourceLanguage').value=a.language_hint;$('sourceLanguage').dispatchEvent(new Event('change'))}}
+else{out.textContent='Pre-check works for a PDF file, PDF/archive.org link, Webpage or YouTube source.';return}
 const p=d.precheck||{};const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
 const ytInfo=p.kind==='youtube'||p.video_count?`${esc(p.title||'')} · ${esc(p.video_count)} video(s) · duration ${esc(p.duration_label||'?')} · captions: ${esc((p.caption_languages||[]).join(', ')||'none listed')} · transcription ${esc(p.transcription?p.transcription.model+' ('+p.transcription.engine+')':'')} · `:'';
 out.innerHTML=`<b>Pre-check:</b> ${ytInfo}${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||p.sample_recommendation.reason||''):''}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
@@ -8164,7 +8653,158 @@ function detectJobTransitions(list){const next={};(list||[]).forEach(j=>{next[j.
    // Selected-job completion already notifies via the live event stream.
    if(!(done&&j.id===selected)&&localStorage.getItem('teluguBookNotify')==='1'&&window.Notification&&Notification.permission==='granted')new Notification(done?'Telugu book ready':'Telugu book failed',{body:j.title})}});
  prevJobStatus=next;jobStatusSeeded=true}
-function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
+async function loadTelemetry(){const el=$('telemetrySummary');if(!el)return;try{const d=await enhJson('/api/telemetry');const t=d.telemetry||{};if(!t.available){el.textContent='Telemetry DB unavailable; per-book token totals still show from token_usage.json.';return}
+ const lib=t.library||{},today=t.today||{},tr=lib.translation||{},ch=lib.chat||{},tt=today.translation||{};
+ const rows=(list,label)=>list&&list.length?`<h3>${label}</h3>`+list.slice(0,8).map(r=>`<div class="kv"><span>${esc(r.model||r.stage||'')} · ${esc(r.category||'')}</span><b>${Number(r.total_tokens||0).toLocaleString()} tokens · ${Number(r.calls||0).toLocaleString()} calls</b></div>`).join(''):'';
+ el.innerHTML=`<div class="kv"><span>Translation tokens (all books)</span><b>${Number(tr.total_tokens||0).toLocaleString()}</b></div>`
+ +`<div class="kv"><span>Translation tokens today</span><b>${Number(tt.total_tokens||0).toLocaleString()}</b></div>`
+ +`<div class="kv"><span>Chat tokens (separate)</span><b>${Number(ch.total_tokens||0).toLocaleString()}</b></div>`
+ +`<div class="kv"><span>Books tracked</span><b>${Number(t.recorded_books||0)} of ${Number(t.books||0)}${t.partial_books?` (${t.partial_books} since tracking started)`:''}</b></div>`
+ +`<div class="kv"><span>Telemetry DB size</span><b>${fmtBytes(t.db_size_bytes||0)} · schema v${esc(t.schema_version||'')} · ${t.integrity_ok?'integrity OK':'integrity check failed'}</b></div>`
+ +rows(t.by_model,'By model')+rows(t.by_stage,'By stage');
+}catch(e){el.textContent='Token telemetry unavailable: '+e.message}}
+
+/* ---------- Telemetry Viewer ---------- */
+let telPage=1,telPayload=null,telTimer=null,telPendingBook='';const telExpandedBooks=new Set();
+function telParams(){const p=new URLSearchParams();const vals={range:$('telRange').value,from:$('telFrom').value,to:$('telTo').value,book:$('telBook').value,model:$('telModel').value,stage:$('telStage').value,category:$('telCategory').value,status:$('telStatus').value,q:$('telSearch').value.trim(),sort:$('telSort').value,book_sort:$('telBookSort').value,page_size:$('telPageSize').value,page:String(telPage)};
+ Object.entries(vals).forEach(([k,v])=>{if(v&&!(k==='range'&&v==='all'))p.set(k,v)});if(vals.range!=='custom'){p.delete('from');p.delete('to')}return p}
+function telSetOptions(id,values,allLabel,labelFn){const el=$(id),cur=el.value;el.innerHTML=`<option value="">${esc(allLabel)}</option>`+(values||[]).map(v=>{const val=typeof v==='object'?v.job_id:v;const lab=labelFn?labelFn(v):String(v);return `<option value="${esc(val)}">${esc(lab)}</option>`}).join('');if([...el.options].some(o=>o.value===cur))el.value=cur}
+function telCard(label,value,note){return `<div class="tel-card"><small>${esc(label)}</small><b>${esc(value)}</b><span>${esc(note||'')}</span></div>`}
+function telTable(headers,rows,empty){if(!rows.length)return `<div class="empty">${esc(empty)}</div>`;
+ return `<div class="tel-tablewrap"><table class="tel-table"><thead><tr>${headers.map(h=>`<th${h.num?' class="num"':''}>${esc(h.label)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`}
+function telDailySvg(rows){if(!rows.length)return '<div class="empty">No token usage in this filter yet.</div>';
+ const max=Math.max(...rows.map(r=>Number(r.total_tokens||0)),1),w=Math.max(640,rows.length*34),h=230,base=195,bw=Math.min(24,(w-50)/rows.length*.62);
+ const bars=rows.map((r,i)=>{const x=35+i*((w-50)/rows.length),ph=Number(r.prompt_tokens||0)/max*160,oh=Number(r.output_tokens||0)/max*160;
+  return `<g class="tel-bar" tabindex="0" role="button" aria-label="${esc(r.day)} ${fmtTokens(r.total_tokens)} tokens" onclick="telDrillDay('${esc(r.day)}')"><title>${esc(r.day)}: prompt ${fmtTokens(r.prompt_tokens)}, output ${fmtTokens(r.output_tokens)}, total ${fmtTokens(r.total_tokens)}, ${fmtTokens(r.calls)} calls</title><rect x="${x}" y="${base-ph}" width="${bw}" height="${ph}" fill="var(--blue)"></rect><rect x="${x}" y="${base-ph-oh}" width="${bw}" height="${oh}" fill="var(--gold)"></rect><text x="${x+bw/2}" y="${base+16}" text-anchor="middle" font-size="10" fill="currentColor">${esc(String(r.day).slice(5))}</text></g>`}).join('');
+ return `<svg class="tel-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="Daily prompt and output tokens, stacked bars. Click a day to filter."><line x1="30" y1="${base}" x2="${w-10}" y2="${base}" stroke="currentColor" opacity=".35"/>${bars}</svg>`}
+function telHBars(rows,key,drill){if(!rows.length)return '<div class="empty">No data in this filter yet.</div>';
+ const max=Math.max(...rows.map(r=>Number(r.total_tokens||0)),1);
+ return '<div class="tel-hbars">'+rows.slice(0,12).map(r=>{const name=String(r[key]||'unknown'),pw=Number(r.prompt_tokens||0)/max*100,ow=Number(r.output_tokens||0)/max*100;
+  return `<button type="button" class="tel-hbar" title="${esc(name)}: prompt ${fmtTokens(r.prompt_tokens)}, output ${fmtTokens(r.output_tokens)}, total ${fmtTokens(r.total_tokens)}" onclick="${drill}('${esc(name.replaceAll("'","\\'"))}')"><span>${esc(name)}</span><span class="track"><span class="prompt" style="width:${pw}%"></span><span class="output" style="width:${ow}%"></span></span><b>${fmtTokens(r.total_tokens)}</b></button>`}).join('')+'</div>'}
+window.telDrillBook=id=>{$('telBook').value=id;telPage=1;loadTelemetryViewer()};
+window.telDrillModel=name=>{$('telModel').value=name;telPage=1;loadTelemetryViewer()};
+window.telDrillStage=name=>{$('telStage').value=name;telPage=1;loadTelemetryViewer()};
+window.telDrillDay=day=>{$('telRange').value='custom';$('telFrom').value=day;$('telTo').value=day;telSyncCustom();telPage=1;loadTelemetryViewer()};
+window.openTelemetryForBook=id=>{telPendingBook=id;telPage=1;showView('telemetry');
+ if(telPayload&&[...$('telBook').options].some(o=>o.value===id)){$('telBook').value=id;telPendingBook='';loadTelemetryViewer()}};
+function telSyncCustom(){const custom=$('telRange').value==='custom';$('telFromWrap').hidden=!custom;$('telToWrap').hidden=!custom}
+
+function telPrettyStage(name){return String(name||'unknown').replaceAll('_',' ')}
+function telBookSection(r){
+ const tr=r.translation||{},chat=r.chat||{},total=Number(tr.total_tokens||0),prompt=Number(tr.prompt_tokens||0),output=Number(tr.output_tokens||0);
+ const title=r.title||r.job_id,initial=esc(String(title).trim().slice(0,1).toUpperCase()||'📖');
+ const cover=r.cover_url?`<img src="${esc(r.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`:initial;
+ const source=[r.source_type,r.source_language,r.conversion_mode].filter(Boolean).join(' · ');
+ const history=r.history_label||(r.recorded?'Complete':'Not recorded');
+ const poTotal=Math.max(prompt+output,1),pw=prompt/poTotal*100,ow=output/poTotal*100;
+ const stages=(r.by_stage||[]).slice(0,4),stageMax=Math.max(...stages.map(x=>Number(x.total_tokens||0)),1);
+ const stageBars=stages.length?stages.map(x=>`<div class="tel-stage-row"><span>${esc(telPrettyStage(x.stage))}</span><span class="track"><span class="prompt" style="width:${Number(x.prompt_tokens||0)/stageMax*100}%"></span><span class="output" style="width:${Number(x.output_tokens||0)/stageMax*100}%"></span></span><b>${fmtTokens(x.total_tokens)}</b></div>`).join(''):'<div class="muted">No stage usage recorded.</div>';
+ const models=(r.by_model||[]).slice(0,4);
+ const modelChips=models.length?models.map(x=>`<span class="tel-chip" title="${esc(x.backend||'')}">${esc(x.model||'unknown')} · ${fmtTokens(x.total_tokens)}</span>`).join(''):'<span class="muted">No model usage recorded.</span>';
+ const daily=(r.daily||[]).slice(-30),dayMax=Math.max(...daily.map(x=>Number(x.total_tokens||0)),1);
+ const spark=daily.length?`<div class="tel-spark" role="img" aria-label="Daily translation tokens for ${esc(title)}">${daily.map(x=>`<i title="${esc(x.day)}: ${fmtTokens(x.total_tokens)} tokens" style="height:${Math.max(4,Number(x.total_tokens||0)/dayMax*100)}%"></i>`).join('')}</div><div class="tel-po-labels"><span>${esc(daily[0].day||'')}</span><span>${esc(daily[daily.length-1].day||'')}</span></div>`:'<div class="muted">No daily usage recorded.</div>';
+ const runRows=(r.runs||[]).map(x=>`<div><b>${esc(x.operation||'run')}</b> · ${esc(x.status||'')} · ${fmtTokens(x.total_tokens)} tokens · ${fmtTokens(x.calls)} calls<br><span class="muted">${esc(x.started_at||'')} ${x.main_model?'· '+esc(x.main_model):''}</span></div>`).join('')||'<div class="muted">No runs recorded.</div>';
+ const callRows=(r.recent_calls||[]).map(x=>`<div><b>${fmtTokens(x.total_tokens)} tokens</b> · ${esc(telPrettyStage(x.stage))}${x.unit_ref?' · '+esc(x.unit_type||'unit')+' '+esc(x.unit_ref):''} · ${esc(x.model||'')}<br><span class="muted">${esc(x.ts||'')} · prompt ${fmtTokens(x.prompt_tokens)} · output ${fmtTokens(x.output_tokens)} · ${esc(x.status||'')}</span></div>`).join('')||'<div class="muted">No recent calls recorded.</div>';
+ const expanded=telExpandedBooks.has(r.job_id)?' open':'';
+ return `<article class="tel-book-section" data-book-section="${esc(r.job_id)}">
+  <div class="tel-book-head"><div class="tel-book-cover" aria-hidden="true">${cover}</div><div>
+   <div class="tel-book-title">${esc(title)}</div>
+   <div class="tel-book-meta">${r.status?`<span class="tel-chip">${esc(r.status)}</span>`:''}${source?`<span class="tel-chip">${esc(source)}</span>`:''}<span class="tel-chip${history==='Complete'?'':' warn'}">${esc(history)}</span></div>
+   <div class="tel-book-total"><small>Translation tokens</small>${r.recorded?fmtTokens(total):'Not recorded'}</div>
+  </div></div>
+  <div class="tel-share" title="${fmtTokens(r.share_percent||0)}% of filtered translation tokens"><i style="width:${Math.min(100,Number(r.share_percent||0))}%"></i></div>
+  <div class="tel-po-labels"><span>${fmtTokens(r.share_percent||0)}% of library translation</span><span>Last used ${esc(tr.last_call_at||r.last_call_at||'—')}</span></div>
+  <div class="tel-po-bar" role="img" aria-label="Prompt ${fmtTokens(prompt)} tokens, output ${fmtTokens(output)} tokens"><span class="prompt" style="width:${pw}%"></span><span class="output" style="width:${ow}%"></span></div>
+  <div class="tel-po-labels"><span>Prompt ${fmtTokens(prompt)}</span><span>Output ${fmtTokens(output)}</span></div>
+  <div class="tel-book-stats">
+   <div><small>Calls</small><b>${fmtTokens(tr.calls)}</b></div>
+   <div><small>Avg / call</small><b>${fmtTokens(tr.avg_tokens_per_call)}</b></div>
+   <div><small>Output speed</small><b>${tr.output_tokens_per_second?fmtTokens(tr.output_tokens_per_second)+' tok/s':'—'}</b></div>
+   <div><small>Chat separate</small><b>${fmtTokens(chat.total_tokens)}</b></div>
+  </div>
+  <div class="tel-mini-title">By stage</div><div class="tel-stage-bars">${stageBars}</div>
+  <div class="tel-mini-title">Models</div><div class="tel-model-chips">${modelChips}</div>
+  <div class="tel-mini-title">Daily translation tokens</div>${spark}
+  <details class="tel-book-expand" data-tel-expand="${esc(r.job_id)}"${expanded} ontoggle="telToggleBook(this)">
+   <summary>Book detail — runs &amp; recent calls</summary>
+   <div class="tel-mini-title">Recent runs</div><div class="tel-detail-list">${runRows}</div>
+   <div class="tel-mini-title">Recent translation calls</div><div class="tel-detail-list">${callRows}</div>
+   <button type="button" class="secondary" onclick="telDrillBook('${esc(r.job_id)}')">Open full filtered detail</button>
+  </details>
+ </article>`}
+window.telToggleBook=el=>{if(el.open)telExpandedBooks.add(el.dataset.telExpand);else telExpandedBooks.delete(el.dataset.telExpand)};
+function renderTelBookSections(t){
+ const q=($('telBookSearch').value||'').trim().toLowerCase(),sort=$('telBookSort').value;
+ let rows=[...(t.book_sections||[])];
+ if(q)rows=rows.filter(r=>[r.title,r.job_id,r.status,r.source_type,r.source_language,r.conversion_mode,r.history_label].filter(Boolean).join(' ').toLowerCase().includes(q));
+ if(sort==='recent')rows.sort((a,b)=>String((b.translation||{}).last_call_at||'').localeCompare(String((a.translation||{}).last_call_at||'')));
+ else if(sort==='name')rows.sort((a,b)=>String(a.title||a.job_id).localeCompare(String(b.title||b.job_id)));
+ else rows.sort((a,b)=>Number((b.translation||{}).total_tokens||0)-Number((a.translation||{}).total_tokens||0));
+ $('telBookCount').textContent=rows.length?`${fmtTokens(rows.length)} book section${rows.length===1?'':'s'}`:'';
+ $('telBookSections').innerHTML=rows.length?rows.map(telBookSection).join(''):'<div class="empty">No book sections match. Process or resume a book with this build, or clear the book search/filters.</div>'}
+function renderTelemetryViewer(t){telPayload=t;const f=t.facets||{};
+ telSetOptions('telBook',f.books||[],'All books',b=>(b.title||b.job_id)+(b.recorded?'':' (Not recorded)'));
+ telSetOptions('telModel',f.models||[],'All models');telSetOptions('telStage',f.stages||[],'All stages');telSetOptions('telStatus',f.statuses||[],'All statuses');
+ const fl=t.filters||{};if(fl.book)$('telBook').value=fl.book;if(telPendingBook&&[...$('telBook').options].some(o=>o.value===telPendingBook)){$('telBook').value=telPendingBook;telPendingBook='';setTimeout(loadTelemetryViewer,0);return}if(fl.model)$('telModel').value=fl.model;if(fl.stage)$('telStage').value=fl.stage;if(fl.status)$('telStatus').value=fl.status;
+ const p=telParams();$('telExportCsv').href='/api/telemetry/export.csv?'+p.toString();$('telExportJson').href='/api/telemetry/export.json?'+p.toString();
+ if(!t.available){$('telStatusLine').textContent='Telemetry DB unavailable; per-book totals still show from token_usage.json on My Books.';$('telCards').innerHTML='';$('telBookSections').innerHTML='<div class="empty">Telemetry DB unavailable.</div>';$('telBookCount').textContent='';return}
+ const s=t.summary||{},per=t.periods||{},cat=t.category_totals||{},db=t.db||{},meta=t.books_meta||{};
+ const catLabel=fl.category==='chat'?'Chat tokens':fl.category==='all'?'Translation + chat tokens':'Translation tokens';
+ $('telStatusLine').textContent=s.calls?`Showing ${fmtTokens(s.calls)} calls · ${fmtTokens(s.books)} book(s) · last call ${s.last_call_at||'—'}`:'No token usage matches these filters. Books processed before tracking show Not recorded below.';
+ $('telCards').innerHTML=[
+  telCard('Translation tokens',fmtTokens((cat.translation||{}).total_tokens),`${fmtTokens((cat.translation||{}).prompt_tokens)} prompt + ${fmtTokens((cat.translation||{}).output_tokens)} output`),
+  telCard('LLM calls',fmtTokens(s.calls),`${fmtTokens(s.avg_tokens_per_call)} avg tokens/call`),
+  telCard('Today',fmtTokens((per.today||{}).total_tokens),'Same filters, today only'),
+  telCard('Last 7 days',fmtTokens((per.last_7_days||{}).total_tokens),'Same filters'),
+  telCard('Chat tokens (separate)',fmtTokens((cat.chat||{}).total_tokens),`${fmtTokens((cat.chat||{}).calls)} chat calls`),
+  telCard('Books tracked',`${fmtTokens(meta.recorded_books)} of ${fmtTokens(meta.books)}`,meta.partial_books?`${fmtTokens(meta.partial_books)} since tracking started`:'Complete history where recorded'),
+ ].join('');
+ const detail=t.book_detail;
+ $('telBookDetail').innerHTML=detail?`<div class="summarybox"><b>Book detail: ${esc(detail.book.title||detail.book.job_id)}</b> — ${fmtTokens(detail.summary.total_tokens)} tokens · ${fmtTokens(detail.summary.calls)} calls · ${esc(detail.book.history_label)} · last used ${esc(detail.book.last_call_at||'—')}<br><span class="muted">Daily, model, stage, runs and recent calls below are filtered to this book. Clear filters to return to all books.</span></div>`:'';
+ renderTelBookSections(t);
+ $('telDailyChart').innerHTML=telDailySvg(t.daily||[]);
+ $('telModelChart').innerHTML=telHBars(t.by_model||[],'model','telDrillModel');
+ $('telStageChart').innerHTML=telHBars(t.by_stage||[],'stage','telDrillStage');
+ $('telDbInfo').innerHTML=`<div class="kv"><span>Database</span><b>web-data/telemetry.db</b></div><div class="kv"><span>Size</span><b>${fmtBytes(db.size_bytes||0)}</b></div><div class="kv"><span>Schema / integrity</span><b>v${esc(db.schema_version||'')} · ${db.integrity_ok?'OK':'check failed'}</b></div><div class="kv"><span>Books tracked</span><b>${fmtTokens(meta.recorded_books)} of ${fmtTokens(meta.books)}${meta.partial_books?` (${fmtTokens(meta.partial_books)} since tracking started)`:''}</b></div><p class="muted">Aggregates are read-only for view-only access. Export is editor/admin only. No prompt/response text exists in the DB.</p>`;
+ $('telBooksTable').innerHTML=telTable(
+  [{label:'Book'},{label:'Total',num:1},{label:'Prompt',num:1},{label:'Output',num:1},{label:'Calls',num:1},{label:'History'},{label:'Last used'}],
+  (t.by_book||[]).map(r=>`<tr><td><button type="button" class="tel-link" onclick="telDrillBook('${esc(r.job_id)}')">${esc(r.title||r.job_id)}</button><div class="muted">${esc(r.source_language||'')} ${esc(r.conversion_mode||'')}</div></td><td class="num"><b>${r.recorded?fmtTokens(r.total_tokens):'Not recorded'}</b></td><td class="num">${fmtTokens(r.prompt_tokens)}</td><td class="num">${fmtTokens(r.output_tokens)}</td><td class="num">${fmtTokens(r.calls)}</td><td>${esc(r.history_label||'')}</td><td>${esc(r.last_call_at||'—')}</td></tr>`),
+  'No books in telemetry DB yet. Process or resume a book with this build.');
+ const groupTable=(rows,key,drill)=>telTable(
+  [{label:key==='model'?'Model':'Stage'},{label:'Total',num:1},{label:'Prompt',num:1},{label:'Output',num:1},{label:'Calls',num:1}],
+  rows.map(r=>`<tr><td><button type="button" class="tel-link" onclick="${drill}('${esc(String(r[key]||'').replaceAll("'","\\'"))}')">${esc(r[key]||'unknown')}</button>${r.backend?`<div class="muted">${esc(r.backend)}</div>`:''}</td><td class="num"><b>${fmtTokens(r.total_tokens)}</b></td><td class="num">${fmtTokens(r.prompt_tokens)}</td><td class="num">${fmtTokens(r.output_tokens)}</td><td class="num">${fmtTokens(r.calls)}</td></tr>`),
+  'No data in this filter yet.');
+ $('telModelsTable').innerHTML=groupTable(t.by_model||[],'model','telDrillModel');
+ $('telStagesTable').innerHTML=groupTable(t.by_stage||[],'stage','telDrillStage');
+ $('telRunsTable').innerHTML=telTable(
+  [{label:'Started'},{label:'Book'},{label:'Operation / status'},{label:'Models'},{label:'Total',num:1},{label:'Calls',num:1}],
+  (t.runs||[]).map(r=>`<tr><td>${esc(r.started_at||'')}<div class="muted">${esc(r.finished_at||'running / interrupted')}</div></td><td><button type="button" class="tel-link" onclick="telDrillBook('${esc(r.job_id)}')">${esc(r.book_title||r.job_id)}</button></td><td>${esc(r.operation||'')} · ${esc(r.status||'')}<div class="muted">${esc(r.build||'')}</div></td><td>${esc(r.main_model||'')}${r.correction_model?`<div class="muted">correction: ${esc(r.correction_model)}</div>`:''}</td><td class="num"><b>${fmtTokens(r.total_tokens)}</b></td><td class="num">${fmtTokens(r.calls)}</td></tr>`),
+  'No runs recorded yet.');
+ const calls=t.calls||{items:[],page:1,pages:1,total:0};telPage=calls.page||1;
+ $('telCallsTable').innerHTML=telTable(
+  [{label:'Time'},{label:'Book'},{label:'Stage / unit'},{label:'Model'},{label:'Prompt',num:1},{label:'Output',num:1},{label:'Total',num:1},{label:'Duration',num:1},{label:'Status'}],
+  (calls.items||[]).map(r=>`<tr><td>${esc(r.ts||'')}<div class="muted">${esc(r.category||'')} · ${esc(r.source||'')}</div></td><td><button type="button" class="tel-link" onclick="telDrillBook('${esc(r.job_id)}')">${esc(r.book_title||r.job_id)}</button></td><td>${esc(String(r.stage||'').replaceAll('_',' '))}${r.unit_ref?`<div class="muted">${esc(r.unit_type||'unit')} ${esc(r.unit_ref)}</div>`:''}</td><td>${esc(r.model||'')}<div class="muted">${esc(r.backend||'')}</div></td><td class="num">${fmtTokens(r.prompt_tokens)}</td><td class="num">${fmtTokens(r.output_tokens)}</td><td class="num"><b>${fmtTokens(r.total_tokens)}</b>${r.call_count>1?`<div class="muted">${fmtTokens(r.call_count)} imported calls</div>`:''}</td><td class="num">${r.duration_seconds==null?'—':Number(r.duration_seconds).toFixed(1)+'s'}</td><td>${esc(r.status||'')}</td></tr>`),
+  'No LLM calls match these filters.');
+ $('telPageInfo').textContent=`Page ${fmtTokens(calls.page)} of ${fmtTokens(calls.pages)} · ${fmtTokens(calls.total)} call rows`;
+ $('telPrev').disabled=calls.page<=1;$('telNext').disabled=calls.page>=calls.pages;
+ setCurrentRole(currentRole)}
+async function loadTelemetryViewer(){const el=$('telStatusLine');if(!el)return;
+ try{const d=await enhJson('/api/telemetry/viewer?'+telParams().toString());renderTelemetryViewer(d.viewer||d.telemetry||{})}
+ catch(e){el.textContent='Telemetry Viewer unavailable: '+e.message}}
+window.loadTelemetryViewer=loadTelemetryViewer;
+(function initTelemetryViewer(){let debounce=null;
+ const reload=()=>{telPage=1;clearTimeout(debounce);debounce=setTimeout(loadTelemetryViewer,180)};
+ ['telRange','telFrom','telTo','telBook','telModel','telStage','telCategory','telStatus','telSort','telPageSize','telBookSort'].forEach(id=>$(id).addEventListener('change',()=>{telSyncCustom();reload()}));
+ $('telSearch').addEventListener('input',reload);
+ $('telBookSearch').addEventListener('input',()=>{if(telPayload)renderTelBookSections(telPayload)});
+ $('telRefresh').onclick=loadTelemetryViewer;
+ $('telClear').onclick=()=>{$('telRange').value='all';$('telFrom').value='';$('telTo').value='';$('telBook').value='';$('telModel').value='';$('telStage').value='';$('telCategory').value='translation';$('telStatus').value='';$('telSearch').value='';$('telBookSearch').value='';$('telBookSort').value='tokens';$('telSort').value='ts';telSyncCustom();telPage=1;loadTelemetryViewer()};
+ $('telPrev').onclick=()=>{if(telPage>1){telPage--;loadTelemetryViewer()}};
+ $('telNext').onclick=()=>{telPage++;loadTelemetryViewer()};
+ telTimer=setInterval(()=>{if(!$('view-telemetry').hidden&&$('telAutoRefresh').checked&&jobs.some(j=>['running','downloading'].includes(j.status)))loadTelemetryViewer()},10000);
+ telSyncCustom()})();
+
+function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadTelemetry();loadPresets();loadDashboardEnhancements(true);setCurrentRole(currentRole)}
 (function initEnhancements(){
  let libTimer=null;const reloadLib=()=>{clearTimeout(libTimer);libTimer=setTimeout(loadLibrary,250)};
  ['librarySearch','libraryTag','libraryCollection'].forEach(id=>$(id).addEventListener('input',reloadLib));
@@ -8191,6 +8831,7 @@ function loadSettingsEnhancements(){loadCleanup();loadModelManager();loadPresets
   const fd=new FormData();fd.append('backup',f);$('restoreResult').textContent='Restoring…';
   try{const d=await enhJson('/api/restore',{method:'POST',body:fd});$('restoreResult').textContent='Restore complete. '+(d.jobs!==undefined?d.jobs+' job(s) now in Library.':'');toast('Backup restored');loadJobs();loadLibrary()}catch(e){$('restoreResult').textContent='Restore failed: '+e.message}};
  $('refreshStorage').onclick=()=>{loadCleanup();loadDashboardEnhancements(true)};
+ const rt=$('refreshTelemetry');if(rt)rt.onclick=loadTelemetry;
  $('runCleanup').onclick=async()=>{const cats=[...document.querySelectorAll('.cleanup-check:checked')].map(x=>x.value);
   if(!cats.length)return alert('Choose at least one cleanup category');
   if(!confirm('Clean selected categories? This deletes those files.'))return;

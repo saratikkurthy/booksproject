@@ -152,6 +152,8 @@ def analyze_pdf(path: Union[str, Path], pages=None) -> dict:
         selected = _resolve_pages(pages, total)
         sampled = _sample_of(selected)
         texts = {p: _page_text(doc[p - 1]) for p in sampled}
+        landscape = sum(1 for p in sampled
+                        if doc[p - 1].rect.width > doc[p - 1].rect.height * 1.12)
 
     result.update(ok=True, page_count=total, selected_pages=selected,
                   sampled_pages=sampled)
@@ -222,7 +224,30 @@ def analyze_pdf(path: Union[str, Path], pages=None) -> dict:
         estimate_basis=basis,
     )
 
+    result["landscape_sampled_pages"] = landscape
     warnings = result["warnings"]
+    if sampled and landscape >= max(1, len(sampled) // 2):
+        warnings.append(
+            "Most sampled pages are landscape. That may be a true "
+            "two-page spread OR one wide small-format page; keep Split "
+            "two-page spreads on Auto (it now requires a real centre "
+            "gutter), use Never if lines cross the centre, Always only "
+            "for a true spread. Run a 5-page Sample and check raw OCR.")
+    try:
+        from .prose_text import source_text_quality
+        joined = "\n".join(texts.values())
+        if len(joined.strip()) >= 300:
+            quality = source_text_quality(joined, "hindi")
+            result["text_quality"] = quality
+            if quality["verdict"] == "bad":
+                warnings.append(
+                    "Sampled text layer looks like OCR garbage ("
+                    + "; ".join(quality["reasons"])
+                    + "). Tick Force OCR, choose Hindi (hin) for Hindi "
+                    "instructions + Sanskrit mantras or Sanskrit "
+                    "(san+hin) for verse, DPI 300, Sample first.")
+    except Exception:
+        pass
     if result["text_layer"] == "none":
         warnings.append(
             "No usable text layer in the sampled pages: this looks like "

@@ -142,6 +142,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Ignore/archive the checkpoint and start fresh")
     p.add_argument("--retry-failed", action="store_true",
                    help="Reprocess only previously failed pages/verses/images (plus unfinished)")
+    p.add_argument("--telemetry-db", type=Path,
+                   default=Path("web-data/telemetry.db"),
+                   help="Local SQLite token telemetry DB "
+                        "(default web-data/telemetry.db)")
+    p.add_argument("--job-id", default="",
+                   help="Stable book/job id for telemetry "
+                        "(default: derived from output folder)")
     p.add_argument("--max-verses", type=int, default=None,
                    help="Stop after N verses/paragraphs (extra sample control)")
     return p
@@ -198,6 +205,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
         retry_failed=args.retry_failed,
         ocr_only=args.ocr_only,
         max_verses=args.max_verses,
+        telemetry_db_path=getattr(args, "telemetry_db", None),
+        job_id=getattr(args, "job_id", "") or "",
     )
 
 

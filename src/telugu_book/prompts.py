@@ -656,6 +656,12 @@ Rules:
 - Faithful, complete translation: preserve meaning, person, tense,
   negation, questions, dialogue, names, numbers and emphasis. Do not
   summarise, shorten, explain, add commentary or omit sentences.
+- Hindi instructions with Sanskrit mantras: translate the Hindi
+  instruction into Telugu, but preserve each mantra/viniyoga as a
+  mantra in Telugu lipi (transliterate, do not paraphrase it away,
+  do not invent missing mantra words). If part of the source is OCR
+  garbage or unreadable, output only "[అస్పష్టంగా ఉంది]" for that part
+  instead of inventing a story, name or event.
 - Natural, clear Telugu prose in the same paragraph shape and similar
   length (word count) to the source. Never repeat a sentence, phrase
   or syllable in a loop. Keep proper names recognisable in Telugu

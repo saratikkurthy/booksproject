@@ -9,9 +9,9 @@ import unittest
 from telugu_book import APP_BUILD
 from telugu_book.web import INDEX_HTML
 
-VIEWS = ['dashboard', 'jobs', 'log', 'new', 'scanned', 'chat', 'review',
-         'library', 'productivity', 'studio', 'downloads', 'settings',
-         'help']
+VIEWS = ['dashboard', 'jobs', 'log', 'telemetry', 'new', 'scanned',
+         'chat', 'review', 'library', 'productivity', 'studio',
+         'downloads', 'settings', 'help']
 
 
 def sidebar():
@@ -20,7 +20,7 @@ def sidebar():
 
 class OrganizedNavTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-16.1-token-usage")
+        self.assertEqual(APP_BUILD, "2026-12-17.6-archive-ocr-quality")
 
     def test_sidebar_grouped_order_each_view_once(self):
         nav = re.findall(r'data-nav="([a-z]+)"', sidebar())
@@ -30,12 +30,13 @@ class OrganizedNavTests(unittest.TestCase):
     def test_group_labels_and_plain_names(self):
         labels = re.findall(r'navlabel">([^<]+)', sidebar())
         self.assertEqual(labels, ['Home', 'My Books', 'Progress',
-                                  'Telugu Book', 'Text PDF only',
-                                  'Chat', 'Review', 'Tools', 'Library',
-                                  'Productivity', 'Book Studio',
-                                  'Downloads', 'Settings', 'Help'])
+                                  'Telemetry', 'Telugu Book',
+                                  'Text PDF only', 'Chat', 'Review',
+                                  'Tools', 'Library', 'Productivity',
+                                  'Book Studio', 'Downloads', 'Settings',
+                                  'Help'])
         groups = re.findall(r'navgroup">([^<]+)', INDEX_HTML)
-        self.assertEqual(groups, ['Create', 'Read &amp; Chat'])
+        self.assertEqual(groups, ['Telemetry', 'Create', 'Read &amp; Chat'])
         # Create group sits above Telugu Book/Text PDF; Read & Chat above Chat.
         menu = sidebar()
         self.assertLess(menu.index('>Create<'), menu.index('data-nav="new"'))
@@ -52,12 +53,22 @@ class OrganizedNavTests(unittest.TestCase):
         tools = menu.split('id="toolsNav"')[1].split('navdivider')[0]
         self.assertEqual(re.findall(r'data-nav="([a-z]+)"', tools),
                          ['library', 'productivity', 'studio', 'downloads'])
+        # Telemetry is top-level/always visible, never inside collapsed Tools.
+        self.assertNotIn('data-nav="telemetry"', tools)
+        self.assertLess(menu.index('data-nav="log"'),
+                        menu.index('data-nav="telemetry"'))
+        self.assertLess(menu.index('data-nav="telemetry"'),
+                        menu.index('>Create<'))
         # Opening a Tools page expands the group; toggle flips it.
         self.assertIn("TOOLS_VIEWS=['library','productivity','studio',"
                       "'downloads']", INDEX_HTML)
         self.assertIn("if(TOOLS_VIEWS.includes(name))setToolsOpen(true)",
                       INDEX_HTML)
         self.assertIn("$('toolsToggle').onclick", INDEX_HTML)
+        self.assertIn("activeNav.scrollIntoView({block:'nearest'})",
+                      INDEX_HTML)
+        self.assertIn("'telemetry'", INDEX_HTML)
+        self.assertIn("showView('telemetry')", INDEX_HTML)
 
     def test_every_view_still_exists(self):
         for view in VIEWS:

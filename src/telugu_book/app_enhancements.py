@@ -76,6 +76,7 @@ _BACKUP_TOP_LEVEL = {
     "app-settings.json",
     "preferences.json",
     "job-queue.json",
+    "telemetry.db",
 }
 _BACKUP_MANIFEST = "backup-manifest.json"
 
