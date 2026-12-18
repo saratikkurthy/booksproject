@@ -60,7 +60,9 @@ class WebOptionsTests(unittest.TestCase):
             "source_language": "english", "sample": "1",
             "model": "gemma4:31b", "force_ocr": "1", "max_verses": "28",
         })
-        self.assertEqual(options["pages"], "1-5")
+        # Sample+blank Pages no longer silently means 1-5;
+        # Pre-check/create resolves a visible body sample.
+        self.assertIsNone(options["pages"])
         self.assertEqual(options["output_name"], "telugu-book-sample")
         self.assertTrue(options["force_ocr"])
         self.assertEqual(options["max_verses"], 28)

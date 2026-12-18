@@ -31,7 +31,7 @@ class _Resp(io.BytesIO):
 
 class ArchiveRedirectTests(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-18.8-completeness-audit")
+        self.assertEqual(APP_BUILD, "2026-12-18.10-front-sample-escape")
 
     def test_host_allowlist(self):
         self.assertTrue(_archive_host_allowed(
@@ -230,6 +230,6 @@ class CheckpointInvalidationTests(unittest.TestCase):
             log = (root / "output" / "run.log").read_text(
                 encoding="utf-8")
             self.assertIn("Job options: build "
-                          "2026-12-18.8-completeness-audit", log)
+                          "2026-12-18.10-front-sample-escape", log)
             self.assertIn("DPI 400", log)
             self.assertIn("Archive OCR auto", log)

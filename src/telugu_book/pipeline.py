@@ -300,9 +300,10 @@ def _completeness_audit(pages, total_pages, verses, seg_stats=None,
         warnings.append(
             f"Selection pages {pages[0]}-{pages[-1]} is front matter "
             f"plus only the first body page ({body_pages[0]}); it is "
-            "not a body sample. Sample ticked with blank Pages means "
-            "pages 1-5 -- enter explicit body Pages (e.g. 5-9) for a "
-            "body sample, in a new job or Process more pages.")
+            "not a body sample. Enter explicit body Pages (e.g. "
+            "5-9), or tick Sample with blank Pages and run "
+            "Pre-check so Pages auto-fills with a body sample, "
+            "in a new job or Process more pages.")
     if len(pages) >= 3 and (len(body) < len(pages)
                             or body_chars / max(1, len(pages)) < 220):
         warnings.append(
@@ -2802,7 +2803,12 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         f"{' (' + str(getattr(config, 'archive_text_url', '')) + ')' if getattr(config, 'archive_text_url', None) else ' (no Archive text URL)'}; "
         f"model {config.llm_model}; correction model "
         f"{config.correction_model or config.llm_model}; workers "
-        f"{config.effective_workers}")
+        f"{config.effective_workers}"
+        + (f"; SAMPLE pages {pages[0]}-{pages[-1]}"
+           + (f" ({config.sample_reason})"
+              if getattr(config, "sample_reason", "") else
+              " (explicit Pages)")
+           if getattr(config, "sample_mode", False) else ""))
     needs_llm = not config.ocr_only and (config.ocr_correction or True)
     quality_llm = None
     correction_llm = None
@@ -4340,6 +4346,11 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             f"(PDF pages {pages[0]}-{pages[-1]} of {total_pages}), not "
             "the complete book/body sample. "
             + " ".join(completeness["warnings"]))
+    if introduction:
+        introduction = introduction.rstrip() + (
+            f"\n\nGenerated with Telugu Book build {APP_BUILD}; "
+            f"selected PDF pages {pages[0]}-{pages[-1]} of "
+            f"{total_pages}.")
     # ---- Stage 9: local images, cached, failure-isolated -----------------
     image_result = _run_image_stage(
         config, checkpoint, log, llm, image_generator, verses,

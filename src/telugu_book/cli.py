@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ocr-only", action="store_true",
                    help="OCR + save raw text only, no LLM calls (judge OCR quality first)")
     p.add_argument("--sample", action="store_true",
-                   help="Sample-first gate: pages 1-5 unless --pages is given")
+                   help="Sample-first gate: auto 5-page body sample (skips front matter) unless --pages is given")
     p.add_argument("--pages", help='Page range, e.g. "1-2" for a trial or "1-5,9"')
     p.add_argument("--output-dir", type=Path, default=Path("output"))
     p.add_argument("--output-name", default="telugu-book")
@@ -155,7 +155,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def config_from_args(args: argparse.Namespace) -> Config:
-    pages = args.pages or ("1-5" if args.sample else None)
+    pages = args.pages
+    sample_reason = ""
+    if args.sample and not pages:
+        rec = None
+        if args.input_pdf and Path(args.input_pdf).is_file():
+            from .precheck import analyze_pdf
+            rec = (analyze_pdf(args.input_pdf) or {}).get(
+                "sample_recommendation")
+        if rec and rec.get("page_spec"):
+            pages = rec["page_spec"]
+            sample_reason = rec.get("reason") or ""
+        else:
+            pages = "5-9"
+            sample_reason = ("Auto body sample (heuristic): pages "
+                             "5-9 to skip cover/front matter.")
+        print(f"Sample pages: {pages} ({sample_reason})")
+    elif args.sample and pages:
+        sample_reason = f"Explicit sample Pages {pages}."
     output_name = args.output_name
     if args.sample and output_name == "telugu-book":
         output_name = "telugu-book-sample"
@@ -170,6 +187,8 @@ def config_from_args(args: argparse.Namespace) -> Config:
         subtitle=args.subtitle,
         source_note=args.source_note,
         pages=pages,
+        sample_mode=bool(args.sample),
+        sample_reason=sample_reason,
         dpi=args.dpi,
         source_language=args.source_language,
         conversion_mode=args.conversion_mode,

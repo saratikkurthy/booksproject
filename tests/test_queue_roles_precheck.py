@@ -197,9 +197,9 @@ class PrecheckPdfTests(unittest.TestCase):
             self.assertGreater(result["avg_chars_per_page"], 100)
             self.assertFalse(result["needs_ocr"])
             self.assertGreaterEqual(result["estimated_verses"], 20)
-            # 4 verses/page -> 3 pages is about the 12-verse sample.
+            # Body starts on page 1 -> visible 5-page body sample.
             self.assertEqual(result["sample_recommendation"]["page_spec"],
-                             "1-3")
+                             "1-5")
             subset = precheck.analyze_pdf(pdf, pages="2-3")
             self.assertEqual(subset["selected_pages"], [2, 3])
             self.assertLess(subset["estimated_verses"],

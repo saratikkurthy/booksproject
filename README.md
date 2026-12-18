@@ -283,7 +283,7 @@ tiny blocks disappear from the rebuilt book.
 A local model is weaker than a cloud model at Sanskrit→Telugu
 pratipadartha/tatparyam, especially on difficult verses. Judge real local
 output on a few pages before committing to a full book. In the Web UI,
-tick **Sample mode** (pages 1–5 unless Pages is set) or set Pages and
+tick **Sample mode**, leave Pages blank and click **Pre-check** (Pages auto-fills with a 5-page body sample such as 5-9, skipping front matter — verify before Process), or set explicit Pages and
 Maximum verses/paragraphs, process, inspect the PDF/Word, log, verses and
 images in the UI, and only then process more pages or the full book in
 the same job. For OCR quality only, tick **OCR only** in Advanced options.

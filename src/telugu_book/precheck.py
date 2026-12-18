@@ -112,6 +112,117 @@ def _range(likely: int) -> list[int]:
     return [max(0, int(likely * 0.6)), int(likely * 1.6) + 1]
 
 
+_FRONT_MATTER_RE = re.compile(
+    r"contents|table of contents|index|preface|foreword|"
+    r"विषय\s*सूची|विषयसूची|अनुक्रमणिका|भूमिका|प्रस्तावना|"
+    r"విషయ\s*సూచిక|ముందుమాట", re.IGNORECASE)
+
+
+def _is_body_page(text: str, source_language: str = "hindi") -> bool:
+    """Dense, clean, non-publisher page text = likely book body."""
+    raw = (text or "").strip()
+    if len(raw) < 220:
+        return False
+    letters = (len(_DEVANAGARI.findall(raw)) + len(_TELUGU.findall(raw))
+               + len(_LATIN.findall(raw)))
+    if letters < 160:
+        return False
+    # Judge garbage in the page's own dominant script (an English
+    # book's Latin text is not Devanagari garbage).
+    counts = {"hindi": len(_DEVANAGARI.findall(raw)),
+              "telugu": len(_TELUGU.findall(raw)),
+              "english": len(_LATIN.findall(raw))}
+    lang = max(counts, key=counts.get) if max(counts.values()) else source_language
+    try:
+        from .prose_text import is_publisher_matter, source_text_quality
+        if is_publisher_matter(raw):
+            return False
+        if source_text_quality(raw, lang)["verdict"] == "bad":
+            return False
+    except Exception:
+        pass
+    # A contents/preface page can be dense; only treat it as front
+    # matter when the marker is prominent (early in the page).
+    if _FRONT_MATTER_RE.search(raw[:240]):
+        return False
+    lines = [ln for ln in raw.splitlines() if len(ln.strip()) >= 18]
+    return len(lines) >= 3 or len(raw) >= 600
+
+
+def suggest_body_sample(total_pages, page_texts=None, span: int = 5,
+                        source_language: str = "hindi",
+                        source: str = "page") -> dict:
+    """Suggest a visible 5-page *body* sample, never silent pages 1-5.
+
+    ``page_texts`` is a list (index 0 = PDF page 1) or {page: text}
+    mapping, e.g. Archive djvu leaves or a local PDF text layer.
+    The first dense clean non-publisher page whose following pages
+    also look like body starts the sample (Sandhya: leaves 1-4 are
+    cover/blank/garbage/publisher, leaf 5 is body -> 5-9).  Without
+    usable text, a labelled heuristic starts at page 5 (clamped so
+    the span fits), which the UI shows in the Pages field for the
+    user to verify/edit before Process.
+    """
+    total = int(total_pages or 0)
+    span = max(1, int(span or 5))
+    if total <= 0:
+        return {"pages": [], "page_spec": "", "span": span,
+                "first_body_page": None, "skipped_pages": [],
+                "source": "unknown",
+                "reason": "Page count unknown; enter explicit body "
+                          "Pages (e.g. 5-9) for the sample."}
+    span = min(span, total)
+    texts: dict[int, str] = {}
+    if isinstance(page_texts, dict):
+        texts = {int(k): str(v or "") for k, v in page_texts.items()}
+    elif page_texts:
+        texts = {i + 1: str(t or "") for i, t in enumerate(page_texts)}
+    first_body = None
+    if texts:
+        limit = min(total, max(texts) if texts else 0, 20)
+        for page in range(1, limit + 1):
+            if not _is_body_page(texts.get(page, ""), source_language):
+                continue
+            following = [texts.get(page + d, "") for d in (1, 2)
+                         if page + d <= total]
+            body_following = sum(
+                1 for t in following
+                if _is_body_page(t, source_language))
+            # Near the end there may be no following pages to check.
+            if not following or body_following >= 1:
+                first_body = page
+                break
+    if first_body is not None:
+        start = max(1, min(first_body, total - span + 1))
+        skipped = list(range(1, first_body))
+        reason = (
+            f"Auto body sample: skipped likely front matter "
+            f"page(s) {skipped[0]}-{skipped[-1]}; first body page "
+            f"is {first_body} (from {source} text)."
+            if skipped else
+            f"Auto body sample: page 1 already looks like body "
+            f"text (from {source} text).")
+        used_source = source
+    else:
+        start = max(1, min(5, total - span + 1))
+        skipped = list(range(1, start))
+        reason = (
+            "Auto body sample (heuristic, no usable page text to "
+            f"inspect): starting at page {start} to skip likely "
+            "cover/front matter. Verify/edit Pages before Process.")
+        used_source = "heuristic"
+    pages = list(range(start, start + span))
+    return {
+        "pages": pages,
+        "page_spec": (f"{pages[0]}-{pages[-1]}" if len(pages) > 1
+                      else str(pages[0])),
+        "span": span, "first_body_page": first_body,
+        "skipped_pages": skipped, "source": used_source,
+        "reason": reason,
+        "units": _SAMPLE_UNITS,
+    }
+
+
 def analyze_pdf(path: Union[str, Path], pages=None) -> dict:
     """Inspect a PDF before processing it. See module docstring.
 
@@ -152,6 +263,10 @@ def analyze_pdf(path: Union[str, Path], pages=None) -> dict:
         selected = _resolve_pages(pages, total)
         sampled = _sample_of(selected)
         texts = {p: _page_text(doc[p - 1]) for p in sampled}
+        # First-pages text for the body-sample suggestion (front
+        # matter detection); cheap digital extraction only, no OCR.
+        first_texts = {p: _page_text(doc[p - 1])
+                       for p in range(1, min(total, 20) + 1)}
         landscape = sum(1 for p in sampled
                         if doc[p - 1].rect.width > doc[p - 1].rect.height * 1.12)
 
@@ -266,26 +381,13 @@ def analyze_pdf(path: Union[str, Path], pages=None) -> dict:
             f"Large book ({total} pages): expect a long run; approve a "
             "sample first and keep checkpoints/resume on.")
 
-    first_text = with_text[0] if with_text else selected[0]
-    # Pages needed for ~12 units at the sampled density (clamped);
-    # scanned books get 3 pages, roughly 12-18 verses at 6/page.
-    density = max(sample_verses, sample_paras) / max(1, len(sampled))
-    if coverage >= 0.3 and density > 0:
-        import math
-        page_span = max(1, min(6, math.ceil(_SAMPLE_UNITS / density)))
-    else:
-        page_span = 3
-    sample_pages = list(range(first_text,
-                              min(first_text + page_span,
-                                  selected[-1] + 1)))
-    result["sample_recommendation"] = {
-        "pages": sample_pages,
-        "page_spec": (f"{sample_pages[0]}-{sample_pages[-1]}"
-                      if len(sample_pages) > 1 else str(sample_pages[0])),
-        "units": _SAMPLE_UNITS,
-        "reason": ("Run about 12 verses/paragraphs first, check quality, "
-                   "then approve the full book."),
-    }
+    # Visible 5-page body sample: skip cover/publisher/front matter
+    # when the text layer shows where the body starts; scanned PDFs
+    # get the labelled page-5 heuristic.  The UI auto-fills Pages
+    # with this spec so the user verifies it before Process -- a
+    # Sample must never silently mean pages 1-5.
+    result["sample_recommendation"] = suggest_body_sample(
+        total, first_texts, span=5, source="local PDF text layer")
     return result
 
 
