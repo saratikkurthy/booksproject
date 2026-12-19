@@ -149,6 +149,10 @@ class Config:
     youtube_section_minutes: int = 10
     youtube_sample_minutes: int = 10
     sample_mode: bool = False
+    # Why these sample pages were chosen (auto body sample from
+    # Archive OCR / text layer / heuristic, or explicit Pages).
+    # Logged in Job options; never a silent pages 1-5.
+    sample_reason: str = ""
     include_glossary: bool = True  # pratipadartha glossary appendix
     output_dir: Path = Path("output")
     output_name: str = "telugu-book"

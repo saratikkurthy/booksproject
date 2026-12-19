@@ -20,7 +20,7 @@ def sidebar():
 
 class OrganizedNavTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-17.6-archive-ocr-quality")
+        self.assertEqual(APP_BUILD, "2026-12-18.10-front-sample-escape")
 
     def test_sidebar_grouped_order_each_view_once(self):
         nav = re.findall(r'data-nav="([a-z]+)"', sidebar())

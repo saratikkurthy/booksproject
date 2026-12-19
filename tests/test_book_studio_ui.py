@@ -58,7 +58,7 @@ class BookStudioUiTests(unittest.TestCase):
                          "payload": payload or {}}, role=role)
 
     def test_build_and_ui(self):
-        self.assertEqual(APP_BUILD, "2026-12-17.6-archive-ocr-quality")
+        self.assertEqual(APP_BUILD, "2026-12-18.10-front-sample-escape")
         for text in ('data-nav="studio"', 'id="view-studio"',
                      "Book Studio", "Preflight &amp; sample",
                      "Segmentation editor", "OCR correction", "Model A/B",

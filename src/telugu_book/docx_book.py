@@ -19,6 +19,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from . import APP_BUILD
 from .models import Chapter, Verse
 from .prose_text import is_tiny_noncontent
 
@@ -646,7 +647,7 @@ def build_docx(
     # PDF/DOCX metadata (print/export)
     try:
         core=doc.core_properties; core.title=title; core.subject=subtitle or ""
-        core.keywords="Telugu book"; core.comments=source_note or ""
+        core.keywords=f"Telugu book, {APP_BUILD}"; core.comments=((source_note or "")+f" Generated with Telugu Book build {APP_BUILD}.").strip()
     except Exception: pass
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))

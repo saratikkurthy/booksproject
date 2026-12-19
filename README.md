@@ -283,7 +283,7 @@ tiny blocks disappear from the rebuilt book.
 A local model is weaker than a cloud model at Sanskrit→Telugu
 pratipadartha/tatparyam, especially on difficult verses. Judge real local
 output on a few pages before committing to a full book. In the Web UI,
-tick **Sample mode** (pages 1–5 unless Pages is set) or set Pages and
+tick **Sample mode**, leave Pages blank and click **Pre-check** (Pages auto-fills with a 5-page body sample such as 5-9, skipping front matter — verify before Process), or set explicit Pages and
 Maximum verses/paragraphs, process, inspect the PDF/Word, log, verses and
 images in the UI, and only then process more pages or the full book in
 the same job. For OCR quality only, tick **OCR only** in Advanced options.
@@ -977,6 +977,24 @@ estimates unless real narration timestamps exist, the manifest does
 not itself create or word-align audio, and glossary pronunciations
 inherit the transliteration limits above.
 
+
+## Archive OCR redirect + checkpoints (build 2026-12-18.7)
+
+Archive djvu.txt downloads redirect from archive.org to a storage
+host (ia*.us.archive.org); redirects are now followed hop by hop,
+each hop required to be https on archive.org/*.archive.org and to
+resolve to public IPs only, and the final host/status is logged.
+OCR checkpoints are per page and fingerprinted with DPI, OCR
+languages, split mode, preprocessing version, Force OCR, source
+language, Archive OCR mode/URL, Archive availability and the Archive
+text hash -- changing any of them (or Archive text becoming
+reachable after a failed fetch) redoes OCR and, when the raw text
+changes, correction. The selected page range is not in the
+fingerprint, so Process-more-pages reuses finished pages. Every job
+logs a Job options summary (build, pages, source, OCR languages,
+DPI, split, Archive mode, models, workers). The OCR quality gate
+evaluates body segments only (front matter excluded) and logs every
+denominator; sample body pages, not cover/publisher leaves.
 
 ## Archive OCR quality (build 2026-12-17.6)
 

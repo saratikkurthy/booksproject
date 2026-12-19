@@ -60,7 +60,7 @@ class StudioPartialLoadTests(unittest.TestCase):
         return job
 
     def test_build_and_ui_error_detail(self):
-        self.assertEqual(APP_BUILD, "2026-12-17.6-archive-ocr-quality")
+        self.assertEqual(APP_BUILD, "2026-12-18.10-front-sample-escape")
         self.assertIn("Book Studio could not load", INDEX_HTML)
         self.assertIn("running job is unaffected", INDEX_HTML)
         self.assertIn("d.status.message", INDEX_HTML)

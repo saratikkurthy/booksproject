@@ -53,7 +53,8 @@ from .config import (
     normalize_source_language)
 from .images import image_backend_available, image_model_settings
 from .llm import LocalLLM, generate_local
-from .pipeline import PipelineCancelled, run_pipeline
+from .pipeline import PipelineCancelled, _fetch_archive_text, run_pipeline
+from .prose_text import split_archive_ocr_pages
 from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker, read_token_usage
 from .audio import build_chapter_text, synthesize_chapter, tts_status
@@ -62,7 +63,8 @@ from .epub_book import write_epub
 from .job_queue import QUEUED as _QUEUE_QUEUED, RUNNING as _QUEUE_RUNNING, JobQueue
 from .models import Chapter, Verse
 from .precheck import (analyze_pdf, analyze_website_blocks,
-                       analyze_youtube_metadata, estimate_time)
+                       analyze_youtube_metadata, estimate_time,
+                       suggest_body_sample)
 from .roles import RoleStore, can as role_can
 from .website import (assert_public_url, crawl_result_to_website_data,
                       crawl_website_chapters, extract_readable,
@@ -354,6 +356,96 @@ def resolve_pdf_url(url: str, opener=None) -> dict:
             "title": Path(filename).stem, "page_hint": page_hint, "size": None}
 
 
+def archive_body_sample(hints: dict, source_language: str = "hindi",
+                        fetcher=None) -> dict | None:
+    """Body-sample suggestion for an Archive item, or None.
+
+    Fetches the Archive djvu OCR text (source text only; translation
+    stays local), splits it into leaves and finds the first body
+    leaf, so Sandhya suggests 5-9 instead of front-matter 1-5.
+    Falls back to the labelled page-5 heuristic when the text is
+    unavailable/unusable but the leaf count is known.
+    """
+    hints = hints or {}
+    total = hints.get("page_count")
+    texts = None
+    url = hints.get("full_text_url") or ""
+    if url:
+        try:
+            text, _final, _status = (fetcher or _fetch_archive_text)(url)
+            leaves = split_archive_ocr_pages(
+                text, expected_pages=total)
+            if leaves:
+                texts = leaves
+                total = total or len(leaves)
+        except Exception:
+            texts = None
+    if not total:
+        return None
+    return suggest_body_sample(
+        total, texts, span=5, source_language=source_language or "hindi",
+        source="Archive OCR" if texts else "Archive metadata")
+
+
+def resolve_sample_options(options: dict, *, url: str | None = None,
+                           pdf_bytes: bytes | None = None) -> dict:
+    """Resolve Sample+blank Pages to a visible body sample.
+
+    Explicit Pages are respected.  Archive URLs use Archive OCR
+    leaves (Sandhya -> 5-9); local PDFs use the text layer or the
+    labelled heuristic.  When no suggestion is possible, raise with
+    Web UI instructions instead of silently sampling pages 1-5
+    (front matter) or the full book.
+    """
+    if not options.get("sample") or options.get(
+            "conversion_mode") == "telugu-text":
+        return options
+    stale_front = str(options.get("pages") or "").strip() in {
+        "1-5", "1 - 5", "1,2,3,4,5"}
+    if options.get("pages") and not stale_front:
+        options["sample_reason"] = options.get("sample_reason") or (
+            f"Explicit sample Pages {options['pages']} entered in "
+            "the Web UI.")
+        return options
+    rec = None
+    if url:
+        resolved = resolve_pdf_url(url)
+        hints = resolved.get("archive") or {}
+        if hints:
+            rec = archive_body_sample(
+                hints, source_language=options.get("source_language")
+                or hints.get("language_hint") or "hindi")
+    elif pdf_bytes:
+        import tempfile as _tempfile
+        with _tempfile.NamedTemporaryFile(
+                suffix=".pdf", delete=False) as tmp:
+            tmp.write(pdf_bytes)
+            tmp_path = Path(tmp.name)
+        try:
+            rec = (analyze_pdf(tmp_path) or {}).get(
+                "sample_recommendation")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    if not rec or not rec.get("page_spec"):
+        raise ValueError(
+            "Sample is ticked but Pages is blank and no body sample "
+            "could be auto-selected. Run Pre-check (it auto-fills "
+            "Pages with a body sample to verify), or enter explicit "
+            "body Pages such as 5-9. Sample no longer silently "
+            "means pages 1-5 (cover/front matter).")
+    if stale_front and rec["page_spec"] == "1-5":
+        options["sample_reason"] = options.get("sample_reason") or (
+            "Explicit sample Pages 1-5 entered in the Web UI "
+            "(body starts on page 1).")
+        return options
+    options["pages"] = rec["page_spec"]
+    options["sample_reason"] = (
+        (f"Stale sample Pages 1-5 replaced with body sample "
+         f"{rec['page_spec']}. " if stale_front else "")
+        + (rec.get("reason") or
+           f"Auto body sample pages {rec['page_spec']}."))
+    return options
+
 def download_pdf(url: str, dest: Path, progress=None) -> int:
     """Stream a PDF to disk, reporting (downloaded, total_or_None)."""
     _assert_public_url(url)
@@ -638,6 +730,58 @@ def merge_page_specs(existing: str | None, additional: str | None) -> str | None
     return ",".join(ranges)
 
 
+def front_matter_sample_info(job: dict) -> dict | None:
+    """Detect a sample job trapped on front-matter pages (e.g. 1-5).
+
+    Returns selected/suggested body pages + completeness warnings, or
+    None.  A done/interrupted sample whose selection is only the
+    first pages and whose report warns it is front matter (or which
+    is still ticked Sample on pages 1-5) must offer one-click body
+    pages instead of silently rerunning the same front matter.
+    """
+    options = job.get("options") or {}
+    if (options.get("conversion_mode") == "telugu-text"
+            or job.get("source_type") in {"website", "youtube"}):
+        return None
+    try:
+        pages = _page_set(options.get("pages"))
+    except ValueError:
+        return None
+    if not pages or min(pages) != 1:
+        return None
+    report = job.get("report") or {}
+    completeness = report.get("completeness") or {}
+    warnings = list(completeness.get("warnings") or [])
+    front_warning = any("front matter" in w for w in warnings)
+    if not front_warning and not (
+            options.get("sample") and max(pages) <= 5):
+        return None
+    total = report.get("total_pages") or (
+        job.get("archive_hints") or {}).get("page_count")
+    body_pages = completeness.get("body_pages") or []
+    start = body_pages[0] if body_pages else max(pages)
+    if total and start > total:
+        return None
+    end = start + 4
+    if total:
+        end = min(end, int(total))
+    suggested = f"{start}-{end}" if end > start else str(start)
+    if _page_set(suggested) <= pages:
+        return None
+    return {
+        "selected_pages": options.get("pages"),
+        "suggested_body_pages": suggested,
+        "total_pages": total,
+        "warnings": warnings,
+        "warning": (
+            f"This job's selection is pages {options.get('pages')} "
+            f"(front matter plus at most the first body page), not a "
+            f"body sample. Process body sample {suggested} in this "
+            "same job (checkpoints reused) to judge body quality."),
+        "build": report.get("build"),
+    }
+
+
 # --------------------------------------------------------------------------
 # Web job options: every user-facing CLI/Config option, stored per job.
 # The browser is the primary interface; these helpers are the single
@@ -664,6 +808,7 @@ def _default_web_options() -> dict:
         "introduction": None,
         "pages": None,
         "sample": False,
+        "sample_reason": None,
         "max_verses": None,
         "output_name": cfg.output_name,
         "source_language": cfg.source_language,
@@ -813,6 +958,8 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
             merged["introduction"], "Introduction", 20000),
         "pages": _text_from(merged["pages"], "Pages", 200),
         "sample": _bool_from(merged["sample"], "Sample mode"),
+        "sample_reason": _text_from(
+            merged.get("sample_reason"), "Sample reason", 500),
         "max_verses": _optional_int_from(
             merged["max_verses"], "Maximum verses/paragraphs", 1, 100000),
         "output_name": _text_from(
@@ -953,7 +1100,17 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
     if options["pages"]:
         _page_set(options["pages"])  # raises a clear message if invalid
     if options["sample"] and not options["pages"]:
-        options["pages"] = "1-5"
+        if options["conversion_mode"] == "telugu-text":
+            # Scanned Text-PDF sample: first pages are the point
+            # (check OCR look/size); the UI fills Pages visibly.
+            options["pages"] = "1-5"
+            options["sample_reason"] = options.get("sample_reason") or (
+                "Scanned Text-PDF sample: pages 1-5.")
+        # Book sample with blank Pages is resolved visibly before
+        # job creation (Pre-check auto-fills Pages, or the create
+        # handler auto-selects a body sample and records the
+        # reason).  It must never silently mean pages 1-5 here:
+        # that kept sampling cover/front matter (Sandhya).
     if options["sample"] and options["output_name"] == "telugu-book":
         options["output_name"] = "telugu-book-sample"
     if options["force_ocr"] and not options["ocr"]:
@@ -1044,7 +1201,8 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         youtube_max_videos=options["youtube_max_videos"],
         youtube_section_minutes=options["youtube_section_minutes"],
         youtube_sample_minutes=options["youtube_sample_minutes"],
-        sample_mode=bool(options["sample"]) if is_youtube else False,
+        sample_mode=bool(options["sample"]),
+        sample_reason=options.get("sample_reason") or "",
         output_dir=job_dir / "output",
         output_name=options["output_name"],
         title=options["title"] or (None if is_youtube
@@ -1441,6 +1599,7 @@ class JobManager:
         except Exception:
             out["token_usage"] = read_token_usage(
                 self.job_dir(job["id"]) / "output")
+        out["front_matter_sample"] = front_matter_sample_info(job)
         out["stages"] = stages_for_job(job)
         out["stage_label"] = stage_label(job)
         out["queue_position"] = self.job_queue.position(job["id"])
@@ -3415,6 +3574,29 @@ class JobManager:
                     "is created and cannot change for this job; create a "
                     "new job to use a different value")
             updates.pop(key, None)
+        # Sample + blank Pages on Resume must never expand to the
+        # full book or revert to front-matter 1-5: keep this job's
+        # existing selection, or tell the user how to add body pages.
+        _sample_update = updates.get("sample", existing.get("sample")) or False
+        _pages_update = updates.get("pages", existing.get("pages"))
+        if (_bool_from(_sample_update, "Sample mode")
+                and not str(_pages_update or "").strip()
+                and existing.get("conversion_mode") != "telugu-text"
+                and job.get("source_type") not in {"website", "youtube"}):
+            if existing.get("pages"):
+                updates["pages"] = existing["pages"]
+                updates.setdefault(
+                    "sample_reason",
+                    existing.get("sample_reason") or
+                    f"Resume keeps this job's sample Pages "
+                    f"{existing['pages']}; use Process more pages "
+                    "to add body/full-book pages.")
+            else:
+                raise ValueError(
+                    "Sample is ticked but Pages is blank. Enter "
+                    "explicit body Pages (e.g. 5-9) in Pages in "
+                    "this job, or untick Sample to Resume the full "
+                    "book. Sample no longer silently means pages 1-5.")
         merged = _options_from(updates, existing=existing)
         # Model switch bookkeeping must see the previous model, so apply
         # every other option first, then switch the main model.
@@ -3436,8 +3618,25 @@ class JobManager:
                options: dict | None = None) -> None:
         if job["status"] in {"queued", "running", "downloading"}:
             raise ValueError("Job is already running")
+        options = dict(options or {})
+        confirmed_front = bool(
+            options.pop("confirm_front_matter_sample", False))
+        front = front_matter_sample_info(job)
+        effective_pages = options.get(
+            "pages", (job.get("options") or {}).get("pages"))
+        if (front and job["status"] == "done" and not confirmed_front
+                and str(effective_pages or "") ==
+                str(front["selected_pages"] or "")):
+            raise ValueError(
+                front["warning"] + " Resume would rerun the same "
+                "front-matter pages; click 'Process body sample "
+                f"{front['suggested_body_pages']}' instead, or "
+                "confirm rerunning the front-matter selection.")
         model_note = self._apply_updates(
             job, options, model, workers, quality_model)
+        if front:
+            self.emit(job, "status", "WARNING: " + front["warning"],
+                      stage="queued", progress=job.get("progress", 0))
         if job.get("source_type") in {"website", "youtube"}:
             job["options"]["pages"] = None
         job["operation"] = "process"
@@ -3482,6 +3681,13 @@ class JobManager:
         # Adding pages is by definition not a fresh restart/sample cap on
         # the old selection; keep max_verses only if explicitly updated.
         job["options"]["fresh_restart"] = False
+        if job["options"].get("sample"):
+            job["options"]["sample"] = False
+            job["options"]["sample_reason"] = (
+                "Process more pages added "
+                f"{pages or 'the full book'}; combined selection "
+                f"{merged_pages or 'full book'} (no longer only "
+                "the sample).")
         job["operation"] = "process"
         job["status"] = "queued"
         job["error"] = ""
@@ -3580,6 +3786,29 @@ class JobManager:
                               "image_model", "image_size", "image_style"}}
         updates["images"] = True
         existing = job.get("options") or {}
+        # Sample + blank Pages on Resume must never expand to the
+        # full book or revert to front-matter 1-5: keep this job's
+        # existing selection, or tell the user how to add body pages.
+        _sample_update = updates.get("sample", existing.get("sample")) or False
+        _pages_update = updates.get("pages", existing.get("pages"))
+        if (_bool_from(_sample_update, "Sample mode")
+                and not str(_pages_update or "").strip()
+                and existing.get("conversion_mode") != "telugu-text"
+                and job.get("source_type") not in {"website", "youtube"}):
+            if existing.get("pages"):
+                updates["pages"] = existing["pages"]
+                updates.setdefault(
+                    "sample_reason",
+                    existing.get("sample_reason") or
+                    f"Resume keeps this job's sample Pages "
+                    f"{existing['pages']}; use Process more pages "
+                    "to add body/full-book pages.")
+            else:
+                raise ValueError(
+                    "Sample is ticked but Pages is blank. Enter "
+                    "explicit body Pages (e.g. 5-9) in Pages in "
+                    "this job, or untick Sample to Resume the full "
+                    "book. Sample no longer silently means pages 1-5.")
         merged = _options_from(updates, existing=existing)
         job["options"] = {
             **merged,
@@ -3627,6 +3856,29 @@ class JobManager:
         updates = {key: value for key, value in dict(options or {}).items()
                    if key in {"model", "workers"}}
         existing = job.get("options") or {}
+        # Sample + blank Pages on Resume must never expand to the
+        # full book or revert to front-matter 1-5: keep this job's
+        # existing selection, or tell the user how to add body pages.
+        _sample_update = updates.get("sample", existing.get("sample")) or False
+        _pages_update = updates.get("pages", existing.get("pages"))
+        if (_bool_from(_sample_update, "Sample mode")
+                and not str(_pages_update or "").strip()
+                and existing.get("conversion_mode") != "telugu-text"
+                and job.get("source_type") not in {"website", "youtube"}):
+            if existing.get("pages"):
+                updates["pages"] = existing["pages"]
+                updates.setdefault(
+                    "sample_reason",
+                    existing.get("sample_reason") or
+                    f"Resume keeps this job's sample Pages "
+                    f"{existing['pages']}; use Process more pages "
+                    "to add body/full-book pages.")
+            else:
+                raise ValueError(
+                    "Sample is ticked but Pages is blank. Enter "
+                    "explicit body Pages (e.g. 5-9) in Pages in "
+                    "this job, or untick Sample to Resume the full "
+                    "book. Sample no longer silently means pages 1-5.")
         merged = _options_from(updates, existing=existing)
         job["options"] = {
             **merged,
@@ -5553,14 +5805,31 @@ class WebApp:
                                 "only). Watermarks are stripped; Om "
                                 "misreads are repaired only in mantra "
                                 "context, doubtful mantras stay marked.")
+                        # Body sample from Archive OCR leaves (Sandhya
+                        # -> 5-9); UI auto-fills Pages when Sample is
+                        # ticked so it is visible before Process.
+                        sample_rec = archive_body_sample(
+                            hints,
+                            source_language=(
+                                hints.get("language_hint") or "hindi"))
+                        if sample_rec:
+                            warnings.append(
+                                "Sample pages auto-filled: "
+                                + sample_rec["page_spec"] + " -- "
+                                + sample_rec["reason"]
+                                + " Verify Pages before Process; "
+                                "explicit Pages are respected.")
                         analysis = {
                             "ok": True, "title": resolved.get("title"),
                             "page_count": hints.get("page_count"),
                             "estimated_units": None,
                             "archive": hints, "warnings": warnings,
-                            "sample_recommendation": {
-                                "page_spec": "Sample (first 5 pages)",
-                                "reason": "Check OCR quality before full book"},
+                            "sample_recommendation": sample_rec or {
+                                "page_spec": "",
+                                "reason": "Enter explicit body Pages "
+                                          "(e.g. 5-9) for the sample; "
+                                          "blank Pages + Sample no "
+                                          "longer means pages 1-5."},
                             "time_estimate": {"minutes_low": None,
                                               "minutes_high": None},
                         }
@@ -6327,6 +6596,14 @@ class WebApp:
                             "Source language Auto is for Website/YouTube "
                             "URL sources; choose Sanskrit, Telugu, Hindi "
                             "or English for a PDF")
+                    if len(pdf_files) == 1:
+                        options = resolve_sample_options(
+                            options, pdf_bytes=pdf_files[0][1])
+                    elif options.get("sample") and not options.get("pages"):
+                        raise ValueError(
+                            "Batch Sample needs explicit Pages (body "
+                            "pages such as 5-9); auto body sample "
+                            "works for a single PDF via Pre-check.")
                     jobs = []
                     for filename, data in pdf_files:
                         job = manager.create_job(options, {
@@ -6381,6 +6658,8 @@ class WebApp:
                             "Source language Auto is for Website/YouTube "
                             "URL sources; choose Sanskrit, Telugu, Hindi "
                             "or English for a PDF")
+                    if source_type == "url":
+                        options = resolve_sample_options(options, url=url)
                     job = manager.create_job(options, {
                         "type": source_type, "url": url, "name": url,
                         "title": options.get("title") or "Telugu Book"})
@@ -7481,9 +7760,9 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <option value="hindi">Hindi — paragraph-wise Telugu translation</option>
    <option value="english">English — paragraph-wise Telugu translation</option></select>
   <p class="helptext">For <b>YouTube</b>, every spoken language (Sanskrit/Hindi/English/Telugu/Auto) becomes paragraph-wise Telugu; Telugu speech stays Telugu with cleanup. Pages are ignored for YouTube — Sample mode uses the first minutes (Advanced → YouTube → Sample minutes).</p>
-  <div class="row"><div><label>Pages</label><p class="helptext">Examples: <b>1-5</b> for a sample, <b>10-20</b> for a section, or leave blank for the full book.</p><input id="pages" data-scope="new" data-option="pages" placeholder="1-2 sample · blank = full book"></div>
+  <div class="row"><div><label>Pages</label><p class="helptext">Body sample example: <b>5-9</b> (skips cover/front matter). <b>10-20</b> for a section, or blank for the full book. Tick Sample + blank Pages, then Pre-check auto-fills body Pages here — verify before Process.</p><input id="pages" data-scope="new" data-option="pages" placeholder="5-9 body sample · blank = full book"><input id="sampleReason" data-scope="new" data-option="sample_reason" type="hidden" value=""></div>
   <div><label>Maximum verses / paragraphs</label><input id="maxVerses" data-scope="new" data-option="max_verses" type="number" min="1" max="100000" placeholder="blank = no limit"></div></div>
-  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> <b>Sample first (recommended)</b> — pages 1–5 (PDF), first 12 paragraphs (webpage), or first minutes (YouTube; Advanced → Sample minutes, default 10). Check quality before the full book.</label>
+  <label class="check"><input id="sample" data-scope="new" data-option="sample" type="checkbox"> <b>Sample first (recommended)</b> — tick this, leave Pages blank, then click <b>Pre-check</b>: Pages auto-fills with a 5-page <b>body</b> sample (Archive OCR/text layer finds first body page; Sandhya → 5-9), never silent pages 1–5 front matter. Verify/edit Pages, then Process. Explicit Pages are respected. Webpage: first 12 paragraphs; YouTube: first minutes.</label>
 <label>Book title (optional)</label><input id="title" data-scope="new" data-option="title" placeholder="వారుణోపపురాణం">
   <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
   <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
@@ -7671,6 +7950,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div id="jobs" class="jobgrid">No jobs yet.</div></div>
  <div class="card">
   <div class="cjsentence" id="jobSentence" style="font-size:19px;line-height:1.55;color:var(--navy);font-weight:650">Select a book above.</div>
+  <div id="frontSampleWarning" hidden style="font-size:15px;color:#7a1f1f;background:#fdecec;border:1px solid rgba(180,40,40,.45);border-radius:12px;padding:10px 14px;margin-top:12px;line-height:1.5"></div>
   <div class="cjwaiting" id="jobWaiting" hidden style="font-size:15px;color:#8a6d00;background:var(--goldsoft);border:1px solid rgba(201,162,39,.45);border-radius:12px;padding:10px 14px;margin-top:12px;line-height:1.5"></div>
   <div class="row" style="margin:12px 0"><div class="bar"><i id="progressFill" style="width:0%"></i></div>
   <strong id="progressText" style="flex:0 0 58px;text-align:right">0%</strong></div>
@@ -7690,7 +7970,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   </details>
   <details class="advanced"><summary>Resume / process more pages — settings</summary>
   <label>Process more pages in this same book/job</label>
-  <div class="row"><input id="morePages" placeholder="35-39 · blank = full book">
+  <div class="row"><input id="morePages" placeholder="35-39 · blank = full book"></div><p class="helptext">After a body sample (e.g. 5-9), enter <b>1-20</b> here (or blank = full book) and Process more pages — sample checkpoints are reused. If the old sample was front matter 1-5, add <b>5-9</b> first to judge body quality.</p><div class="row">
   <button class="secondary" id="addPages" disabled>Process more pages</button></div>
 <label>Processing preset — quality vs speed (sets models below; completed checkpoints reused)</label><select id="moreModelPreset" data-model-preset="more"><option value="quality" selected>Quality — best meanings, slowest (large books can take days)</option><option value="balanced">Balanced — faster MoE translation + quality correction</option><option value="fast">Fast — much faster MoE/small models, lower quality, sample first</option><option value="custom">Custom — my own model choices below</option></select><p class="helptext" id="modelPresetHelpMore"></p><label>Model for resume / new / unfinished pages</label>
   <select id="moreModel" data-scope="more" data-option="model" data-model-role="model"></select>
@@ -7708,7 +7988,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Conversion mode (set at job creation)</label><input id="moreConversionMode" disabled>
   <label>Output file name (set at job creation)</label><input id="moreOutputName" disabled>
   <label>Pages in this job (Resume only; use Process more pages to add)</label><input id="moreJobPages" data-scope="more" data-option="pages" type="text" value="" placeholder="blank = full book" >
-  <label class="check"><input id="moreSample" data-scope="more" data-option="sample" type="checkbox"> Sample mode (PDF pages 1–5; YouTube first minutes — untick and Resume for the full video)</label>
+  <label class="check"><input id="moreSample" data-scope="more" data-option="sample" type="checkbox"> Sample mode (keeps this job's Pages selection; blank Pages + Sample keeps existing pages, never expands to full book or 1–5. To add body/full pages use Process more pages above; YouTube: first minutes — untick and Resume for full video)</label>
   <label>Maximum verses / paragraphs (blank = no limit)</label><input id="moreMaxVerses" data-scope="more" data-option="max_verses" type="number" value="" placeholder="e.g. 12 or 28" min="1" max="100000">
   <label>Book introduction (optional; blank = generate locally)</label><textarea id="moreIntroduction" data-scope="more" data-option="introduction" rows="4" placeholder="Leave blank to generate from the processed book"></textarea>
 <h3>YouTube</h3>
@@ -7990,7 +8270,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <h3>Onboarding checklist</h3>
   <div class="checklist" id="onboardingChecklist">
    <label><input type="checkbox" data-onboard="setup"> Check Setup status in Settings</label>
-   <label><input type="checkbox" data-onboard="sample"> Run a small sample (pages 1–5) and approve quality</label>
+   <label><input type="checkbox" data-onboard="sample"> Run a small body sample (tick Sample, Pre-check auto-fills Pages e.g. 5-9) and approve quality</label>
    <label><input type="checkbox" data-onboard="book"> Make your first full book or scanned conversion</label>
    <label><input type="checkbox" data-onboard="library"> Organise it in Tools → Library (favourite, tags, collection)</label>
    <label><input type="checkbox" data-onboard="backup"> Download a backup ZIP from Settings</label>
@@ -8005,7 +8285,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <li>Open <b>Create → Telugu Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
   <li>For a scanned Telugu PDF you only want as text: <b>Create → Text PDF only</b> menu (separate from Telugu Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
-  <li>For a first test, enter Pages <b>1-5</b> or tick Sample mode (website: first 12 paragraphs; YouTube: first minutes, default 10). Blank Pages means the full book. Use <b>Pre-check before starting</b> to see duration/chapters/estimated time for YouTube.</li>
+  <li>For a first test, tick <b>Sample</b>, leave Pages blank and click <b>Pre-check</b> — Pages auto-fills with a 5-page body sample (e.g. 5-9, skipping cover/front matter); verify it, then Process. Or enter explicit body Pages. Blank Pages without Sample means the full book. Website: first 12 paragraphs; YouTube: first minutes.</li>
   <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
@@ -8146,6 +8426,7 @@ return `<div class="job ${j.id===selected?'selected':''}" onclick="selectJob('${
 <div class="jobtitle" title="${esc(j.title)}">${esc(j.title)}</div>
 <div class="jobstatus">${esc(currentJobSentence(j))}</div>
 ${tokenUsageHtml(j,false)}
+${j.front_matter_sample?`<div class="jobstatus" style="color:#7a1f1f">⚠ Selected pages ${esc(j.front_matter_sample.selected_pages)} — front matter, not a body sample. <button type="button" onclick="event.stopPropagation();processBodySample('${j.id}','${esc(j.front_matter_sample.suggested_body_pages)}')">Process body sample ${esc(j.front_matter_sample.suggested_body_pages)}</button></div>`:''}
 ${wait?`<div class="jobstatus">${esc(wait)}</div>`:''}
 <div class="jobbar"><div class="minibar"><i style="width:${p}%"></i></div><span class="jobpct">${p}%</span></div>
 <div class="jobactions">${primaryActionHtml(j)}${menu}</div></div>`}
@@ -8171,7 +8452,7 @@ let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=nul
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',archive_ocr_mode:'auto',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,sample_reason:'',max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',archive_ocr_mode:'auto',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -8377,6 +8658,7 @@ function renderSizeCompare
 (j){const scanned=isScannedJob(j);const text=scanned?'':sizeCompareText(j);const box=$('sizeCompare');if(box){box.hidden=!text;box.innerHTML=text?`<b>File size:</b> ${esc(text)} — text is selectable/copyable.`:''}const st=$('scannedStatus');if(st&&scanned)st.innerHTML=scannedStatusHtml(j);renderScannedRecent()}
 function renderJob(j){if(!j)return;renderJobs();document.querySelectorAll('.selectedJobLabel').forEach(el=>el.textContent=j.title+' · '+j.status+' · '+Math.round(j.progress||0)+'%');renderDashboard();$('jobTitle').innerHTML=`<b>${esc(j.title)}</b> · ${esc(j.source_type)} · ${esc(j.source_name||j.source_url)}`;
 $('jobSentence').textContent=currentJobSentence(j)+' '+whatNextText(j);const _jw=waitingText(j);$('jobWaiting').hidden=!_jw;$('jobWaiting').textContent=_jw;
+const _fs=j.front_matter_sample;const _fw=$('frontSampleWarning');if(_fw){_fw.hidden=!_fs;_fw.innerHTML=_fs?`⚠ <b>Selected pages ${esc(_fs.selected_pages)} of ${esc(_fs.total_pages||'?')} — front matter, not a body sample.</b> ${esc((_fs.warnings||[]).join(' '))} <button type="button" onclick="processBodySample('${j.id}','${esc(_fs.suggested_body_pages)}')">Process body sample ${esc(_fs.suggested_body_pages)}</button>`:''}
 const p=Math.round(j.progress||0);$('progressFill').style.width=p+'%';$('progressText').textContent=p+'%';
 const _tu=tokenUsageHtml(j,true);if($('tokenUsage'))$('tokenUsage').innerHTML=_tu;if($('tokenUsageLog'))$('tokenUsageLog').innerHTML=_tu;
 $('logStatus').textContent=j.title+' — '+plainStatus(j);$('logDetail').textContent=j.detail||'';
@@ -8430,7 +8712,7 @@ $('verseSearch').oninput=renderVerses;
 function options(){return collectOptions('new')}
 function updateSummary(){const o=options();const src=mode==='local'?($('pdfFile').files[0]?$('pdfFile').files[0].name:'choose a PDF file'):mode==='url'?($('pdfUrl').value.trim()||'paste a PDF link'):mode==='youtube'?($('youtubeUrl').value.trim()||'paste a YouTube link'):mode==='import'?($('importFile').files[0]?$('importFile').files[0].name:'choose an EPUB/DOCX/text file'):($('websiteUrl').value.trim()||'paste a webpage link');
 const lang=($('sourceLanguage').selectedOptions[0]?.textContent.split('—')[0].trim()||o.source_language);
-const scope=o.sample?(mode==='youtube'?`sample first ${o.youtube_sample_minutes} minutes`:'sample first'):(mode==='website'?'webpage paragraphs':mode==='youtube'?'full video/playlist':'pages '+(o.pages||'full book'));
+const scope=o.sample?(mode==='youtube'?`sample first ${o.youtube_sample_minutes} minutes`:'sample pages '+(o.pages||'(run Pre-check to auto-fill body pages)')):(mode==='website'?'webpage paragraphs':mode==='youtube'?'full video/playlist':'pages '+(o.pages||'full book'));
 const yt=mode==='youtube'?` · transcription ${esc(o.youtube_transcription_model)}${o.youtube_use_captions?' · captions fast path':' · audio transcription'}`:'';
 $('startSummary').innerHTML=`<b>Ready to start:</b> ${esc(src)} · ${esc(lang)} · ${scope} · model ${esc(o.model||'none installed')} · workers ${esc(o.workers)} · images ${o.images?'on':'off'}${o.force_ocr&&mode!=='youtube'?' · Force OCR on':''}${yt}.<br><span class="muted">Finished work is checkpointed; you can stop and Resume.</span>`}
 document.querySelectorAll('#view-new input,#view-new select,#view-new textarea').forEach(el=>{el.addEventListener('input',updateSummary);el.addEventListener('change',updateSummary)});
@@ -8442,7 +8724,8 @@ if(mode==='url'&&!$('pdfUrl').value.trim())return fail('Step 1: paste a PDF / ar
 if(mode==='website'&&!$('websiteUrl').value.trim())return fail('Step 1: paste the webpage link.');
 if(mode==='youtube'&&!$('youtubeUrl').value.trim())return fail('Step 1: paste the YouTube video or playlist link.');
 if(mode==='import'&&!$('importFile').files[0])return fail('Step 1: choose an EPUB, DOCX, TXT, Markdown or HTML file.');
-if(mode!=='youtube'&&mode!=='website'&&mode!=='import'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full book.');
+if(mode!=='youtube'&&mode!=='website'&&mode!=='import'&&o.pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(o.pages.trim()))return fail('Step 2: Pages should look like 5-9 or 5-9,12-14 — or leave blank for the full book.');
+if((mode==='local'||mode==='url')&&o.sample&&!o.pages.trim())return fail('Step 2: Sample is ticked but Pages is blank. Click Pre-check first — it auto-fills Pages with a 5-page body sample (e.g. 5-9) to verify — or enter explicit body Pages. Sample no longer silently means pages 1-5 front matter.');
 if(!o.model)return fail('Step 3: no local model is installed/selected. Open Settings & Access → Setup status.');
 $('process').disabled=true;$('process').textContent='Starting…';toast('Starting your Telugu book…');
 if(mode==='url'||mode==='website'||mode==='youtube'){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -8464,7 +8747,7 @@ scannedFile.onchange=()=>{const fs=[...scannedFile.files];scannedFileInfo(fs[0])
 ['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));
 scannedDz.addEventListener('drop',e=>{const files=[...e.dataTransfer.files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');if(!files.length){alert('Please drop PDF file(s).');return}try{const dt=new DataTransfer();files.forEach(f=>dt.items.add(f));scannedFile.files=dt.files}catch(err){}scannedFileInfo(files[0]);if(files.length>1)$('scannedFileInfo').innerHTML+=` · <b>${files.length} PDFs queued in batch</b>`});
 $('scannedCorrection').onchange=$('scannedVision').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!($('scannedCorrection').checked||$('scannedVision').checked)};
-$('startScanned').onclick=()=>{const files=[...$('scannedPdfFile').files];const file=files[0];const url=$('scannedPdfUrl').value.trim();const pages=$('scannedPages').value.trim();const err=$('scannedError');err.style.display='none';
+$('startScanned').onclick=()=>{const files=[...$('scannedPdfFile').files];const file=files[0];const url=$('scannedPdfUrl').value.trim();let pages=$('scannedPages').value.trim();if($('scannedSample').checked&&!pages){pages='1-5';$('scannedPages').value=pages}const err=$('scannedError');err.style.display='none';
 const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
 if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
 if(!file&&!url)return fail('Choose a scanned PDF file, or paste a PDF link.');
@@ -8500,7 +8783,8 @@ body:JSON.stringify({question:q})});const d=await r.json();if(!r.ok)throw Error(
 $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sources">Sources: ${d.sources.map(s=>esc(s.label)).join(' · ')}</div></div>`;
 $('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s (search ${d.timing.search_seconds}s, model ${d.timing.model_seconds}s${d.timing.tokens_per_second?`, ${d.timing.output_tokens} output tokens at ${d.timing.tokens_per_second} tokens/sec`:''}).`:'Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
-$('resume').onclick=async()=>{const options=collectOptions('more');if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
+window.processBodySample=async(id,pages)=>{if(!confirm(`Process body sample ${pages} in this same job? Checkpoints for already-processed pages are reused; front-matter pages stay excluded from the body.`))return;const options=(id===selected)?collectOptions('more'):{};const r=await fetch(`/api/jobs/${id}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pages,options})});const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;await selectJob(id);showView('log')};
+$('resume').onclick=async()=>{const options=collectOptions('more');const _cur=(jobs||[]).find(x=>x.id===selected);if(_cur&&_cur.front_matter_sample&&String(options.pages||'')===String(_cur.front_matter_sample.selected_pages||'')){if(!confirm(_cur.front_matter_sample.warning+'\n\nResume reruns the same front-matter pages. OK = rerun front matter anyway; Cancel = use the Process body sample button instead.'))return;options.confirm_front_matter_sample=true}if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
 const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});
 const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;toast('Resumed — finished work is kept');selectJob(selected);showView('log')};
 $('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const options=collectOptions('more');
@@ -8536,9 +8820,9 @@ else if(mode==='website'){const r=await fetch('/api/precheck/website',{method:'P
 else if(mode==='local'&&$('pdfFile').files[0]){const fd=new FormData();fd.append('pdf',$('pdfFile').files[0]);fd.append('pages',o.pages||'');fd.append('model',o.model||'');fd.append('workers',o.workers);fd.append('conversion_mode','book');const r=await fetch('/api/precheck/pdf',{method:'POST',body:fd});d=await r.json();if(!r.ok)throw Error(d.error)}
 else if(mode==='url'&&$('pdfUrl').value.trim()){const r=await fetch('/api/precheck/pdf-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:$('pdfUrl').value.trim()})});d=await r.json();if(!r.ok)throw Error(d.error);const a=(d.precheck||{}).archive||{};if(a.title&&!$('title').value)$('title').value=a.title;if(a.language_hint&&$('sourceLanguage').value==='sanskrit'){$('sourceLanguage').value=a.language_hint;$('sourceLanguage').dispatchEvent(new Event('change'))}}
 else{out.textContent='Pre-check works for a PDF file, PDF/archive.org link, Webpage or YouTube source.';return}
-const p=d.precheck||{};const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
+const p=d.precheck||{};const rec=p.sample_recommendation||{};let filled='';const _stale15=['1-5','1 - 5','1,2,3,4,5'].includes($('pages').value.trim());if((mode==='local'||mode==='url')&&$('sample').checked&&(!$('pages').value.trim()||(_stale15&&rec.page_spec&&rec.page_spec!=='1-5'))&&rec.page_spec){$('pages').value=rec.page_spec;$('sampleReason').value=rec.reason||'';filled=`<br><b>Pages ${ _stale15?'stale 1-5 replaced with body sample':'auto-filled'}: ${esc(rec.page_spec)}</b> — verify/edit before Process. ${esc(rec.reason||'')}`;updateSummary()}const t=p.time_estimate||{};const chapters=(p.chapters_preview||[]).map(c=>esc(c.title||c.url)).join(' · ');
 const ytInfo=p.kind==='youtube'||p.video_count?`${esc(p.title||'')} · ${esc(p.video_count)} video(s) · duration ${esc(p.duration_label||'?')} · captions: ${esc((p.caption_languages||[]).join(', ')||'none listed')} · transcription ${esc(p.transcription?p.transcription.model+' ('+p.transcription.engine+')':'')} · `:'';
-out.innerHTML=`<b>Pre-check:</b> ${ytInfo}${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||p.sample_recommendation.reason||''):''}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
+out.innerHTML=`<b>Pre-check:</b> ${ytInfo}${p.page_count?esc(p.page_count)+' pages · ':''}${p.chapter_count?esc(p.chapter_count)+' chapters · ':''}about ${esc(p.estimated_units??'?')} verses/paragraphs · estimated ${esc(t.minutes_low??'?')}–${esc(t.minutes_high??'?')} minutes${p.text_layer?' · text layer: '+esc(p.text_layer):''}${p.needs_ocr?' · OCR needed':''}<br>${(p.warnings||[]).map(esc).join('<br>')}${p.sample_recommendation?'<br>Sample: '+esc(p.sample_recommendation.page_spec||'')+' '+esc(p.sample_recommendation.reason||''):''}${filled}${chapters?'<br>Chapters: '+chapters:''}`}catch(e){out.textContent='Pre-check failed: '+e.message}};
 $('bookSearchBtn').onclick=async()=>{if(!selected)return;const q=$('verseSearch').value.trim();const r=await fetch(`/api/jobs/${selected}/search?q=${encodeURIComponent(q)}`);const d=await r.json();
 $('bookSearchResults').innerHTML=r.ok?((d.results||[]).length?d.results.map(x=>`<div><b>${esc(x.label||x.verse_id)}</b> · ${esc(x.field_label||x.field)} — ${esc(x.snippet||'')}</div>`).join(''):'No matches.'):'Search failed: '+esc(d.error||'')};
 $('glossaryBtn').onclick=async()=>{if(!selected)return;const r=await fetch(`/api/jobs/${selected}/glossary`);const d=await r.json();

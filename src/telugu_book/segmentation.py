@@ -12,10 +12,11 @@ from __future__ import annotations
 import re
 
 from .models import UNREADABLE, Chapter, Verse
-from .prose_text import (dedupe_adjacent_sentences, is_plausible_heading,
-                         is_publisher_matter, is_separator_block,
-                         is_tiny_noncontent, normalize_om_misreads,
-                         publisher_matter_score)
+from .prose_text import (dedupe_adjacent_sentences, is_garbage_source,
+                         source_text_quality,
+                         is_plausible_heading, is_publisher_matter,
+                         is_separator_block, is_tiny_noncontent,
+                         normalize_om_misreads, publisher_matter_score)
 from .transliteration import (
     contains_devanagari, contains_telugu, devanagari_to_telugu)
 
@@ -440,12 +441,14 @@ def _merge_numbered_fragments(
 
 def segment_pages(pages: list[tuple[int, str]],
                   source_language: str = "sanskrit",
-                  progress=None) -> tuple[list[Chapter], list[Verse]]:
+                  progress=None,
+                  stats: dict | None = None) -> tuple[list[Chapter], list[Verse]]:
     """Segment pages; ``progress(page_index, total_pages, units)`` is
     called periodically so callers can log a heartbeat and honour Stop
     during a large book instead of looking stuck with no log line."""
     if source_language in {"hindi", "english"}:
-        return segment_prose_pages(pages, source_language, progress=progress)
+        return segment_prose_pages(pages, source_language,
+                                   progress=progress, stats=stats)
     if source_language == "telugu":
         return segment_telugu_pages(pages, progress=progress)
     chapters: list[Chapter] = []
@@ -915,7 +918,8 @@ def _join_wrapped(lines: list[str]) -> str:
 def segment_prose_pages(
         pages: list[tuple[int, str]],
         source_language: str,
-        progress=None) -> tuple[list[Chapter], list[Verse]]:
+        progress=None,
+        stats: dict | None = None) -> tuple[list[Chapter], list[Verse]]:
     """Segment Hindi/English prose into chapters and paragraphs.
 
     Paragraph breaks come from blank lines where present; for digital/OCR
@@ -929,6 +933,10 @@ def segment_prose_pages(
     buffer: list[str] = []
     buffer_page: int | None = None
     chapter_counts: dict[int, int] = {}
+    if stats is not None:
+        stats.setdefault("excluded_pages", [])
+        stats.setdefault("excluded_paragraphs", [])
+        stats.setdefault("excluded_publisher_lines", 0)
 
     def ensure_chapter(page: int | None) -> Chapter:
         if not chapters:
@@ -1006,9 +1014,14 @@ def segment_prose_pages(
         # are front/back matter, not body chapters.  Only the first/
         # last three selected pages can be excluded this way, and only
         # with several independent publisher signals.
-        edge = page_index <= 3 or page_index > len(pages) - 3
+        edge = page_index <= 5 or page_index > len(pages) - 3
         if edge and len(pages) >= 5 and publisher_matter_score(text) >= 3:
             flush()
+            if stats is not None:
+                stats["excluded_pages"].append({
+                    "page": page_no,
+                    "reason": "publisher/shop front/back matter",
+                    "chars": len(text)})
             continue
         raw_lines = text.splitlines()
         lengths = sorted(len(ln.strip()) for ln in raw_lines
@@ -1036,6 +1049,8 @@ def segment_prose_pages(
                 continue  # punctuation/number fragment, not a paragraph
             if is_publisher_matter(line):
                 flush()
+                if stats is not None:
+                    stats["excluded_publisher_lines"] += 1
                 previous_line = ""
                 continue  # shop/publisher ad line, never a chapter/body
             if _is_prose_heading(line, source_language):
@@ -1093,6 +1108,54 @@ def segment_prose_pages(
                                 _join_wrapped(buffer)):
             flush()
     flush()
+    # Leading cover/front-matter garbage (selection starts at PDF page 1,
+    # garbage paragraphs before the first real body paragraph, on earlier
+    # pages than the body) is excluded front matter with a recorded
+    # reason -- not unreadable body blocks.  Body Sandhya/mantras and
+    # garbage after body starts are never excluded this way.
+    if pages and pages[0][0] == 1 and verses:
+        def _is_body(v):
+            q = source_text_quality(v.source_text or "", source_language)
+            return (not v.is_unreadable
+                    and len(v.source_text or "") >= 60
+                    and q["expected_ratio"] >= 0.75
+                    and q["garbage_token_ratio"] < 0.3)
+        first_body = next(
+            (i for i, v in enumerate(verses) if _is_body(v)), None)
+        if first_body:
+            body_page = verses[first_body].source_page or pages[0][0]
+            kept = []
+            for i, v in enumerate(verses):
+                _q = source_text_quality(v.source_text or "",
+                                         source_language)
+                if (i < first_body
+                        and (v.source_page or 0) < body_page
+                        and (v.is_unreadable
+                             or is_garbage_source(v.source_text or "",
+                                                  source_language)
+                             or _q["expected_ratio"] < 0.75
+                             or _q["garbage_token_ratio"] >= 0.3
+                             or len(v.source_text or "") < 60)):
+                    if stats is not None:
+                        stats["excluded_paragraphs"].append({
+                            "page": v.source_page,
+                            "reason": "cover/front-matter OCR garbage "
+                                      "before first body page",
+                            "chars": len(v.source_text or ""),
+                            "preview": (v.source_text or "")[:80]})
+                    continue
+                kept.append(v)
+            if len(kept) != len(verses):
+                verses = kept
+                chapter_counts = {}
+                for i, v in enumerate(verses, 1):
+                    v.global_index = i
+                    v.id = f"v{i:06d}"
+                    own = chapter_counts.get(v.chapter_index, 0)
+                    v.number = str(own + 1)
+                    chapter_counts[v.chapter_index] = own + 1
+    if stats is not None:
+        stats["segmented_paragraphs"] = len(verses)
     if not chapters:
         ensure_chapter(pages[0][0] if pages else None)
     return chapters, verses
