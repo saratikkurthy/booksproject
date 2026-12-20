@@ -5,10 +5,10 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-18.10-front-sample-escape"
+APP_BUILD = "2026-12-18.11-mantra-marker-quality"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
-    "(body sample: Sample + blank Pages auto-fills a visible "
+    "(mantra/marker quality: Archive OCR choice, fragment cleanup, "
     "5-page body sample via Pre-check, never silent front-matter "
     "1-5; completeness audit; Archive OCR cross-check; "
     "Telemetry side menu)")

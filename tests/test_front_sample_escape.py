@@ -96,7 +96,7 @@ class ResumeTrapTests(unittest.TestCase):
         self.assertIn("confirm_front_matter_sample", src)
         self.assertIn("stale 1-5 replaced", src)
         self.assertEqual(APP_BUILD,
-                         "2026-12-18.10-front-sample-escape")
+                         "2026-12-18.11-mantra-marker-quality")
 
 
 if __name__ == "__main__":
