@@ -432,6 +432,12 @@ def source_text_quality(text: str, source_language: str = "hindi") -> dict:
     expected = counts.get(expected_name, 0)
     expected_ratio = expected / letters if letters else 0.0
     foreign = len(_FOREIGN_SCRIPT_RE.findall(raw))
+    other_indic = sum(v for k, v in counts.items()
+                      if k not in {expected_name, "latin"})
+    fragment_lines = sum(
+        1 for line in raw.splitlines()
+        if line.strip() and len(line.strip()) <= 4
+        and not re.search(r"[।॥.!?]$", line.strip()))
     replacement = raw.count("\ufffd")
     digits = sum(ch.isdigit() for ch in raw)
     symbols = len(_GARBAGE_SYMBOL_RE.findall(raw))
@@ -466,6 +472,11 @@ def source_text_quality(text: str, source_language: str = "hindi") -> dict:
         score += 2; reasons.append(f"{replacement} replacement characters")
     if foreign >= 4:
         score += 2; reasons.append(f"{foreign} foreign-script characters")
+    if other_indic >= 4:
+        score += 1; reasons.append(
+            f"{other_indic} non-{expected_name} Indic characters")
+    if fragment_lines >= 3:
+        score += 1; reasons.append(f"{fragment_lines} fragment lines")
     if letters >= 80 and expected_ratio < 0.55:
         score += 2; reasons.append(
             f"only {expected_ratio:.0%} {expected_name} letters")
@@ -498,6 +509,8 @@ def source_text_quality(text: str, source_language: str = "hindi") -> dict:
         "digit_symbol_ratio": round(digit_symbol_ratio, 3),
         "short_token_ratio": round(short_ratio, 3),
         "tokens": len(tokens), "letters": letters,
+        "other_indic": other_indic, "foreign": foreign,
+        "fragment_lines": fragment_lines,
     }
 
 
@@ -599,6 +612,14 @@ def ocr_candidate_score(text: str, source_language: str = "hindi") -> float:
     score -= letters * quality["digit_symbol_ratio"] * 0.8
     score -= quality["score"] * 35
     score -= len(_FOREIGN_SCRIPT_RE.findall(raw)) * 8
+    score -= quality.get("other_indic", 0) * 6
+    score -= quality.get("fragment_lines", 0) * 18
+    # Latin/digit-symbol junk tokens inside Devanagari are strong OCR
+    # failure signals even when total Devanagari letter count is high.
+    junk_tokens = [t for t in raw.split()
+                   if re.search(r"[A-Za-z]", t)
+                   or re.search(r"[0-9०-९][^\w\s।॥]|[#%&*<>_=+]", t)]
+    score -= len(junk_tokens) * 14
     score -= len(_OM_MISREAD_RE.findall(text or "")) * 12
     if re.search(r"Digitized by|CC-0\b", raw, re.IGNORECASE):
         score -= 80
@@ -606,6 +627,85 @@ def ocr_candidate_score(text: str, source_language: str = "hindi") -> float:
     # count in whole lines.
     score -= letters * quality["short_token_ratio"] * 0.25
     return round(score, 2)
+
+
+_MANTRA_REPAIRS = (
+    (r"ऽसुकशर्माहं", "ऽमुकशर्माहं"),
+    (r"असुकशर्माहं", "अमुकशर्माहं"),
+    (r"कर्मं?\s+क्रि?ष्ये", "कर्म करिष्ये"),
+    (r"पृथ्वीति\s+मन्त्रस्थ", "पृथ्वीति मन्त्रस्य"),
+    (r"मेरूपृष्ठ\s+ऋषिः\s+सुतलं?\s+छन्दः\s+कर्म\s+देवता",
+     "मेरूपृष्ठ ऋषिः सुतलं छन्दः कूर्मो देवता"),
+    (r"श्रीकृ?तव?राहकल्पे", "श्रीश्वेतवाराहकल्पे"),
+    (r"३\s*(?:wd|%|»)?\s*सत्यं\s+चाभीद्धात्तपसो",
+     "ऋतं च सत्यं चाभीद्धात्तपसो"),
+    (r"ततो\s+राज्यजायत", "ततो रात्र्यजायत"),
+    (r"ओंकारस्थ|ॐकारस्थ|3%कारस्य|३%कारस्य", "ओंकारस्य"),
+    (r"सप्तव्याहतीनां|सप्तव्याहतितां", "सप्तव्याहृतीनां"),
+    (r"विशधासित्र|विश्वामित्रजमदग्मि", "विश्वामित्रजमदग्नि"),
+    (r"शश्यपा|कश्यपा\s+ऋष", "कश्यपा ऋष"),
+    (r"गायत्र्युष्णिगनुष्टब्बृहती\s*पङ्झित्रिष्टबजगत्य",
+     "गायत्र्युष्णिगनुष्टुब्बृहतीपङ्क्तित्रिष्टुब्जगत्यः"),
+    (r"यद्वा\s+त्र्या|यद्रात्र्या\s*\.", "यद्रात्र्या"),
+    (r"पद्य्यामुद्रेण|पद्भ्यामुदरेण", "पद्भ्यामुदरेण"),
+    (r"माममृत्यो?नौ\s+सूर्य\s+ज्योतिषि", "माममृतयोनौ सूर्ये ज्योतिषि"),
+    (r"आपः\s+पुनन्त्विति\s+विष्णु\s*ऋषी?र?नुष्टु\s*प्छन्न्द",
+     "आपः पुनन्त्विति विष्णुर्ऋषिरनुष्टुप्छन्दः"),
+)
+
+def repair_mantra_ocr(text: str) -> str:
+    """Context-certain mantra OCR repairs; never completes a mantra."""
+    out = normalize_om_misreads(text or "")
+    for pattern, replacement in _MANTRA_REPAIRS:
+        out = re.sub(pattern, replacement, out)
+    return out
+
+def clean_ocr_fragments(text: str, source_language: str = "hindi") -> str:
+    """Drop isolated OCR fragment lines/tokens, keep readable lines."""
+    if (source_language or "").lower() not in {"hindi", "sanskrit", "marathi"}:
+        return (text or "").strip()
+    kept = []
+    for line in repair_mantra_ocr(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            kept.append(line); continue
+        # Isolated combining marks / 1-3 char fragments (टी, ो, wd, Bie).
+        if len(stripped) <= 3 and not re.search(r"[।॥.!?]$", stripped):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9#%&*<>_=+|/\\.\- ]+", stripped) \
+                and len(stripped) <= 24:
+            continue
+        # Remove junk tokens glued into an otherwise readable line.
+        tokens = []
+        for token in stripped.split():
+            if re.fullmatch(r"[A-Za-z]{1,4}|[0-9०-९][#%&*»>]+|"
+                            r"[#%&*<>_=+|]+", token):
+                continue
+            tokens.append(token)
+        kept.append(" ".join(tokens))
+    return "\n".join(kept).strip()
+
+def repair_unclear_markers(text: str, source: str,
+                           source_language: str = "hindi") -> str:
+    """Cap model-added unclear markers according to source quality.
+
+    Readable source: markers are model over-caution, remove them.
+    Warn source: keep at most one. Bad source is handled as a whole
+    unreadable paragraph upstream, so also keep at most one here.
+    """
+    marker = "[అస్పష్టంగా ఉంది]"
+    if marker not in (text or ""):
+        return text or ""
+    quality = source_text_quality(source or "", source_language)
+    keep = 0 if quality["verdict"] == "good" else 1
+    seen = 0
+    def repl(_m):
+        nonlocal seen
+        seen += 1
+        return marker if seen <= keep else ""
+    out = re.sub(r"\[అస్పష్టంగా ఉంది\]", repl, text or "")
+    out = re.sub(r"\s+([।॥.,;:!?])", r"\1", out)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
 def choose_cleaner_ocr(local: str, archive: str,
@@ -622,9 +722,17 @@ def choose_cleaner_ocr(local: str, archive: str,
     if mode == "off" or not (archive or "").strip():
         return local, "local", local_score, archive_score
     margin = 0 if mode == "prefer" else max(40.0, abs(local_score) * 0.08)
-    if archive_score > local_score + margin:
-        return normalize_om_misreads(archive), "archive", local_score, archive_score
-    return local, "local", local_score, archive_score
+    local_q = source_text_quality(local, source_language)
+    archive_q = source_text_quality(archive, source_language)
+    local_junk = (local_q["garbage_token_ratio"] >= 0.18
+                  or local_q.get("fragment_lines", 0) >= 2
+                  or local_q.get("other_indic", 0) >= 4)
+    archive_cleaner = (archive_q["garbage_token_ratio"]
+                       < local_q["garbage_token_ratio"] - 0.05)
+    if archive_score > local_score + margin or \
+            (local_junk and archive_cleaner and archive_score > local_score - 20):
+        return clean_ocr_fragments(archive, source_language), "archive", local_score, archive_score
+    return clean_ocr_fragments(local, source_language), "local", local_score, archive_score
 
 
 def split_archive_ocr_pages(text: str, expected_pages: int | None = None) -> list[str]:

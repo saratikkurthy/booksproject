@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -65,7 +66,7 @@ from .pdf_pages import (
 from .telemetry import TelemetryDB
 from .token_usage import TokenUsageTracker
 from .prose_text import (
-    archive_alignment_warning, choose_cleaner_ocr,
+    archive_alignment_warning, choose_cleaner_ocr, clean_ocr_fragments,
     clean_telugu_transcript, garbled_transcript_issue,
     has_repetition_loop, is_garbage_source, is_telugu_text,
     is_tiny_noncontent, normalize_om_misreads, ocr_candidate_score,
@@ -2964,7 +2965,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                 "archive_text_sha256": (fingerprint(archive_text)
                                         if archive_text is not None
                                         else None),
-                "ocr_fp_version": 2,
+                "ocr_fp_version": 3,
             })
 
         # Legacy (.6 and earlier) global fingerprint, accepted only
@@ -3134,7 +3135,7 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                             if cand_score > ocr_candidate_score(
                                     text, config.source_language) + 20:
                                 text = candidate
-                text = normalize_om_misreads(text)
+                text = clean_ocr_fragments(text, config.source_language)
                 if archive_pages and 1 <= page_no <= len(archive_pages):
                     chosen, src, local_score, arch_score = choose_cleaner_ocr(
                         text, archive_pages[page_no - 1],
@@ -3788,6 +3789,10 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
             elif verse.translation and has_repetition_loop(
                     verse.translation):
                 repair_reason = "translation repetition loop"
+            elif verse.translation and (
+                    verse.translation.count("అస్పష్టంగా ఉంది") >= 2
+                    or re.search(r"[\u0900-\u097f]", verse.translation)):
+                repair_reason = "unclear-marker/Devanagari-fragment repair"
             elif verse.translation and garbled_transcript_issue(
                     verse.translation, "telugu"):
                 repair_reason = ("garbled transcript: "
@@ -4372,15 +4377,18 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
         "garbage_segments": _garbage_n,
         "unclear_markers_in_output": _marker_count,
         "bad_ratio": round(_quality_ratio, 3),
-        "verdict": ("fail" if _quality_ratio >= 0.35 else
-                    "warn" if _quality_ratio >= 0.15 or _marker_count >= 10
+        "marker_ratio": round(_marker_count / max(1, len(verses)), 3),
+        "verdict": ("fail" if _quality_ratio >= 0.35
+                    or _marker_count > max(5, len(verses) // 2) else
+                    "warn" if _quality_ratio >= 0.15 or _marker_count > 2
                     else "pass"),
         "archive_ocr_mode": getattr(config, "archive_ocr_mode", "auto"),
         "archive_ocr_pages_used": list(archive_used_pages),
         "recommendation": (
             "Sample does not pass: try Archive OCR Auto/Prefer, OCR "
             "languages san+hin, DPI 400, correct Split spreads, new "
-            "5-page sample." if _quality_ratio >= 0.15 else ""),
+            "5-page sample." if _quality_ratio >= 0.15
+            or _marker_count > 2 else ""),
     }
     if ocr_quality_report["verdict"] != "pass":
         log(f"QUALITY {ocr_quality_report['verdict'].upper()}: "

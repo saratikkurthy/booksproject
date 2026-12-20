@@ -42,7 +42,8 @@ from .prose_text import (
     clean_telugu_transcript, clean_transcript_text, dominant_script,
     garbled_transcript_issue, has_repetition_loop,
     is_telugu_text,
-    is_tiny_noncontent, is_very_short_source, source_word_count,
+    is_tiny_noncontent, is_very_short_source, repair_unclear_markers,
+    source_word_count,
     split_sentences, split_translation_chunks, translation_length_issue,
     trim_repetition)
 from .quality import bhavam_min_words
@@ -1651,6 +1652,14 @@ def _clean_translation(text: str) -> str:
 
 
 def _finish_prose(verse, text, progress, checkpoint, source):
+    # Deterministic mantra/marker cleanup: transliterate any leftover
+    # Devanagari mantra span to Telugu lipi, drop isolated foreign
+    # fragments, and cap unclear markers by actual source quality.
+    text = repair_unclear_markers(text or "", source,
+                                  verse.source_language or "hindi")
+    text = re.sub(r"[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+)*",
+                  lambda m: devanagari_to_telugu(m.group(0)), text)
+    text = clean_transcript_text(text)
     verse.translation = text
     verse.telugu = text
     verse.pratipadartha = []

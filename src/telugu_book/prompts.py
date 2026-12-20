@@ -658,9 +658,12 @@ Rules:
   summarise, shorten, explain, add commentary or omit sentences.
 - Hindi instructions with Sanskrit mantras: translate the Hindi
   instruction into Telugu, but preserve each mantra/viniyoga as a
-  mantra in Telugu lipi (transliterate, do not paraphrase it away,
-  do not invent missing mantra words). If part of the source is OCR
-  garbage or unreadable, output only "[అస్పష్టంగా ఉంది]" for that part
+  mantra in Telugu lipi (transliterate every readable mantra word
+  exactly, do not paraphrase it away, do not invent missing mantra
+  words, and never leave Devanagari in the output). A readable
+  mantra/viniyoga is NOT unclear: do not put "[అస్పష్టంగా ఉంది]"
+  before, inside or after it. Use that marker at most once in the
+  whole paragraph, only for a truly unreadable OCR-garbage span,
   instead of inventing a story, name or event.
 - Natural, clear Telugu prose in the same paragraph shape and similar
   length (word count) to the source. Never repeat a sentence, phrase
