@@ -58,7 +58,7 @@ class BookStudioUiTests(unittest.TestCase):
                          "payload": payload or {}}, role=role)
 
     def test_build_and_ui(self):
-        self.assertEqual(APP_BUILD, "2026-12-18.11-mantra-marker-quality")
+        self.assertEqual(APP_BUILD, "2026-12-20.23-surya-status-instant")
         for text in ('data-nav="studio"', 'id="view-studio"',
                      "Book Studio", "Preflight &amp; sample",
                      "Segmentation editor", "OCR correction", "Model A/B",

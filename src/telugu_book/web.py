@@ -74,6 +74,8 @@ from .youtube import (TRANSCRIPTION_MODELS, YouTubeCancelled,
                       youtube_setup_status)
 from .youtube_setup import YouTubeToolsInstaller
 from .ocr_setup import TeluguOcrInstaller
+from .surya_setup import SuryaOcrInstaller
+from .vision_ocr import surya_status, surya_available
 from .pdf_pages import telugu_ocr_status
 from . import productive as _prod
 from . import productive_ops as _pops
@@ -243,6 +245,23 @@ def archive_identifier(url: str) -> str | None:
         return None
     match = re.match(r"/(?:details|stream|download)/([^/]+)", parsed.path)
     return urllib.parse.unquote(match.group(1)) if match else None
+
+
+def is_archive_source(job: dict) -> bool:
+    """True only for archive.org item jobs (generic, any book).
+
+    Used to show the one-click "Resume with Prefer Archive OCR"
+    button in My Books; local uploads / direct PDFs / website /
+    YouTube jobs must not show it.  Archive hints (set once the
+    item is resolved) count too, so a job whose stored source URL
+    was a download link still qualifies.
+    """
+    hints = job.get("archive_hints") or {}
+    if hints.get("identifier") or hints.get("full_text_url"):
+        return True
+    return bool(
+        archive_identifier(str(job.get("source_url") or ""))
+        or archive_identifier(str(job.get("resolved_url") or "")))
 
 
 def archive_leaf_hint(url: str) -> int | None:
@@ -826,10 +845,14 @@ def _default_web_options() -> dict:
         "scanned_preserve_tables": cfg.scanned_preserve_tables,
         "scanned_rename_by_title": cfg.scanned_rename_by_title,
         "scanned_bookmarks": cfg.scanned_bookmarks,
+        "scanned_sample_gate": cfg.scanned_sample_gate,
+        "scanned_allow_garbage": cfg.scanned_allow_garbage,
+        "scanned_sample_approved": cfg.scanned_sample_approved,
+        "scanned_ocr_psm": cfg.scanned_ocr_psm,
         "model": None,  # filled from installed Ollama models
         "correction_model": None,
         "review_model": None,
-        "vision_model": None,
+        "vision_model": None, "surya_ocr": False,
         "quality_model": None,
         "workers": cfg.workers,
         "images": cfg.images,
@@ -989,12 +1012,17 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         "scanned_preserve_tables": _bool_from(merged.get("scanned_preserve_tables", False), "scanned_preserve_tables"),
         "scanned_rename_by_title": _bool_from(merged.get("scanned_rename_by_title", False), "scanned_rename_by_title"),
         "scanned_bookmarks": _bool_from(merged.get("scanned_bookmarks", False), "scanned_bookmarks"),
+        "scanned_sample_gate": _bool_from(merged.get("scanned_sample_gate", True), "OCR sample quality gate"),
+        "scanned_allow_garbage": _bool_from(merged.get("scanned_allow_garbage", False), "Allow garbage OCR"),
+        "scanned_sample_approved": _bool_from(merged.get("scanned_sample_approved", False), "Sample approved"),
+        "scanned_ocr_psm": _int_from(merged.get("scanned_ocr_psm", 3), "Scanned OCR PSM", 3, 6),
         "model": _model_from(merged["model"], "Local model")
                  or default_model(),
         "correction_model": _model_from(
             merged["correction_model"], "Correction model"),
         "review_model": _model_from(merged["review_model"], "Review model"),
         "vision_model": _model_from(merged["vision_model"], "Vision model"),
+        "surya_ocr": _bool_from(merged.get("surya_ocr", False), "Surya OCR"),
         "quality_model": _model_from(merged["quality_model"], "Quality model"),
         "workers": _int_from(merged["workers"], "Parallel workers", 1, 64),
         "images": _bool_from(merged["images"], "Images"),
@@ -1085,6 +1113,20 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
     }
     if options["conversion_mode"] == "telugu-text":
         # Plain scanned OCR conversion, distinct from verse mode.
+        # .19: Vision OCR (gemma4:26b) is the default engine for
+        # scanned Telugu old print; text-only correction is OFF by
+        # default because it corrupts bad OCR further (.18 sample).
+        # Explicit fields (stored jobs / UI choices) always win.
+        if "vision_model" not in fields and \
+                options["scanned_ocr_language"] in (
+                    "telugu", "telugu-english", "auto"):
+            options["vision_model"] = "gemma4:26b"
+        if "surya_ocr" not in fields and \
+                options["scanned_ocr_language"] in (
+                    "telugu", "telugu-english", "auto") and surya_available():
+            options["surya_ocr"] = True
+        if "ocr_correction" not in fields:
+            options["ocr_correction"] = False
         options["source_language"] = "telugu"
         options["ocr_langs"] = SCANNED_OCR_LANGUAGES[
             options["scanned_ocr_language"]]
@@ -1146,6 +1188,10 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         scanned_preserve_tables=options["scanned_preserve_tables"],
         scanned_rename_by_title=options["scanned_rename_by_title"],
         scanned_bookmarks=options["scanned_bookmarks"],
+        scanned_sample_gate=options["scanned_sample_gate"],
+        scanned_allow_garbage=options["scanned_allow_garbage"],
+        scanned_sample_approved=options.get("scanned_sample_approved", False),
+        scanned_ocr_psm=options["scanned_ocr_psm"],
         ocr_langs=options["ocr_langs"],
         archive_ocr_mode=options["archive_ocr_mode"],
         dpi=options["dpi"], workers=options["workers"],
@@ -1162,7 +1208,7 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         llm_retries=options["llm_retries"],
         quality_model=options["quality_model"],
         correction_model=options["correction_model"],
-        vision_model=options["vision_model"],
+        vision_model=options["vision_model"], surya_ocr=options["surya_ocr"],
         review_model=options["review_model"],
         split_spreads=options["split_spreads"],
         generation_mode=options["generation_mode"],
@@ -1227,6 +1273,10 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         scanned_preserve_tables=options["scanned_preserve_tables"],
         scanned_rename_by_title=options["scanned_rename_by_title"],
         scanned_bookmarks=options["scanned_bookmarks"],
+        scanned_sample_gate=options["scanned_sample_gate"],
+        scanned_allow_garbage=options["scanned_allow_garbage"],
+        scanned_sample_approved=options.get("scanned_sample_approved", False),
+        scanned_ocr_psm=options["scanned_ocr_psm"],
         ocr=options["ocr"],
         force_ocr=options["force_ocr"],
         ocr_langs=options["ocr_langs"],
@@ -1259,7 +1309,7 @@ def _config_from_options(job: dict, job_dir: Path) -> Config:
         quality_model=options["quality_model"],
         correction_model=options["correction_model"],
         think=options["think"],
-        vision_model=options["vision_model"],
+        vision_model=options["vision_model"], surya_ocr=options["surya_ocr"],
         review_model=options["review_model"],
         show_devanagari=options["show_devanagari"],
         telugu_font=options["telugu_font"],
@@ -1600,6 +1650,7 @@ class JobManager:
             out["token_usage"] = read_token_usage(
                 self.job_dir(job["id"]) / "output")
         out["front_matter_sample"] = front_matter_sample_info(job)
+        out["is_archive_source"] = is_archive_source(job)
         out["stages"] = stages_for_job(job)
         out["stage_label"] = stage_label(job)
         out["queue_position"] = self.job_queue.position(job["id"])
@@ -1626,6 +1677,21 @@ class JobManager:
             return True
         return (match.group(1), int(match.group(2))) < (
             "2026-12-08", 6)
+
+    @staticmethod
+    def _typed_is_stale(job: dict) -> bool:
+        """True when an on-disk fresh typed PDF predates renderer v8 (unshaped Telugu)
+        (original layout + preserved images).  v1/v2 looked scanned;
+        v3 lost layout/images.  Hide until Resume regenerates from
+        OCR/source checkpoints."""
+        if (job.get("options") or {}).get(
+                "conversion_mode") != "telugu-text":
+            return False
+        stats = (job.get("report") or {}).get("typed_pdf_build") or {}
+        try:
+            return int(stats.get("renderer_version") or 0) < 8
+        except (TypeError, ValueError):
+            return True
 
     def _file_sizes(self, job: dict) -> dict:
         """Input vs searchable-PDF sizes for scanned jobs.
@@ -1664,6 +1730,8 @@ class JobManager:
             for key, output_key, filename in (
                     ("text_pdf_bytes", "plain_pdf",
                      f"{name}-plain-text.pdf"),
+                    ("typed_pdf_bytes", "typed_pdf",
+                     f"{name}-fresh-typed.pdf"),
                     ("docx_bytes", "docx", f"{name}.docx"),
                     ("epub_bytes", "epub", f"{name}.epub"),
                     ("page_images_bytes", "page_images",
@@ -1677,6 +1745,13 @@ class JobManager:
         stale = bool(telugu_text and searchable is not None
                      and self._searchable_is_stale(job))
         sizes["searchable_stale"] = stale
+        typed_path = (job_dir / "output"
+                      / f"{name}-fresh-typed.pdf")
+        sizes["typed_stale"] = bool(
+            telugu_text and typed_path.is_file()
+            and self._typed_is_stale(job))
+        if sizes["typed_stale"]:
+            sizes["typed_pdf_bytes"] = None
         report = job.get("report") or {}
         processed = report.get("processed_page_count")
         if not isinstance(processed, int):
@@ -1725,7 +1800,8 @@ class JobManager:
         telugu_text = (job.get("options") or {}).get(
             "conversion_mode") == "telugu-text"
         if telugu_text:
-            # ONE primary download only, plus a small TXT.  No plain
+            # Fresh typed PDF is the ONE primary download; the
+            # searchable original-scanned-look PDF is secondary.
             # text PDF (removed entirely), no Word, no duplicate
             # searchable-scan label, no report/source clutter.
             # A pre-fix searchable PDF (larger than source, scrambled
@@ -1740,9 +1816,14 @@ class JobManager:
             except ValueError:
                 selected = normalize_scanned_outputs(None)
             all_candidates = {
+                "typed_pdf": (
+                    "Download fresh typed PDF (clean typed text, "
+                    "original layout + preserved images, same pages, clickable index)",
+                    f"{name}-fresh-typed.pdf", True),
                 "searchable": (
-                    "Download searchable PDF (same look, smaller)",
-                    f"{name}-searchable-scan.pdf", True),
+                    "Download searchable PDF (original scanned look, "
+                    "smaller)",
+                    f"{name}-searchable-scan.pdf", False),
                 "txt": ("Plain text (TXT)", f"{name}.txt", False),
                 "docx": ("Word document (DOCX, optional)",
                          f"{name}.docx", False),
@@ -1768,9 +1849,28 @@ class JobManager:
                     all_candidates["searchable"] = (
                         all_candidates["searchable"][0],
                         renamed[0].name, True)
-            candidates = [all_candidates[key] for key in selected]
+            # Fresh typed PDF is the primary download, always first;
+            # the searchable original-scanned-look PDF is secondary.
+            priority = ["typed_pdf", "searchable", "txt", "docx",
+                        "epub", "plain_pdf", "page_images", "markdown",
+                        "html", "audio", "chapters"]
+            candidates = [all_candidates[key] for key in priority
+                          if key in selected]
+            # Existing jobs: show fresh typed PDF if already generated
+            # even when their stored outputs predate this feature --
+            # but never a stale v1 typed file that still looked like
+            # a scan; Resume regenerates the clean typed layout.
+            if "typed_pdf" not in selected and (
+                    output / f"{name}-fresh-typed.pdf").is_file() \
+                    and not self._typed_is_stale(job):
+                candidates.insert(0, all_candidates["typed_pdf"])
+            if self._typed_is_stale(job):
+                candidates = [c for c in candidates
+                              if not c[1].endswith("-fresh-typed.pdf")]
             if self._searchable_is_stale(job):
-                candidates = candidates[1:]
+                candidates = [c for c in candidates
+                              if not c[1].endswith(
+                                  "-searchable-scan.pdf")]
         else:
             candidates = [
                 ("Telugu book (PDF)", f"{name}.pdf", True),
@@ -1919,7 +2019,7 @@ class JobManager:
             {
                 "conversion_mode": "telugu-text",
                 "scanned_ocr_language": scanned_lang,
-                "scanned_outputs": "searchable,txt",
+                "scanned_outputs": "searchable,typed_pdf,txt",
                 "scanned_pdf_quality": "balanced",
                 "source_language": "telugu",
                 "title": f"{title} — Text PDF only",
@@ -1928,11 +2028,11 @@ class JobManager:
                 "sample": False,
                 "ocr": True,
                 "force_ocr": bool(options_in.get("force_ocr")),
-                "ocr_correction": False,
+                "ocr_correction": True,
                 "images": False,
                 "include_glossary": False,
                 "model": "", "quality_model": "", "review_model": "",
-                "vision_model": "", "correction_model": "",
+                "vision_model": "", "correction_model": options_in.get("correction_model") or options_in.get("model") or "qwen3:32b-q4_K_M",
                 "dpi": options_in.get("dpi") or 300,
                 "preprocess": options_in.get("preprocess", True),
                 "split_spreads": options_in.get("split_spreads") or "auto",
@@ -4731,7 +4831,7 @@ def _ollama_models_detailed(
 
 class WebApp:
     def __init__(self, data_dir: Path = Path("web-data"),
-                 youtube_installer=None, telugu_ocr_installer=None,
+                 youtube_installer=None, telugu_ocr_installer=None, surya_installer=None,
                  **manager_kwargs):
         self.manager = JobManager(Path(data_dir), **manager_kwargs)
         # One-click YouTube tools setup; exposed only to localhost.
@@ -4740,6 +4840,7 @@ class WebApp:
         # One-click Telugu OCR (tesseract + tel) setup; localhost only.
         self.telugu_ocr_installer = telugu_ocr_installer or \
             TeluguOcrInstaller()
+        self.surya_installer = surya_installer or SuryaOcrInstaller()
         self.port = 8765
         self._client_ip_override: str | None = None  # tests simulate LAN
         self._code_lock = threading.Lock()
@@ -5017,6 +5118,8 @@ class WebApp:
                                   "start/resume the book.",
                          "install": app.youtube_installer.state()}, 409)
                     return False
+                if app.surya_installer.running:
+                    self.send_json({"error": "Surya OCR is installing. Wait for setup to finish, then start/resume the book.", "install": app.surya_installer.state()}, 409); return False
                 if app.telugu_ocr_installer.running:
                     self.send_json(
                         {"error": "Telugu OCR is installing. Wait for "
@@ -5122,12 +5225,16 @@ class WebApp:
                             self.is_local and self.role == "admin")
                         payload["can_install_telugu_ocr"] = bool(
                             self.is_local and self.role == "admin")
+                        payload["can_install_surya_ocr"] = bool(
+                            self.is_local and self.role == "admin")
+                        payload["surya_ocr"] = surya_status()
                         # Install log/state is shown only on the Mac.
                         if self.is_local:
                             payload["youtube_install"] = \
                                 app.youtube_installer.state()
                             payload["telugu_ocr_install"] = \
                                 app.telugu_ocr_installer.state()
+                            payload["surya_install"] = app.surya_installer.state()
                         self.send_json(payload)
                     elif path == "/api/setup/youtube":
                         if not self.require_local_admin():
@@ -5144,6 +5251,11 @@ class WebApp:
                                 app.telugu_ocr_installer.state(),
                             "telugu_ocr": telugu_ocr_status(),
                             "can_install": True})
+                    elif path == "/api/setup/surya-ocr":
+                        if not self.require_local_admin(): return
+                        refresh = (urllib.parse.parse_qs(parsed.query)
+                                   .get("refresh") or [""])[0] == "1"
+                        self.send_json({"install": app.surya_installer.state(), "surya_ocr": surya_status(force=refresh), "can_install": True})
                     elif path == "/api/models":
                         query = urllib.parse.parse_qs(parsed.query)
                         url = (query.get("llm_url") or
@@ -5712,6 +5824,16 @@ class WebApp:
                                  "install": state}, 409)
                             return
                         self.send_json({"install": state}, 202)
+                    elif path == "/api/setup/surya-ocr/install":
+                        self.read_body()
+                        if not self.require_local_admin(): return
+                        active = manager.active_work()
+                        if active:
+                            self.send_json({"error": f"A book is queued/running ({active[0]}). Wait or stop it before installing Surya OCR.", "install": app.surya_installer.state()}, 409); return
+                        started, state = app.surya_installer.start()
+                        if not started:
+                            self.send_json({"error": "Surya OCR is already installing. Watch the install log below.", "install": state}, 409); return
+                        self.send_json({"install": state}, 202)
                     elif path == "/api/precheck/youtube":
                         if not self.require_role("create"):
                             return
@@ -5958,7 +6080,7 @@ class WebApp:
                                 self.send_json({"deleted": deleted})
                             else:
                                 raise ValueError("Unknown notes action")
-                    elif path in {"/api/scanned-tools", "/api/scanned-preview"}:
+                    elif path in {"/api/scanned-tools", "/api/scanned-preview", "/api/ocr-sample-check"}:
                         if not self.require_role("create"):
                             return
                         content_type = self.headers.get("Content-Type", "")
@@ -5969,7 +6091,26 @@ class WebApp:
                         for _k, (_fn, data) in pdf_files:
                             if not data.startswith(b"%PDF-"):
                                 raise ValueError("Selected file is not a PDF")
-                        if path == "/api/scanned-preview":
+                        if path == "/api/ocr-sample-check":
+                            import tempfile as _tf
+                            from .precheck import ocr_sample_preflight
+                            lang = fields.get("scanned_ocr_language") or "telugu"
+                            if lang not in SCANNED_OCR_LANGUAGES:
+                                lang = "telugu"
+                            with _tf.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                                tmp.write(pdf_files[0][1][1]); tmp_path = Path(tmp.name)
+                            try:
+                                result = ocr_sample_preflight(
+                                    tmp_path, language=lang,
+                                    ocr_langs=SCANNED_OCR_LANGUAGES[lang],
+                                    vision_model=(fields.get(
+                                        "vision_model") or None),
+                                    surya=fields.get("surya_ocr") in ("1","true","on","yes"))
+                                result.pop("vision_texts", None)
+                                self.send_json(result)
+                            finally:
+                                tmp_path.unlink(missing_ok=True)
+                        elif path == "/api/scanned-preview":
                             import base64 as _b64, io as _io, tempfile as _tf
                             from .pdf_pages import render_page as _render
                             with _tf.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
@@ -6795,7 +6936,10 @@ def health(backend: str = "ollama",
                    "no mlx-whisper/faster-whisper/openai-whisper "
                    "installed — needed only for YouTube books. "
                    + yt["setup_hint"])})
-    return {"checks": checks, "youtube": yt,
+    surya = surya_status()
+    checks.append({"label": "Surya OCR", "ok": surya["ready"], "optional": True,
+        "detail": "installed and ready (default for Telugu scanned if ticked)" if surya["ready"] else "not installed — Settings & Access → Setup status → Install Surya OCR (~1.4 GB model)"})
+    return {"checks": checks, "youtube": yt, "surya_ocr": surya,
             "telugu_ocr": tel_ocr, "build": APP_BUILD}
 
 
@@ -7838,6 +7982,14 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <p>Turn a scanned PDF into a <b>searchable PDF that looks like the original scan</b>, compressed smaller, with text you can select and copy in reading order.</p>
    <div class="scan-badges"><span>Same look</span><span>Smaller file</span><span>Selectable text</span><span>Plain OCR only — no translation</span></div>
   </div>
+  <div class="installbox" id="suryaTopCard" style="border:2px solid var(--accent,#7c5c00);margin:12px 0">
+   <h3 style="margin:0 0 6px">OCR engine — Surya OCR</h3>
+   <p class="muted" style="margin:0">Recommended for Telugu old print. One click installs llama.cpp + surya-ocr + <b>~1.4 GB model</b> and verifies it. Sample gate then compares Surya vs Vision vs Tesseract on pages 1, 2, 5, 51.</p>
+   <div class="installprogress"><div class="bar"><i id="suryaTopProgress" style="width:0%"></i></div><span id="suryaTopPercent">0%</span></div>
+   <div id="suryaTopStatus" class="muted" role="status">Checking Surya OCR…</div>
+   <button id="installSuryaOcrTop" type="button" style="margin-top:10px;font-size:16px;padding:10px 20px">Install Surya OCR</button>
+   <pre id="suryaTopLog" aria-label="Surya OCR install log" hidden></pre>
+  </div>
   <div id="teluguOcrSetupHint" class="setupbanner" role="status">Checking Telugu OCR (tesseract tel)…</div>
   <h3 style="margin:4px 0 10px;font-size:20px">Convert a new scanned PDF</h3>
   <div class="dropzone" id="scannedDropzone" role="button" tabindex="0" aria-label="Choose or drop a scanned PDF">
@@ -7880,12 +8032,18 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
      <option value="hindi">Hindi (Devanagari)</option>
      <option value="sanskrit">Sanskrit (Devanagari)</option>
     </select>
-    <label class="check"><input id="scannedVision" type="checkbox"> <b>Vision-model OCR</b> (optional, uses correction model below)</label>
-    <label class="check"><input id="scannedCorrection" type="checkbox"> <b>Local-LLM OCR correction</b> (optional, slower)</label>
-    <div id="scannedCorrectionModelWrap" hidden>
-     <label>Correction model</label>
+    <label class="check"><input id="scannedSurya" type="checkbox"> <b>Surya OCR</b> (default for Telugu scanned when installed — sample gate compares Surya vs Vision vs Tesseract on pages 1, 2, 5, 51; cleaner wins) <span id="suryaSetupHint" class="muted"></span></label>
+    <label class="check"><input id="scannedVision" type="checkbox" checked> <b>Vision OCR</b> (default for Telugu old print — reads the page image in horizontal strips with the model below, gemma4:26b)</label>
+    <label class="check"><input id="scannedCorrection" type="checkbox"> <b>Local-LLM OCR correction</b> (OFF by default — text correction corrupts bad OCR; Vision OCR replaces it)</label>
+    <label class="check"><input id="scannedSampleGate" type="checkbox" checked> <b>OCR sample quality gate</b> — before a long run, test OCR variants on 5 sample pages, use the best, and stop if the sample is garbage</label>
+    <label class="check"><input id="scannedAllowGarbage" type="checkbox"> <b>Convert anyway</b> even if the OCR sample is garbage (not recommended)</label>
+    <label class="check"><input id="scannedSampleApproved" type="checkbox"> <b>Sample approved</b> — I checked pages 1–5 (cover/contents/body); allow full book</label>
+    <button type="button" id="ocrSampleCheckBtn">Check OCR sample (pages 1, 2, 5, 51)</button>
+    <div id="ocrSampleResult" class="helptext" aria-live="polite"></div>
+    <div id="scannedCorrectionModelWrap">
+     <label>Vision OCR model</label>
      <select id="scannedCorrectionModel" data-model-role="correction_model" data-blank="Choose a model"></select>
-     <p class="helptext">Proofreads OCR only — no translation. Off = raw OCR, no model needed.</p>
+     <p class="helptext">Vision OCR model (default gemma4:26b if installed) transcribes page images locally — no translation. Sample gate compares it with Tesseract and uses the cleaner; if the vision model is unavailable the sample stops with the remedy instead of typing junk. Fresh typed PDF is DOCX-first via LibreOffice so Telugu conjuncts shape correctly. Optional Surya OCR (~1.4 GB download) is compared automatically only if already installed — it is never downloaded without your approval.</p>
     </div>
    </div>
   </div>
@@ -7898,7 +8056,8 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   </div>
   <div class="scan-card" style="margin-top:13px"><h3>Outputs</h3>
    <div class="output-list">
-    <label class="check"><input type="checkbox" id="outSearchable" checked disabled> <b>Searchable PDF (same look, smaller)</b> — always included, the main download</label>
+    <label class="check"><input type="checkbox" id="outSearchable" checked disabled> <b>Searchable PDF (original scanned look, smaller)</b> — always included; keeps the scan image look (secondary download)</label>
+    <label class="check"><input type="checkbox" id="outTypedPdf" checked> <b>Fresh typed PDF</b> — clean white typed pages, no scanned dots/lines/shadows; original layout, headings, columns and page numbers preserved, images/diagrams/tables kept at original location; same pages, clickable index/bookmarks</label>
     <label class="check"><input type="checkbox" id="outTxt" checked> Plain text (TXT)</label>
     <label class="check"><input type="checkbox" id="outDocx"> Word document (DOCX, optional)</label>
     <label class="check"><input type="checkbox" id="outEpub"> EPUB (optional)</label>
@@ -7956,6 +8115,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <strong id="progressText" style="flex:0 0 58px;text-align:right">0%</strong></div>
   <div id="tokenUsage" style="margin:4px 0 10px;font-size:16px"></div>
   <div class="row"><button id="resume" disabled>Resume</button>
+  <button type="button" class="secondary" id="resumePreferArchive" hidden disabled>Resume with Prefer Archive OCR</button>
   <button id="stopImages" disabled>Stop</button></div>
   <details class="compact" style="margin-top:16px"><summary>Details — stages, log detail, more actions</summary>
   <div id="jobTitle" class="muted"></div>
@@ -7979,6 +8139,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Parallel workers for resume / new / unfinished pages</label>
   <select id="moreWorkers" data-scope="more" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <label class="check"><input id="moreForceOcr" data-scope="more" data-option="force_ocr" type="checkbox"> <b>Force OCR</b> — tick for Varuna / damaged Devanagari text layer (ignore digital text, OCR every page)</label>
+  <label>Archive.org OCR text</label><select id="moreArchiveOcrMode" data-scope="more" data-option="archive_ocr_mode"><option value="auto" selected>Auto — use per page only if cleaner than local OCR</option><option value="prefer">Prefer Archive OCR when usable</option><option value="off">Off — local OCR only</option></select><p class="helptext">For archive.org books, Prefer uses Archive's OCR when usable; Auto uses it per page only if cleaner.</p>
   <details class="advanced"><summary>Advanced options</summary>
   <p class="muted">Every processing option is here. Defaults are sensible; changing some options on Resume redoes only the affected checkpoints (for example OCR settings redo OCR, model settings redo generation).</p>
   <label>Book title</label><input id="moreTitle" data-scope="more" data-option="title" type="text" value="" placeholder="" >
@@ -8015,7 +8176,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Split two-page spreads</label><select id="moreSplitSpreads" data-scope="more" data-option="split_spreads"><option value="auto" selected>Auto</option><option value="always">Always</option><option value="never">Never</option></select>
   <label>Scan DPI</label><input id="moreDpi" data-scope="more" data-option="dpi" type="number" value="300" placeholder="" min="150" max="600">
   <label>OCR languages (blank = automatic)</label><input id="moreOcrLangs" data-scope="more" data-option="ocr_langs" type="text" value="" placeholder="san+hin / tel / hin / eng" >
-  <p class="helptext">Hindi instructions + Sanskrit mantras: leave blank — each page cross-checks hin vs san+hin and keeps the cleaner OCR. Type san+hin only to force it.</p><label>Archive.org OCR text</label><select data-scope="more" data-option="archive_ocr_mode"><option value="auto" selected>Auto — use per page only if cleaner than local OCR</option><option value="prefer">Prefer Archive OCR when usable</option><option value="off">Off — local OCR only</option></select>
+  <p class="helptext">Hindi instructions + Sanskrit mantras: leave blank — each page cross-checks hin vs san+hin and keeps the cleaner OCR. Type san+hin only to force it.</p>
   <label class="check"><input id="moreOcrOnly" data-scope="more" data-option="ocr_only" type="checkbox"> OCR only — save raw OCR text, no translation/book</label>
   <h3>Book content</h3>
   <label>Vivaranam/summary minimum words (blank = automatic)</label><input id="moreSummaryMinWords" data-scope="more" data-option="summary_min_words" type="number" value="" placeholder="" min="1" max="10000">
@@ -8255,6 +8416,14 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div id="teluguOcrInstallStatus" class="muted" role="status">Checking Telugu OCR…</div>
   <button id="installTeluguOcr" style="margin-top:12px" disabled>Install Telugu OCR</button>
   <pre id="teluguOcrInstallLog" aria-label="Telugu OCR install log" hidden></pre>
+ </div>
+ <div class="installbox" id="suryaInstallBox">
+  <h3>Surya OCR</h3>
+  <p class="muted" style="margin:0">One click installs <b>llama.cpp</b> (Homebrew, if needed), <b>surya-ocr</b> into this app .venv, downloads the <b>~1.4 GB</b> Surya model and verifies it. Several minutes; keep Mac awake/online. Localhost/admin only. After verified, Scanned PDF sample gate compares Surya vs Vision vs Tesseract.</p>
+  <div class="installprogress"><div class="bar"><i id="suryaInstallProgress" style="width:0%"></i></div><span id="suryaInstallPercent">0%</span></div>
+  <div id="suryaInstallStatus" class="muted" role="status">Checking Surya OCR…</div>
+  <button id="installSuryaOcr" style="margin-top:12px">Install Surya OCR</button>
+  <pre id="suryaInstallLog" aria-label="Surya OCR install log" hidden></pre>
  </div></details>
  <details class="compact" id="accessCard" hidden><summary>Access from other devices</summary>
  <div id="accessInfo" class="muted">Checking…</div>
@@ -8283,7 +8452,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  </div>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>Create → Telugu Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
-  <li>For a scanned Telugu PDF you only want as text: <b>Create → Text PDF only</b> menu (separate from Telugu Book), choose the PDF file or link, Sample first, Start conversion. The searchable PDF (same look, smaller) is always the main download; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
+  <li>For a scanned Telugu PDF you only want as text: <b>Create → Text PDF only</b> menu (separate from Telugu Book), choose the PDF file or link, Sample first, Start conversion. The fresh typed PDF (clean typed pages, original layout + preserved images) is the main download and the searchable PDF (original scanned look, smaller) is secondary; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, tick <b>Sample</b>, leave Pages blank and click <b>Pre-check</b> — Pages auto-fills with a 5-page body sample (e.g. 5-9, skipping cover/front matter); verify it, then Process. Or enter explicit body Pages. Blank Pages without Sample means the full book. Website: first 12 paragraphs; YouTube: first minutes.</li>
   <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
@@ -8367,7 +8536,7 @@ if(['failed','error'].includes(j.status))return 'Something went wrong — see th
 return `${j.status} · ${p}%`}
 function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
 if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
-if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?((j.file_sizes||{}).searchable_stale?'<b>What next:</b> tap Resume to regenerate the searchable PDF (same look, smaller); the old larger PDF is hidden.':'<b>What next:</b> download the searchable PDF (same look, smaller).'):'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
+if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?(((j.file_sizes||{}).typed_stale||(j.file_sizes||{}).searchable_stale)?'<b>What next:</b> tap Resume to regenerate the fresh typed PDF; the old file is hidden.':'<b>What next:</b> download the fresh typed PDF (clean typed pages, original layout + images).'):'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
 if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
 if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
 return'<b>What next:</b> open My Books and tap Resume.'}
@@ -8450,9 +8619,10 @@ let mode='local',selected=null,jobs=[],stages=[],events=null,verses=[],imagesLis
 let scannedQuery='',scannedFilter='all',scannedSort='recent';
 let canInstallYoutubeTools=false,youtubeToolsReady=false,youtubeInstallTimer=null;
 let canInstallTeluguOcr=false,teluguOcrReady=false,teluguOcrInstallTimer=null;
+let canInstallSurya=false,suryaReady=false,suryaInstallTimer=null;
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtSize(n){return n>1e6?(n/1e6).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
-const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,sample_reason:'',max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',archive_ocr_mode:'auto',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
+const DEFAULT_OPTIONS={title:'',subtitle:'',source_note:'',introduction:'',pages:'',sample:false,sample_reason:'',max_verses:'',output_name:'telugu-book',source_language:'sanskrit',conversion_mode:'book',scanned_pdf_quality:'balanced',scanned_ocr_language:'telugu',scanned_outputs:'searchable,typed_pdf,txt',model:'',correction_model:'',review_model:'',vision_model:'',quality_model:'',workers:'4',images:true,image_frequency:'scene',image_every:'12',image_model:'Tongyi-MAI/Z-Image-Turbo',image_size:'1024',image_style:'authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark',ocr:true,force_ocr:false,ocr_langs:'',archive_ocr_mode:'auto',ocr_correction:true,preprocess:true,split_spreads:'auto',dpi:'300',ocr_only:false,quality_review:true,generation_mode:'single',review_mode:'flagged',think:false,summary_min_words:'',show_devanagari:true,llm_backend:'ollama',llm_url:'http://127.0.0.1:11434',llm_timeout:'900',llm_retries:'3',telugu_font:'Noto Serif Telugu',devanagari_font:'Noto Serif Devanagari',retry_failed:true,fresh_restart:false,website_crawl:false,website_max_chapters:'60',include_glossary:true,youtube_use_captions:false,youtube_transcription_engine:'auto',youtube_transcription_model:'large-v3',youtube_show_timestamps:false,youtube_cleanup_transcript:true,youtube_max_videos:'20',youtube_section_minutes:'10',youtube_sample_minutes:'10'};
 const IMAGE_PRESET_IDS=['Tongyi-MAI/Z-Image-Turbo','black-forest-labs/FLUX.2-klein-4B','Qwen/Qwen-Image-2512','stabilityai/stable-diffusion-xl-base-1.0'];
 function collectOptions(scope){const o={};document.querySelectorAll(`[data-scope="${scope}"][data-option]`).forEach(el=>{o[el.dataset.option]=el.type==='checkbox'?el.checked:el.value});if(o.image_model==='__custom__'){const custom=document.querySelector(`[data-custom-image-model="${scope}"]`);o.image_model=custom?custom.value.trim():''}return o}
 function ensureOption(el,value){if(el.tagName==='SELECT'&&value&&![...el.options].some(o=>o.value===String(value))){const o=document.createElement('option');o.value=value;o.textContent=value;el.appendChild(o)}}
@@ -8499,7 +8669,7 @@ function applyModelPreset(scope,preset){const models=installedModelNames();const
  updateModelGuidance()}
 document.addEventListener('change',e=>{if(e.target.matches&&e.target.matches('select[data-model-role]')){updateModelGuidance();const scope=e.target.dataset.scope;const preset=document.querySelector('select[data-model-preset="'+scope+'"]');if(preset&&scope)preset.value='custom'}
  if(e.target.matches&&e.target.matches('select[data-model-preset]'))applyModelPreset(e.target.dataset.modelPreset,e.target.value)});
-let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true;updateModelGuidance()}
+let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M';if(el.id==='scannedCorrectionModel'&&models.includes('gemma4:26b'))cur='gemma4:26b'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true;updateModelGuidance()}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
 $('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');$('tabImport').onclick=()=>setMode('import');
 function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';$('importPane').hidden=m!=='import';
@@ -8577,6 +8747,16 @@ async function installTeluguOcr(){
  }catch(e){alert(e.message);await health()}
 }
 $('installTeluguOcr').onclick=installTeluguOcr;
+function openSuryaInstall(){showView('settings');$('healthDetails').open=true;setTimeout(()=>{const b=$('installSuryaOcr');if(b){b.scrollIntoView({behavior:'smooth',block:'center'});if(!b.disabled)b.focus()}},80)}
+window.openSuryaInstall=openSuryaInstall;
+function renderSuryaInstall(state){const btn=$('installSuryaOcr'),status=$('suryaInstallStatus'),log=$('suryaInstallLog');if(!btn||!status)return;const s=state||{status:'idle',progress:suryaReady?100:0,message:suryaReady?'Surya OCR installed and ready.':'Surya OCR is not installed yet.',log:[]};const p=Math.max(0,Math.min(100,Math.round(s.progress||0)));$('suryaInstallProgress').style.width=p+'%';$('suryaInstallPercent').textContent=p+'%';status.innerHTML=`<span class="${s.status==='succeeded'?'ok':s.status==='failed'?'bad':''}">${esc(s.message||'')}</span>${s.next_step?`<br><b>Next:</b> ${esc(s.next_step)}`:''}`;const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;btn.disabled=!!s.running||suryaReady;btn.textContent=s.running?'Installing Surya OCR…':suryaReady?'Surya OCR installed ✓':'Install Surya OCR';const tb=$('installSuryaOcrTop'),ts=$('suryaTopStatus'),tl=$('suryaTopLog');if(tb){tb.disabled=btn.disabled;tb.textContent=btn.textContent}if(ts)ts.innerHTML=status.innerHTML;const tp=$('suryaTopProgress'),tpc=$('suryaTopPercent');if(tp)tp.style.width=p+'%';if(tpc)tpc.textContent=p+'%';if(tl){tl.hidden=log.hidden;tl.textContent=log.textContent;tl.scrollTop=tl.scrollHeight}if(s.running&&!suryaInstallTimer)suryaInstallTimer=setInterval(pollSuryaInstall,1500);if(!s.running&&suryaInstallTimer){clearInterval(suryaInstallTimer);suryaInstallTimer=null}}
+async function fetchSuryaStatus(refresh){const c=new AbortController();const t=setTimeout(()=>c.abort(),5000);try{const r=await fetch('/api/setup/surya-ocr'+(refresh?'?refresh=1':''),{signal:c.signal});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||('Status check failed ('+r.status+')'));return d}finally{clearTimeout(t)}}
+function renderSuryaStatusError(e){const msg=(e&&e.name==='AbortError')?'Surya status check timed out after 5 seconds.':(e&&e.message||'Could not check Surya OCR status');console.warn('Surya OCR status:',msg);const html='<span class="bad">'+esc(msg)+'</span> <button type="button" onclick="checkSuryaStatus(true)">Retry check</button>';for(const id of ['suryaInstallStatus','suryaTopStatus']){const el=$(id);if(el)el.innerHTML=html}for(const id of ['installSuryaOcr','installSuryaOcrTop']){const b=$(id);if(b&&!suryaReady){b.disabled=false;b.textContent='Install Surya OCR'}}}
+async function checkSuryaStatus(refresh){try{const d=await fetchSuryaStatus(refresh);canInstallSurya=!!d.can_install;const so=d.surya_ocr||{};suryaReady=!!so.ready;console.info('Surya OCR status',so);const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched)sc.checked=true;const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed';renderSuryaInstall(d.install&&d.install.status!=='idle'?d.install:null);if(!d.install||d.install.status==='idle'){const html=suryaReady?'<span class="ok">Surya OCR installed and ready.</span>':esc(so.detail||'Surya OCR is not installed yet.');for(const id of ['suryaInstallStatus','suryaTopStatus']){const el=$(id);if(el)el.innerHTML=html}}return d}catch(e){renderSuryaStatusError(e);return null}}
+window.checkSuryaStatus=checkSuryaStatus;
+async function pollSuryaInstall(){const d=await checkSuryaStatus(false);if(!d){if(suryaInstallTimer){clearInterval(suryaInstallTimer);suryaInstallTimer=null}return}if(d.install&&!d.install.running){await checkSuryaStatus(true);toast(d.install.status==='succeeded'?'Surya OCR installed and verified — run scanned sample':'Surya OCR setup needs attention — see install log');health()}}
+async function installSuryaOcr(){if(!confirm('Install Surya OCR on this Mac?\n\nDownloads llama.cpp/surya-ocr and ~1.4 GB model, then verifies. Several minutes; keep Mac awake/online and do not start a book until finished.'))return;const btn=$('installSuryaOcr');btn.disabled=true;btn.textContent='Installing Surya OCR…';try{const r=await fetch('/api/setup/surya-ocr/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(d.install)renderSuryaInstall(d.install);if(!r.ok)throw Error(d.error||'Could not start Surya OCR setup');toast('Installing Surya OCR — watch install log');if(!suryaInstallTimer)suryaInstallTimer=setInterval(pollSuryaInstall,1500)}catch(e){alert(e.message);await checkSuryaStatus(true)}}
+$('installSuryaOcr').onclick=installSuryaOcr;$('installSuryaOcrTop').onclick=installSuryaOcr;
 async function health(){const o=collectOptions('new');const q=new URLSearchParams({llm_backend:o.llm_backend,llm_url:o.llm_url,model:o.model,source_language:o.source_language,ocr_langs:o.ocr_langs,image_model:o.image_model,conversion_mode:'book'});const r=await fetch('/api/health?'+q);const d=await r.json();
 $('healthDetails').open=d.checks.some(c=>!c.ok&&!c.optional);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label)}</b>${c.optional?' (optional)':''} · ${esc(c.detail)}${c.ok||c.optional?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
 const bad=d.checks.filter(c=>!c.ok&&!c.optional);
@@ -8586,6 +8766,7 @@ renderYoutubeInstall(d.youtube_install);
 const to=d.telugu_ocr||{};canInstallTeluguOcr=!!d.can_install_telugu_ocr;teluguOcrReady=!!(to.tesseract&&to.tel);
 const th=$('teluguOcrSetupHint');if(th){th.hidden=false;th.classList.toggle('ready',teluguOcrReady);th.innerHTML=teluguOcrReady?'✓ Telugu OCR ready: tesseract + Telugu (tel) pack.':`⚠ <b>Telugu OCR is not installed yet:</b> tesseract ${to.tesseract?'✓':'✗'} · Telugu (tel) ${to.tel?'✓':'✗'}.<br>${canInstallTeluguOcr?'Install it in one click, then start/Resume the same job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install Telugu OCR. Family/editor/viewer access cannot install tools.'}${canInstallTeluguOcr?'<br><button type="button" onclick="openTeluguOcrInstall()">Open Settings to install Telugu OCR</button>':''}`}
 renderTeluguOcrInstall(d.telugu_ocr_install);
+const so=d.surya_ocr||{};canInstallSurya=!!d.can_install_surya_ocr;suryaReady=!!so.ready;const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched)sc.checked=true;const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed; <button type="button" onclick="openSuryaInstall()">Install Surya OCR</button>';renderSuryaInstall(d.surya_install);
 const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
 const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
@@ -8622,19 +8803,22 @@ if(selectId)selectJob(selectId);else if(selected)renderJob(jobs.find(j=>j.id===s
 window.selectJob=async id=>{selected=id;const known=(jobs||[]).find(j=>j.id===id);if(known&&isScannedJob(known))localStorage.setItem('teluguBookLastScannedJob',id);const r=await fetch('/api/jobs/'+id);const d=await r.json();if(d.job&&isScannedJob(d.job))localStorage.setItem('teluguBookLastScannedJob',id);
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
 function isScannedJob(j){return !!j&&(j.options||{}).conversion_mode==='telugu-text'}
-function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;if(pct==null)return `Searchable PDF (same look) ${fmtSize(primary)} — sample/partial pages, so no % against the full scanned PDF`;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';const base=fs.is_partial&&fs.comparison_input_bytes?`Scanned share for ${fs.processed_pages}/${fs.total_pages} pages ~${fmtSize(fs.comparison_input_bytes)}`:`Scanned PDF ${fmtSize(fs.input_pdf_bytes)}`;return `${base} → Searchable PDF (same look) ${fmtSize(primary)} (${change})`}
+function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;if(pct==null)return `Searchable PDF (original scanned look) ${fmtSize(primary)} — sample/partial pages, so no % against the full scanned PDF`;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';const base=fs.is_partial&&fs.comparison_input_bytes?`Scanned share for ${fs.processed_pages}/${fs.total_pages} pages ~${fmtSize(fs.comparison_input_bytes)}`:`Scanned PDF ${fmtSize(fs.input_pdf_bytes)}`;return `${base} → Searchable PDF (original scanned look) ${fmtSize(primary)} (${change})`}
 window.resumeScannedJob=async id=>{selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating the searchable PDF; finished OCR is reused');await selectJob(id);showView('scanned')};
-function scannedDownloadHtml(j){const primary=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const others=(j.downloads||[]).filter(d=>d!==primary);const othersHtml=others.length?'<div>'+others.map(d=>`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">↓ ${esc(d.label)} (${fmtSize(d.size)})</a>`).join(' · ')+'</div>':'';
-if(primary){const text=sizeCompareText(j);return `<div class="scanned-download"><a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(primary.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download searchable PDF (same look, smaller)${text?`<br><small>${esc(text)} — text is selectable/copyable</small>`:''}</span><span class="dlsize">${fmtSize(primary.size)}</span></a>${othersHtml}</div>`}
-if(['running','queued','downloading'].includes(j.status))return `<div class="scanned-download"><span class="muted">Converting… the searchable PDF will appear here when ready.</span>${othersHtml}</div>`;
-return `<div class="download-error" role="alert"><b>${(j.file_sizes||{}).searchable_stale?'Old searchable PDF hidden.':'Searchable PDF is missing.'}</b> ${(j.file_sizes||{}).searchable_stale?'It was built before the smaller same-look fix, so it is not offered for download.':'It could not be built or has not been generated yet.'} Resume this job to regenerate the searchable PDF; finished OCR checkpoints are reused.<br><button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button>${othersHtml}</div>`}
+window.resumeTypedPdf=async id=>{selected=id;const job=jobs.find(x=>x.id===id);const cur=((job&&job.options&&job.options.scanned_outputs)||'searchable,txt');const list=Array.isArray(cur)?cur:String(cur).split(',');if(!list.includes('typed_pdf'))list.push('typed_pdf');const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{scanned_outputs:list}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — generating fresh typed PDF; finished OCR is reused');await selectJob(id);showView('scanned')};
+function scannedDownloadHtml(j){const searchable=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const typed=(j.downloads||[]).find(d=>/-fresh-typed\.pdf$/i.test(d.name));const others=(j.downloads||[]).filter(d=>d!==searchable&&d!==typed);const running=['running','queued','downloading'].includes(j.status);
+const typedHtml=typed?`<a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(typed.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download fresh typed PDF<br><small>Clean typed pages — original layout + preserved images · no scanned dots/lines · same pages · clickable index · ${esc(typed.name)}</small></span><span class="dlsize">${fmtSize(typed.size)}</span></a>`:(running?'':`<div class="download-error"><b>${(j.file_sizes||{}).typed_stale?'Old fresh typed PDF hidden — it lost original layout/images. Resume regenerates with layout + images preserved.':'Fresh typed PDF not generated yet.'}</b> Resume this job to create the clean typed PDF from finished OCR checkpoints (no re-OCR if boxes are saved).<br><button type="button" onclick="resumeTypedPdf('${j.id}')">Resume to generate fresh typed PDF</button></div>`);
+const searchableHtml=searchable?`<div><a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(searchable.name)}">↓ Download searchable PDF (original scanned look, smaller) (${fmtSize(searchable.size)})</a>${sizeCompareText(j)?`<br><small class="muted">${esc(sizeCompareText(j))} — this one keeps the scan image look; text is selectable/copyable</small>`:''}</div>`:((j.file_sizes||{}).searchable_stale&&!running?`<div class="download-error"><b>Old searchable PDF hidden.</b> It was built before the smaller same-look fix. <button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button></div>`:'');
+const othersHtml=others.length?'<div>'+others.map(d=>`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">↓ ${esc(d.label)} (${fmtSize(d.size)})</a>`).join(' · ')+'</div>':'';
+if(running&&!typed&&!searchable)return `<div class="scanned-download"><span class="muted">Converting… the fresh typed PDF will appear here when ready.</span>${othersHtml}</div>`;
+return `<div class="scanned-download">${typedHtml}${searchableHtml}${othersHtml}</div>`}
 function scannedStatusHtml(j){const pct=Math.round(j.progress||0);const r=j.report||{};const fs=j.file_sizes||{};
 let html=`<b>${esc(j.title)}</b> · ${esc(j.status)} · ${pct}%<div class="scan-progress"><i style="width:${pct}%"></i></div>${esc(j.detail||'')}`;
 const pages=r.page_status||[];if(pages.length)html+=`<div class="pagechips">${pages.map(pg=>`<span class="pagechip ${pg.status==='unreadable'?'unreadable':''}">p${pg.page} ${pg.status==='unreadable'?'unreadable':'✓'}</span>`).join('')}</div>`;
-if(fs.input_pdf_bytes&&fs.searchable_scan_pdf_bytes){const base=fs.comparison_input_bytes||fs.input_pdf_bytes;const w=Math.max(3,Math.min(100,Math.round(fs.searchable_scan_pdf_bytes/base*100)));html+=`<div class="sizecards"><div class="sizecard"><small>Scanned PDF${fs.is_partial?' (processed share)':''}</small><b>${fmtSize(base)}</b><div class="sizebar"><i style="width:100%"></i></div></div><div class="sizecard"><small>Searchable PDF (same look)</small><b>${fmtSize(fs.searchable_scan_pdf_bytes)}</b><div class="sizebar"><i style="width:${w}%"></i></div><small>${esc(sizeCompareText(j))}</small></div></div>`}
+if(fs.input_pdf_bytes&&fs.searchable_scan_pdf_bytes){const base=fs.comparison_input_bytes||fs.input_pdf_bytes;const w=Math.max(3,Math.min(100,Math.round(fs.searchable_scan_pdf_bytes/base*100)));html+=`<div class="sizecards"><div class="sizecard"><small>Scanned PDF${fs.is_partial?' (processed share)':''}</small><b>${fmtSize(base)}</b><div class="sizebar"><i style="width:100%"></i></div></div><div class="sizecard"><small>Searchable PDF (original scanned look)</small><b>${fmtSize(fs.searchable_scan_pdf_bytes)}</b><div class="sizebar"><i style="width:${w}%"></i></div><small>${esc(sizeCompareText(j))}</small></div></div>`}
 if(r.preview_text)html+=`<div class="previewbox"><b>First page text preview</b>\n${esc(r.preview_text)}</div>`;
 return html+scannedDownloadHtml(j)}
-function scannedStatusGroup(j){if(['queued','running','downloading'].includes(j.status))return'working';if(['failed','error'].includes(j.status))return'failed';if(j.status==='done'&&!(j.file_sizes||{}).searchable_stale&&(j.downloads||[]).some(d=>/-searchable-scan\.pdf$/i.test(d.name)))return'ready';return'resume'}
+function scannedStatusGroup(j){if(['queued','running','downloading'].includes(j.status))return'working';if(['failed','error'].includes(j.status))return'failed';if(j.status==='done'&&(j.downloads||[]).some(d=>/-fresh-typed\.pdf$/i.test(d.name)||/-searchable-scan\.pdf$/i.test(d.name)))return'ready';return'resume'}
 function scannedDate(j){const d=new Date(j.created_at||j.updated_at||'');return isNaN(d)?'':d.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'})}
 window.convertTextPdf=async id=>{if(!confirm('Convert only the source PDF to a searchable Text PDF?\n\nFast OCR only — no translation, no meanings, no images. The original book job is untouched; finished OCR is reused. If another job is running, this queues after it (stop that job first to run this now).'))return;const r=await fetch(`/api/jobs/${id}/convert-text-pdf`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Could not start Text PDF conversion');return}toast('Text PDF only conversion queued — watch it in Scanned PDF → Text PDF');await loadJobs(d.job.id);showView('scanned')};
 window.selectScannedBook=async(id,action)=>{await selectJob(id);showView('scanned');if(action==='edit'){document.querySelector('[data-scan-tab="editor"]')?.click();$('scanEditorPage').value=1;$('scanEditorLoad').click()}else if(action==='open'){$('scannedStatus')?.scrollIntoView({behavior:'smooth',block:'center'})}};
@@ -8670,9 +8854,10 @@ const idx=jobStages.findIndex(s=>s[0]===j.stage);
 $('stages').innerHTML=jobStages.map((s,i)=>`<div class="stage ${i<idx||j.status==='done'?'done':i===idx?'active':''}">${i<idx||j.status==='done'?'✓ ':''}${esc(s[1])}</div>`).join('');
 const r=j.report;$('stats').innerHTML=r?(r.source_type==='youtube'?`YouTube ${(r.youtube&&r.youtube.videos||[]).length} video(s) · transcript: ${esc(r.youtube?r.youtube.transcript_source||'audio':'audio')} · language ${esc(r.source_language||'')} · `:`Pages ${esc((r.pages_processed||[]).join(', '))} ·`)+` Chapters ${r.chapters} · Verses/paragraphs ${r.verses_found} · Unreadable ${r.unreadable_verses} · Failed ${r.failed_verses} · Quality-flagged ${r.quality_flagged_verses??0} · Images ${r.images_generated_or_reused} generated/reused${r.images_regenerated?`, ${r.images_regenerated} regenerated`:''}, ${r.images_skipped} skipped${r.image_warning?' · '+esc(r.image_warning):''}${r.bhavam_regenerated?` · Bhavam ${r.bhavam_regenerated} regenerated`:''}${r.bhavam_warning?' · '+esc(r.bhavam_warning):''}`:'';
 renderSizeCompare(j);
-const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'Main download: the searchable PDF that looks like the original scan, compressed smaller, with selectable text. Optional outputs you selected are below it.':'Telugu PDF, Word document, report and source files appear here when available.';
+const scannedJob=isScannedJob(j);['epubAudioCard','regenBhavamCard','regenImagesCard'].forEach(id=>{const el=$(id);if(el)el.hidden=scannedJob});const dlIntro=$('downloadsIntro');if(dlIntro)dlIntro.textContent=scannedJob?'Main download: fresh typed PDF (clean typed pages, original layout + preserved images, same pages, clickable index). Secondary: searchable PDF (original scanned look, smaller). Optional outputs are below.':'Telugu PDF, Word document, report and source files appear here when available.';
 $('downloads').innerHTML=scannedJob?scannedDownloadHtml(j):((j.downloads||[]).length?(j.downloads||[]).map(d=>`<a href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>${esc(d.label)}</span><span class="dlsize">${fmtSize(d.size)}</span></a>`).join(''):'<div class="empty">No downloads yet for this job.</div>');
 $('ask').disabled=j.status!=='done';$('resume').disabled=['queued','running','downloading'].includes(j.status);
+const _pa=$('resumePreferArchive');if(_pa){_pa.hidden=!j.is_archive_source;_pa.disabled=!j.is_archive_source||['queued','running','downloading'].includes(j.status);_pa.title=_pa.disabled?'Already running':'Resume this archive.org book preferring Archive OCR when usable'}
 $('delete').disabled=['queued','running','downloading'].includes(j.status);
 $('addPages').disabled=['queued','running','downloading'].includes(j.status)||!j.options.pages||['website','youtube'].includes(j.source_type);
 const runningJob=['queued','running','downloading'].includes(j.status);
@@ -8746,17 +8931,18 @@ scannedFile.onchange=()=>{const fs=[...scannedFile.files];scannedFileInfo(fs[0])
 ['dragenter','dragover'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.add('dragover')}));
 ['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));
 scannedDz.addEventListener('drop',e=>{const files=[...e.dataTransfer.files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');if(!files.length){alert('Please drop PDF file(s).');return}try{const dt=new DataTransfer();files.forEach(f=>dt.items.add(f));scannedFile.files=dt.files}catch(err){}scannedFileInfo(files[0]);if(files.length>1)$('scannedFileInfo').innerHTML+=` · <b>${files.length} PDFs queued in batch</b>`});
+$('ocrSampleCheckBtn').onclick=async()=>{const f=$('scannedPdfFile').files[0];const box=$('ocrSampleResult');if(!f){box.textContent='Choose a scanned PDF file first, then check the OCR sample.';return}box.textContent='Checking Surya vs Vision vs Tesseract on pages 1, 2, 5, 51 — this can take a few minutes on old print…';const fd=new FormData();fd.append('pdf',f);fd.append('scanned_ocr_language',$('scannedOcrLanguage').value);if($('scannedVision').checked)fd.append('vision_model',$('scannedCorrectionModel').value||'gemma4:26b');if($('scannedSurya').checked)fd.append('surya_ocr','1');try{const r=await fetch('/api/ocr-sample-check',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw Error(d.error);box.innerHTML=`<b>${esc(d.summary)}</b><br>`+d.variants.map(v=>`${esc(v.label)}: garbage ${Math.round(v.mean_garbage*100)}%${v.seconds_per_page?`, ${v.seconds_per_page}s/page`:''}`).join('<br>')+(d.verdict==='pass'?'':'<br>'+esc(d.remedy))}catch(e){box.textContent='OCR sample check failed: '+e.message}};
 $('scannedCorrection').onchange=$('scannedVision').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!($('scannedCorrection').checked||$('scannedVision').checked)};
 $('startScanned').onclick=()=>{const files=[...$('scannedPdfFile').files];const file=files[0];const url=$('scannedPdfUrl').value.trim();let pages=$('scannedPages').value.trim();if($('scannedSample').checked&&!pages){pages='1-5';$('scannedPages').value=pages}const err=$('scannedError');err.style.display='none';
 const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
 if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
 if(!file&&!url)return fail('Choose a scanned PDF file, or paste a PDF link.');
 if(pages&&!/^\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*$/.test(pages))return fail('Pages should look like 1-5 or 1-5,10-12 — or leave blank for the full PDF.');
-const correction=$('scannedCorrection').checked;const correctionModel=correction?$('scannedCorrectionModel').value:'';
+if(!$('scannedSample').checked&&!$('scannedSampleApproved').checked&&!$('scannedAllowGarbage').checked&&(!pages||pages.includes('-')))return fail('Sample first: tick Sample first for pages 1–5, check cover/contents/body, then tick Sample approved for the full book (or Convert anyway to override).');const correction=$('scannedCorrection').checked;const correctionModel=correction?$('scannedCorrectionModel').value:'';
 const vision=$('scannedVision').checked;const visionModel=vision?$('scannedCorrectionModel').value:'';if((correction||vision)&&!$('scannedCorrectionModel').value)return fail('Choose a model, or untick correction/vision OCR.');
-const outputs=['searchable'];if($('outTxt').checked)outputs.push('txt');if($('outDocx').checked)outputs.push('docx');if($('outEpub').checked)outputs.push('epub');if($('outPlainPdf').checked)outputs.push('plain_pdf');if($('outPageImages').checked)outputs.push('page_images');if($('outMarkdown').checked)outputs.push('markdown');if($('outHtml').checked)outputs.push('html');if($('outAudio').checked)outputs.push('audio');if($('outChapters').checked)outputs.push('chapters');
+const outputs=['searchable'];if($('outTypedPdf').checked)outputs.push('typed_pdf');if($('outTxt').checked)outputs.push('txt');if($('outDocx').checked)outputs.push('docx');if($('outEpub').checked)outputs.push('epub');if($('outPlainPdf').checked)outputs.push('plain_pdf');if($('outPageImages').checked)outputs.push('page_images');if($('outMarkdown').checked)outputs.push('markdown');if($('outHtml').checked)outputs.push('html');if($('outAudio').checked)outputs.push('audio');if($('outChapters').checked)outputs.push('chapters');
 const quality=document.querySelector('input[name=scannedQuality]:checked')?.value||'balanced';
-const options={conversion_mode:'telugu-text',scanned_pdf_quality:quality,scanned_ocr_language:$('scannedOcrLanguage').value,scanned_outputs:outputs,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:correction,images:false,include_glossary:false,model:correctionModel,quality_model:'',review_model:'',vision_model:visionModel,correction_model:correctionModel,scanned_cleanup:$('scanCleanup').value,scanned_remove_blank:$('scanRemoveBlank').checked,scanned_remove_duplicates:$('scanRemoveDuplicates').checked,scanned_crop_margins:$('scanCrop').checked,scanned_deskew:$('scanDeskew').checked,scanned_remove_header_footer:$('scanHeaderFooter').checked,scanned_spellcheck:$('scanSpellcheck').checked,scanned_preserve_tables:$('scanTables').checked,scanned_rename_by_title:$('scanRename').checked,scanned_bookmarks:$('scanBookmarks').checked};
+const options={conversion_mode:'telugu-text',scanned_pdf_quality:quality,scanned_ocr_language:$('scannedOcrLanguage').value,scanned_outputs:outputs,source_language:'telugu',pages,sample:$('scannedSample').checked,ocr_correction:correction,images:false,include_glossary:false,model:visionModel||correctionModel,quality_model:'',review_model:'',vision_model:visionModel,surya_ocr:$('scannedSurya').checked,correction_model:correctionModel,scanned_cleanup:$('scanCleanup').value,scanned_remove_blank:$('scanRemoveBlank').checked,scanned_remove_duplicates:$('scanRemoveDuplicates').checked,scanned_crop_margins:$('scanCrop').checked,scanned_deskew:$('scanDeskew').checked,scanned_remove_header_footer:$('scanHeaderFooter').checked,scanned_spellcheck:$('scanSpellcheck').checked,scanned_preserve_tables:$('scanTables').checked,scanned_rename_by_title:$('scanRename').checked,scanned_bookmarks:$('scanBookmarks').checked,scanned_sample_gate:$('scannedSampleGate').checked,scanned_allow_garbage:$('scannedAllowGarbage').checked,scanned_sample_approved:$('scannedSampleApproved').checked};
 const btn=$('startScanned');btn.disabled=true;btn.textContent='Starting…';
 const done=async job=>{await loadJobs(job.id);toast('Conversion started — watch progress here');showView('scanned')};
 if(url){fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...options,source_type:'url',url})}).then(async r=>{const d=await r.json();if(!r.ok)throw Error(d.error);await done(d.job)}).catch(e=>alert(e.message)).finally(()=>{btn.disabled=false;btn.textContent='▶ Start conversion'});return}
@@ -8784,9 +8970,11 @@ $('chat').innerHTML+=`<div class="msg assistant">${esc(d.answer)}<div class="sou
 $('chatStatus').textContent=d.timing?`Answer ready in ${d.timing.total_seconds}s (search ${d.timing.search_seconds}s, model ${d.timing.model_seconds}s${d.timing.tokens_per_second?`, ${d.timing.output_tokens} output tokens at ${d.timing.tokens_per_second} tokens/sec`:''}).`:'Answer ready.'}catch(e){$('chatStatus').textContent=e.message}
 $('ask').disabled=false;$('chat').scrollTop=$('chat').scrollHeight};
 window.processBodySample=async(id,pages)=>{if(!confirm(`Process body sample ${pages} in this same job? Checkpoints for already-processed pages are reused; front-matter pages stay excluded from the body.`))return;const options=(id===selected)?collectOptions('more'):{};const r=await fetch(`/api/jobs/${id}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pages,options})});const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;await selectJob(id);showView('log')};
-$('resume').onclick=async()=>{const options=collectOptions('more');const _cur=(jobs||[]).find(x=>x.id===selected);if(_cur&&_cur.front_matter_sample&&String(options.pages||'')===String(_cur.front_matter_sample.selected_pages||'')){if(!confirm(_cur.front_matter_sample.warning+'\n\nResume reruns the same front-matter pages. OK = rerun front matter anyway; Cancel = use the Process body sample button instead.'))return;options.confirm_front_matter_sample=true}if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
+async function resumeSelectedJob(forcePreferArchive){if(forcePreferArchive){const _sel=document.querySelector('[data-scope="more"][data-option="archive_ocr_mode"]');if(_sel)_sel.value='prefer'}const options=collectOptions('more');if(forcePreferArchive)options.archive_ocr_mode='prefer';const _cur=(jobs||[]).find(x=>x.id===selected);if(_cur&&_cur.front_matter_sample&&String(options.pages||'')===String(_cur.front_matter_sample.selected_pages||'')){if(!confirm(_cur.front_matter_sample.warning+'\n\nResume reruns the same front-matter pages. OK = rerun front matter anyway; Cancel = use the Process body sample button instead.'))return;options.confirm_front_matter_sample=true}if(options.fresh_restart&&!confirm('Fresh restart will archive old checkpoints and redo everything. Continue?'))return;
 const r=await fetch(`/api/jobs/${selected}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});
-const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;toast('Resumed — finished work is kept');selectJob(selected);showView('log')};
+const d=await r.json();if(!r.ok){alert(d.error);return}moreModelJob=null;toast(forcePreferArchive?'Resumed with Prefer Archive OCR — finished work is kept where checkpoints still match':'Resumed — finished work is kept');selectJob(selected);showView('log')}
+$('resume').onclick=()=>resumeSelectedJob(false);
+$('resumePreferArchive').onclick=()=>resumeSelectedJob(true);
 $('addPages').onclick=async()=>{const pages=$('morePages').value.trim();const options=collectOptions('more');
 if(!confirm(`Add pages ${pages||'full book'} to this same job using ${options.model} for new/unfinished pages? Completed checkpoints are kept.`))return;
 const r=await fetch(`/api/jobs/${selected}/add-pages`,{method:'POST',headers:{'Content-Type':'application/json'},
@@ -9406,7 +9594,7 @@ $('s3TranslitExportBtn').onclick=()=>runS3('s3TranslitResult','transliteration',
 $('s3DuplicatesBtn').onclick=()=>runS3('s3DuplicatesResult','duplicates',{threshold:+$('s3DupThreshold').value||0.85});
 
 showView(location.hash.slice(1)||'dashboard');
-updateSummary();health();loadJobs();loadAccess();
+updateSummary();checkSuryaStatus(false);health();loadJobs();loadAccess();
 </script></body></html>
 """
 INDEX_HTML = INDEX_HTML.replace("__APP_BUILD__", APP_BUILD)

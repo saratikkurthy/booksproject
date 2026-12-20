@@ -78,6 +78,7 @@ from .prompts import (
 from .quality import needs_rerun, quality_flags
 from .segmentation import segment_pages
 from .telugu_text import (UNREADABLE_PAGE, build_searchable_pdf,
+                          build_typed_pdf,
                           build_text_docx, clean_ocr_text, plain_text,
                           script_letter_count, split_blocks,
                           telugu_letter_count)
@@ -1695,7 +1696,11 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         return script_letter_count(text, ocr_language)
 
     correction_model = config.correction_model or config.llm_model
-    if config.ocr_correction and llm is None:
+    if config.ocr_correction and (config.vision_model or config.surya_ocr):
+        # Vision replaces text correction (see gate below); do not
+        # health-check / load the correction model at all.
+        pass
+    elif config.ocr_correction and llm is None:
         llm = LocalLLM(config.llm_backend, correction_model,
                        config.llm_url, timeout=config.llm_timeout,
                        retries=config.llm_retries, think=False)
@@ -1716,12 +1721,134 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         f"{'ON' if config.force_ocr else 'off'}; correction model "
         f"{correction_model}; workers {config.effective_workers}")
     input_hash = sha256_file(config.input_pdf)
+    # Sample-first OCR quality gate: before a long run, OCR 5 sample
+    # pages with variants, apply the winner, and stop if even the
+    # winner is garbage and no correction/vision will clean it.
+    if (len(pages) > 10 and not config.sample_mode
+            and not config.scanned_sample_approved
+            and not config.scanned_allow_garbage):
+        raise RuntimeError(
+            "Sample-first: full scanned conversion blocked until a "
+            "5-page sample is approved. Tick Sample first (pages 1-5), "
+            "check cover/contents/body, then Resume/Process full with "
+            "Sample approved ticked — or tick Convert anyway to "
+            "override explicitly.")
+    log(f"OCR correction: {'ON model '+correction_model if config.ocr_correction else 'OFF'}; "
+        f"vision: {config.vision_model or 'off'}; surya: {'ON' if config.surya_ocr else 'off'}; sample approved: "
+        f"{config.scanned_sample_approved}")
+    ocr_sample = None
+    gate_vision_texts: dict[int, str] = {}
+    if (config.scanned_sample_gate and config.ocr
+            and (len(pages) > 10 or config.vision_model or config.surya_ocr)):
+        from .precheck import ocr_sample_preflight
+        log("OCR sample quality gate: testing Tesseract variants"
+            + (f" vs Vision OCR ({config.vision_model})"
+               if config.vision_model else "")
+            + (" vs Surya OCR" if config.surya_ocr else "")
+            + " on sample pages 1, 2, 5, 51 before converting...")
+        try:
+            if config.vision_model:
+                _gate_llm = LocalLLM(
+                    config.llm_backend, config.vision_model,
+                    config.llm_url, timeout=config.llm_timeout,
+                    retries=1, think=False)
+                _ok, _detail = _gate_llm.health()
+                if not _ok:
+                    raise RuntimeError(_detail)
+            else:
+                _gate_llm = None
+            ocr_sample = ocr_sample_preflight(
+                config.input_pdf, language=ocr_language,
+                ocr_langs=config.ocr_langs,
+                split_spreads=config.split_spreads, log=log,
+                vision_model=config.vision_model,
+                vision_llm=_gate_llm,
+                llm_backend=config.llm_backend,
+                llm_url=config.llm_url,
+                surya=config.surya_ocr,
+                sample_pages=None)
+        except Exception as exc:
+            if config.vision_model and not config.scanned_allow_garbage:
+                from .vision_ocr import vision_remedy
+                raise RuntimeError(vision_remedy(
+                    config.vision_model, str(exc))) from exc
+            log(f"OCR sample gate could not run ({exc}); continuing "
+                "with the selected OCR settings")
+            ocr_sample = None
+        if ocr_sample:
+            best = ocr_sample["best"]
+            log(f"OCR sample gate: {ocr_sample['summary']}")
+            if best.get("engine") == "surya":
+                config.surya_ocr = True; config.vision_model = None
+                gate_vision_texts = {int(k): v for k, v in
+                    (ocr_sample.get("vision_texts") or {}).items()}
+                log(f"OCR engine chosen by sample: Surya OCR "
+                    f"(cleaner, {best.get('seconds_per_page',0)}s/page); "
+                    f"{len(gate_vision_texts)} sample page(s) reused")
+            elif best.get("engine") == "vision":
+                config.surya_ocr = False
+                config.vision_model = (best.get("vision_model")
+                                       or config.vision_model)
+                gate_vision_texts = {
+                    int(k): v for k, v in
+                    (ocr_sample.get("vision_texts") or {}).items()}
+                log(f"OCR engine chosen by sample: Vision OCR "
+                    f"{config.vision_model} (cleaner than Tesseract); "
+                    f"{len(gate_vision_texts)} sample page(s) reused")
+            else:
+                config.dpi = int(best["dpi"])
+                config.preprocess = bool(best["preprocess"])
+                config.scanned_ocr_psm = int(best["psm"])
+                if ocr_language == "telugu":
+                    config.ocr_langs = best["langs"]
+                config.surya_ocr = False
+                if config.vision_model and not ocr_sample.get(
+                        "vision_error"):
+                    log("OCR engine chosen by sample: Tesseract "
+                        f"{best['label']} scored cleaner than Vision "
+                        f"OCR {config.vision_model}; using Tesseract")
+                    config.vision_model = None
+                if not ocr_sample.get("vision_error"):
+                    log(f"OCR settings applied from sample: {best['label']}")
+            if (ocr_sample["verdict"] == "fail"
+                    and not config.scanned_allow_garbage
+                    and (ocr_sample.get("vision_error") or ocr_sample.get("surya_error")
+                         or not config.ocr_correction)):
+                raise RuntimeError(
+                    "OCR sample quality gate FAILED: "
+                    f"{ocr_sample['summary']}. Converting "
+                    f"{len(pages)} pages now would type garbage as "
+                    "clean text. Remedy: " + ocr_sample["remedy"])
+            if ocr_sample["verdict"] != "pass":
+                log("WARNING: OCR sample is "
+                    f"{ocr_sample['verdict'].upper()} "
+                    f"(garbage {best['mean_garbage']:.0%}). "
+                    + ocr_sample["remedy"])
+    # Vision replaces text-only correction: qwen correction of bad
+    # OCR made Sarat's .18 sample worse, so never run both.
+    if (config.vision_model or config.surya_ocr) and config.ocr_correction:
+        log("Text-only OCR correction OFF: Vision OCR "
+            f"{config.vision_model} replaces it (correction of bad "
+            "OCR corrupts text further)")
+        config.ocr_correction = False
+    if config.vision_model and not gate_vision_texts:
+        # No gate reuse (gate off / full run): verify the vision
+        # model before OCR-ing pages, stop with remedy if missing.
+        from .vision_ocr import vision_remedy
+        _vision_check = LocalLLM(
+            config.llm_backend, config.vision_model, config.llm_url,
+            timeout=config.llm_timeout, retries=1, think=False)
+        _ok, _detail = _vision_check.health()
+        if not _ok and not config.scanned_allow_garbage:
+            raise RuntimeError(vision_remedy(
+                config.vision_model, _detail))
+        log(f"Vision OCR model: {config.vision_model} ({_detail})")
 
     def _scanned_fp_data(page_no=None, legacy=False):
         data = {
             "input_sha256": input_hash, "dpi": config.dpi,
             "ocr": config.ocr, "force_ocr": config.force_ocr,
-            "vision_model": config.vision_model,
+            "vision_model": config.vision_model, "surya_ocr": config.surya_ocr,
             "ocr_langs": config.ocr_langs,
             "preprocess": config.preprocess,
             "split": config.split_spreads,
@@ -1735,7 +1862,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             # Per-page, no page range: Process-more-pages reuses
             # finished pages; any OCR setting change redoes OCR.
             data["page"] = page_no
-            data["ocr_fp_version"] = 2
+            data["ocr_fp_version"] = 4
+            data["scanned_ocr_psm"] = config.scanned_ocr_psm
         return data
 
     def source_fp_for(page_no):
@@ -1747,7 +1875,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     # pages for boxes only on Resume; text checkpoints are reused.
     def boxes_fp_for(page_no):
         return fingerprint({"source_fp": source_fp_for(page_no),
-                            "boxes": "tsv-v1"})
+                            "boxes": "tsv-v3"})
 
     boxes_by_page: dict[int, list[dict]] = {}
 
@@ -1756,19 +1884,20 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         if data and data.get("fp") in (
                 boxes_fp_for(page_no),
                 fingerprint({"source_fp": legacy_source_fp,
-                             "boxes": "tsv-v1"})):
+                             "boxes": "tsv-v2"})):
             return data.get("lines") or []
         return None
 
     def compute_boxes(page_no, text):
         lines: list[dict] = []
-        if (config.ocr and not config.vision_model
+        if (config.ocr
                 and text.strip() != UNREADABLE
                 and script_letter_count_lang(text) >= 3):
             try:
                 image = render_page(config.input_pdf, page_no, config.dpi)
                 scale = 72.0 / config.dpi
-                raw_lines = ocr_image_lines(image, config.ocr_langs)
+                raw_lines = ocr_image_lines(image, config.ocr_langs,
+                                            psm=config.scanned_ocr_psm)
                 lines = [{"text": clean_ocr_text(line["text"]),
                           "x": line["x"] * scale, "y": line["y"] * scale,
                           "w": line["w"] * scale, "h": line["h"] * scale,
@@ -1781,10 +1910,14 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                                      "confidence": w.get("confidence")}
                                     for w in line.get("words") or []]}
                          for line in raw_lines
-                         if clean_ocr_text(line["text"])]
+                         if clean_ocr_text(line["text"])
+                         and (line.get("confidence") is None
+                              or line.get("confidence", 0) >= 20)]
                 box_letters = script_letter_count_lang(
                     " ".join(line["text"] for line in lines))
-                if box_letters < 0.6 * script_letter_count_lang(text):
+                if (not config.vision_model
+                        and box_letters
+                        < 0.6 * script_letter_count_lang(text)):
                     log(f"  page {page_no}: OCR line boxes cover only "
                         f"{box_letters} script letters; searchable PDF "
                         "will use estimated line positions")
@@ -1852,43 +1985,41 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                                    config.preprocess)
                 if len(parts) > 1:
                     log("  two-page spread split into 2 pages")
-                if config.vision_model:
-                    import base64 as _b64
-                    import io as _io
+                if page_no in gate_vision_texts:
+                    text = gate_vision_texts[page_no]
+                    log(f"  {'Surya OCR' if config.surya_ocr else 'vision OCR'}: "
+                        f"{len(text)} chars (sample gate, reused)")
+                elif config.surya_ocr:
+                    from .vision_ocr import surya_transcribe_image
+                    text = "\n\n".join(surya_transcribe_image(part)
+                                         for part in parts)
+                    log(f"  Surya OCR: {len(text)} chars")
+                elif config.vision_model:
+                    from .vision_ocr import transcribe_image
                     vision_llm = LocalLLM(
                         config.llm_backend, config.vision_model,
                         config.llm_url, timeout=config.llm_timeout,
                         retries=config.llm_retries, think=False)
                     _attach_usage(vision_llm, checkpoint, "vision_ocr")
-                    texts = []
-                    for part in parts:
-                        img = part.convert("RGB")
-                        if img.width > 1600:
-                            img = img.resize(
-                                (1600, int(img.height * 1600 / img.width)))
-                        buf = _io.BytesIO()
-                        img.save(buf, format="JPEG", quality=90)
-                        texts.append(vision_llm.generate(
-                            f"You transcribe printed {ocr_language} pages exactly.",
-                            "Transcribe every line of this page exactly "
-                            "as printed, preserving line "
-                            "breaks, headings, numbers and punctuation. "
-                            "Do not translate, summarise, correct or "
-                            "add anything. Output only the transcription.",
-                            temperature=0.0, max_tokens=2500,
-                            images=[_b64.b64encode(
-                                buf.getvalue()).decode()]))
-                    text = "\n\n".join(texts)
+                    _set_usage_unit(vision_llm, "page", page_no)
+                    text = "\n\n".join(
+                        transcribe_image(vision_llm, part, ocr_language)
+                        for part in parts)
                     log(f"  vision OCR ({config.vision_model}): "
                         f"{len(text)} chars")
                 else:
                     text = "\n\n".join(
-                        ocr_image(part, config.ocr_langs)
+                        ocr_image(part, config.ocr_langs,
+                                  psm=config.scanned_ocr_psm)
                         for part in parts)
-                    if script_letter_count_lang(text) < 300:
-                        log(f"  OCR yielded only "
-                            f"{script_letter_count_lang(text)} Telugu "
-                            "letters; trying OCR fallback variants")
+                    _quality = source_text_quality(text, ocr_language)
+                    if (script_letter_count_lang(text) < 300
+                            or _quality["verdict"] != "good"):
+                        log(f"  OCR quality {_quality['verdict']} "
+                            f"(garbage "
+                            f"{_quality['garbage_token_ratio']:.0%}, "
+                            f"{script_letter_count_lang(text)} script "
+                            "letters); trying OCR fallback variants")
                         variants = [
                             ("preprocessed, psm 4", parts, 4),
                             ("raw, psm 6",
@@ -1911,9 +2042,12 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                                 continue
                             log(f"    {label}: "
                                 f"{script_letter_count_lang(candidate)} "
-                                "script letters")
-                            if (script_letter_count_lang(candidate)
-                                    > script_letter_count_lang(text)):
+                                "script letters, score "
+                                f"{ocr_candidate_score(candidate, ocr_language):.0f}")
+                            if (ocr_candidate_score(candidate,
+                                                    ocr_language)
+                                    > ocr_candidate_score(text,
+                                                          ocr_language)):
                                 text = candidate
             text = clean_ocr_text(text)
             if script_letter_count_lang(text) < 3:
@@ -1929,6 +2063,13 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         except PipelineCancelled:
             raise
         except Exception as exc:
+            if ((config.vision_model or config.surya_ocr)
+                    and (config.sample_mode or len(pages) <= 10)
+                    and not config.scanned_allow_garbage):
+                from .vision_ocr import vision_remedy
+                raise RuntimeError(vision_remedy(
+                    config.vision_model,
+                    f"page {page_no}: {exc}")) from exc
             # Missing tel pack etc. must stop with the setup guidance,
             # not silently mark every page unreadable.
             if "language pack" in str(exc) or "tesseract not found" \
@@ -1953,6 +2094,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
 
     # Optional local-LLM correction, checkpoint per page.
     corrected_pages: list[tuple[int, str]] = []
+    correction_calls = correction_reused = correction_failures = 0
     for i, (page_no, raw) in enumerate(raw_pages, 1):
         _check_cancelled(config)
         name = f"page-{page_no:04d}.corrected"
@@ -1973,13 +2115,15 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                 and checkpoint.is_failed(name):
             cached = None
         if cached is not None:
+            correction_reused += 1
             log(f"page {i}/{len(raw_pages)}: correction checkpoint reused")
             corrected_pages.append((page_no, cached))
             continue
         if not correction_on:
             corrected = raw
         else:
-            log(f"page {i}/{len(raw_pages)}: OCR correction")
+            correction_calls += 1
+            log(f"page {i}/{len(raw_pages)}: OCR correction call {correction_calls} model {correction_model}")
             _set_usage_unit(llm, "page", page_no)
             correction_error = None
             try:
@@ -1999,6 +2143,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                     "keeping raw OCR text, continuing")
                 corrected = raw
             if correction_error:
+                correction_failures += 1
                 log(f"  page {page_no}: OCR correction repeat-limit/"
                     f"fallback ({correction_error}); marked failed/"
                     "flagged, raw OCR kept, continuing")
@@ -2010,6 +2155,16 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             name, corrected, fp, {"page": page_no})
         log(f"page {i}/{len(raw_pages)}: correction complete")
         corrected_pages.append((page_no, corrected))
+    log(f"OCR correction summary: {correction_calls} model call(s), "
+        f"{correction_reused} checkpoint(s) reused, "
+        f"{correction_failures} failure(s), model {correction_model}")
+    if (config.ocr_correction and correction_calls
+            and correction_failures > max(2, correction_calls * 0.2)
+            and not config.scanned_allow_garbage):
+        raise RuntimeError(
+            f"OCR correction failed on {correction_failures}/"
+            f"{correction_calls} pages; stopping before typing garbage. "
+            "Check Ollama/model, or tick Convert anyway explicitly.")
     (config.output_dir / f"{config.output_name}.corrected.txt").write_text(
         "\n\n".join(f"--- page {n} ---\n{t}"
                      for n, t in corrected_pages),
@@ -2134,7 +2289,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
 
     # Outputs: the searchable PDF (same look as original scan,
     # compressed smaller, line-positioned invisible text) is ALWAYS
-    # generated and is the one primary download.  TXT is on by
+    # generated as the secondary download; the fresh typed PDF
+    # (clean typed pages) is primary.  TXT is on by
     # default; Word/EPUB/plain-text PDF/page images are opt-in only
     # (plain-text PDF reflows text and loses the original look, so it
     # is never a default).  Unselected outputs from earlier runs are
@@ -2144,6 +2300,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     txt_path = out / f"{name}.txt"
     docx_path = out / f"{name}.docx"
     plain_pdf_path = out / f"{name}-plain-text.pdf"
+    typed_pdf_path = out / f"{name}-fresh-typed.pdf"
     epub_path = out / f"{name}.epub"
     images_zip_path = out / f"{name}-page-images.zip"
     markdown_path = out / f"{name}.md"
@@ -2154,7 +2311,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     legacy_plain = out / f"{name}.pdf"
     if legacy_plain.exists():
         legacy_plain.unlink()
-    for key, path in (("txt", txt_path), ("docx", docx_path),
+    for key, path in (("txt", txt_path), ("typed_pdf", typed_pdf_path),
+                      ("docx", docx_path),
                       ("plain_pdf", plain_pdf_path),
                       ("epub", epub_path),
                       ("page_images", images_zip_path),
@@ -2358,6 +2516,50 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             "Resume this job to regenerate the searchable PDF; "
             "finished OCR checkpoints are reused.")
         log(f"ERROR: {overlay_note}")
+    typed_stats = {}
+    typed_error = ""
+    if "typed_pdf" in outputs:
+        # Same page count as selected source pages, even if blank/
+        # duplicate removal changed edited_pages for other outputs.
+        edited_map = dict(edited_pages)
+        _check_cancelled(config)
+        log(f"Working: building fresh typed PDF (clean typed text, "
+            f"benchmark A4 serif layout + preserved images) "
+            f"from {len(pages)} page(s) (no model call)")
+        try:
+            typed_stats = build_typed_pdf(
+                config.input_pdf,
+                [{"page_no": n,
+                  "text": edited_map.get(n, UNREADABLE),
+                  "lines": boxes_by_page.get(n) or []}
+                 for n in pages],
+                typed_pdf_path, title=config.book_title,
+                chapters=detected_chapters,
+                printed_numbers=printed_numbers, log=log,
+                progress=lambda done, total: (
+                    _check_cancelled(config),
+                    log(f"Working: fresh typed PDF page {done}/{total} "
+                        "(no model call)")
+                    if done % 25 == 0 or done == total else None))
+            if not typed_stats.get("page_count_matches"):
+                typed_error = ("Fresh typed PDF page count does not "
+                               "match selected source pages")
+                log(f"ERROR: {typed_error}")
+            else:
+                log(f"Fresh typed PDF written: {typed_pdf_path} "
+                    f"({typed_stats.get('pages')} pages, same count/"
+                    "A4 pages, newly typeset benchmark layout, "
+                    "clickable index/bookmarks, preserved images)")
+        except PipelineCancelled:
+            raise
+        except Exception as exc:
+            typed_error = (f"Fresh typed PDF could not be built "
+                           f"({exc}). Resume this job to regenerate "
+                           "it; finished OCR checkpoints are reused.")
+            output_errors["typed_pdf"] = str(exc)
+            log(f"ERROR: {typed_error}")
+            if typed_pdf_path.exists():
+                typed_pdf_path.unlink()
     unreadable_pages = sum(
         1 for _n, t in edited_pages if t.strip() == UNREADABLE)
     def _bytes(path):
@@ -2456,10 +2658,23 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                  and line["confidence"] < 60)}
             for n, t in edited_pages],
         "ocr_correction": bool(config.ocr_correction),
+        "ocr_sample_gate": ({k: v for k, v in ocr_sample.items() if k != "vision_texts"} if ocr_sample else None),
+        "correction_calls": correction_calls,
+        "correction_reused": correction_reused,
+        "correction_failures": correction_failures,
+        "correction_model": correction_model if config.ocr_correction else "",
         "docx": str(docx_path) if "docx" in outputs
                 and docx_path.is_file() else "",
         "plain_pdf": str(plain_pdf_path) if "plain_pdf" in outputs
                      and plain_pdf_path.is_file() else "",
+        "typed_pdf": str(typed_pdf_path) if "typed_pdf" in outputs
+                     and typed_pdf_path.is_file() else "",
+        "typed_pdf_bytes": _bytes(typed_pdf_path)
+                           if "typed_pdf" in outputs else None,
+        "typed_pdf_build": typed_stats,
+        "typed_pdf_error": typed_error,
+        "typed_pdf_page_count_matches": bool(
+            typed_stats.get("page_count_matches")),
         "epub": str(epub_path) if "epub" in outputs
                 and epub_path.is_file() else "",
         "page_images_zip": str(images_zip_path)
@@ -3025,35 +3240,18 @@ def _run(config, checkpoint, log, llm, image_generator) -> dict:
                     if len(parts) > 1:
                         log("  two-page spread split into 2 pages")
                     if config.vision_model:
-                        import base64 as _b64
-                        import io as _io
+                        from .vision_ocr import transcribe_image
                         vision_llm = LocalLLM(
                             config.llm_backend, config.vision_model,
                             config.llm_url, timeout=config.llm_timeout,
                             retries=config.llm_retries, think=False)
                         _attach_usage(vision_llm, checkpoint, "vision_ocr")
-                        texts = []
-                        for part in parts:
-                            img = part.convert("RGB")
-                            if img.width > 1600:
-                                img = img.resize(
-                                    (1600, int(img.height * 1600 / img.width)))
-                            buf = _io.BytesIO()
-                            img.save(buf, format="JPEG", quality=90)
-                            _lang_name = {"english": "English",
-                                          "hindi": "Hindi Devanagari"}.get(
-                                              config.source_language,
-                                              "Devanagari")
-                            texts.append(vision_llm.generate(
-                                f"You transcribe printed {_lang_name} pages exactly.",
-                                "Transcribe every line of this page exactly as "
-                                f"printed, in {_lang_name}, preserving line breaks, "
-                                "numbers and punctuation. Do not translate, "
-                                "summarise, correct or add anything. Output only "
-                                "the transcription.",
-                                temperature=0.0, max_tokens=2500,
-                                images=[_b64.b64encode(buf.getvalue()).decode()]))
-                        text = "\n".join(texts)
+                        _set_usage_unit(vision_llm, "page", page_no)
+                        text = "\n\n".join(
+                            transcribe_image(
+                                vision_llm, part,
+                                config.source_language)
+                            for part in parts)
                         log(f"  vision OCR ({config.vision_model}): "
                             f"{len(text)} chars")
                     else:

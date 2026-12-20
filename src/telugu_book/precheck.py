@@ -723,3 +723,310 @@ def analyze_youtube_metadata(metadata: dict, *, model: str | None = None,
             "PDF/webpage pre-checks; images/book build excluded.",
         ],
     }
+
+
+# ----------------------------------------------------------------------
+# OCR sample quality gate (scanned PDF -> Text PDF)
+# ----------------------------------------------------------------------
+# .16 converted Sarat's 481-page old Telugu book with one fixed OCR
+# recipe (preprocessed, PSM 6, correction off) and typed the garbage
+# as if it were clean text.  Measured on that book's real pages:
+# raw (no preprocessing) PSM 3/4 with tel scored best, preprocessing
+# hurt, tel+eng was far worse, and cover/contents pages are garbage
+# under every recipe.  So before a long scanned run, OCR a 5-page
+# sample with several variants, score garbage, apply the winner, and
+# stop/warn when even the winner is garbage.
+
+OCR_SAMPLE_PASS_GARBAGE = 0.25
+OCR_SAMPLE_FAIL_GARBAGE = 0.35
+
+
+def ocr_sample_pages(total_pages: int) -> list[int]:
+    """5 sample pages: cover, title/front, contents-ish, two body."""
+    total = max(1, int(total_pages or 1))
+    candidates = [1, 2, 5, 51] if total >= 51 else [1, 2, 5, max(6,total//4), max(7,total//2)]
+    pages: list[int] = []
+    for page in candidates:
+        page = min(page, total)
+        if page not in pages:
+            pages.append(page)
+    return pages
+
+
+def _score_sample_text(text: str, language: str) -> dict:
+    from .prose_text import ocr_candidate_score, source_text_quality
+    # Contents dotted leaders / trailing page numbers are layout, not
+    # garbage; strip them before scoring or every contents page fails.
+    cleaned = re.sub(r"[.·…]{3,}", " ", text or "")
+    cleaned = re.sub(r"(?m)\s+\d{1,4}\s*$", "", cleaned)
+    quality = source_text_quality(cleaned, language)
+    return {
+        "chars": len(text or ""),
+        "garbage_token_ratio": quality["garbage_token_ratio"],
+        "short_token_ratio": quality["short_token_ratio"],
+        "verdict": quality["verdict"],
+        "score": round(ocr_candidate_score(cleaned, language), 1),
+    }
+
+
+def ocr_sample_preflight(path, *, language: str = "telugu",
+                         ocr_langs: str = "tel",
+                         split_spreads: str = "auto",
+                         log=None, vision_model: str | None = None,
+                         vision_llm=None, llm_backend: str = "ollama",
+                         llm_url: str = "http://127.0.0.1:11434",
+                         sample_pages: list[int] | None = None,
+                         surya: bool = False) -> dict:
+    """OCR a 5-page sample with variants; return scores + best recipe.
+
+    Variants: raw/preprocessed x PSM 3/4/6 at 300 DPI, tel+eng when
+    the language is Telugu, then the winner retested at 400 DPI on
+    the body sample pages.  When ``vision_model`` is set (default for
+    scanned Telugu old print), the same sample pages are also
+    transcribed by the local multimodal model and the cleaner engine
+    wins; vision failure is a FAIL verdict with an exact remedy --
+    the sample must stop, not type Tesseract junk.  Never raises for
+    a bad sample: verdict says pass/warn/fail, remedy says what to do.
+    """
+    from .pdf_pages import ocr_image, pdf_page_count, preprocess, render_page
+
+    total = pdf_page_count(Path(path))
+    pages = ([min(max(1, int(n)), total) for n in sample_pages]
+             if sample_pages else ocr_sample_pages(total))
+    pages = list(dict.fromkeys(pages))
+    body_pages = pages[2:] or pages
+    variants = [
+        {"preprocess": False, "psm": 3, "dpi": 300, "langs": ocr_langs},
+        {"preprocess": False, "psm": 4, "dpi": 300, "langs": ocr_langs},
+        {"preprocess": False, "psm": 6, "dpi": 300, "langs": ocr_langs},
+        {"preprocess": True, "psm": 6, "dpi": 300, "langs": ocr_langs},
+        {"preprocess": True, "psm": 4, "dpi": 300, "langs": ocr_langs},
+    ]
+    if language == "telugu" and ocr_langs == "tel":
+        variants.append(
+            {"preprocess": False, "psm": 3, "dpi": 300,
+             "langs": "tel+eng"})
+
+    rendered: dict[tuple[int, int], object] = {}
+
+    def page_image(page: int, dpi: int):
+        key = (page, dpi)
+        if key not in rendered:
+            rendered[key] = render_page(Path(path), page, dpi)
+        return rendered[key]
+
+    def run_variant(variant: dict, sample_pages: list[int]) -> dict:
+        per_page = []
+        for page in sample_pages:
+            image = page_image(page, variant["dpi"])
+            parts = preprocess(image, split_spreads,
+                               variant["preprocess"])
+            text = "\n".join(
+                ocr_image(part, variant["langs"], psm=variant["psm"])
+                for part in parts)
+            scored = _score_sample_text(text, language)
+            scored["page"] = page
+            per_page.append(scored)
+        scored_pages = [p for p in per_page if p["chars"] >= 40]
+        mean_garbage = (
+            sum(p["garbage_token_ratio"] for p in scored_pages)
+            / len(scored_pages)) if scored_pages else 1.0
+        mean_score = (
+            sum(p["score"] for p in scored_pages)
+            / len(scored_pages)) if scored_pages else -1000.0
+        return {
+            **variant,
+            "label": (f"{'preprocessed' if variant['preprocess'] else 'raw'}"
+                      f" PSM {variant['psm']} {variant['langs']}"
+                      f" {variant['dpi']} DPI"),
+            "pages": per_page,
+            "mean_garbage": round(mean_garbage, 3),
+            "mean_score": round(mean_score, 1),
+            "bad_pages": sum(1 for p in scored_pages
+                             if p["verdict"] == "bad"),
+        }
+
+    import time as _time
+    results = []
+    for variant in variants:
+        _t0=_time.time(); result = run_variant(variant, pages); result["seconds"]=round(_time.time()-_t0,1); result["seconds_per_page"]=round(result["seconds"]/max(1,len(pages)),1)
+        results.append(result)
+        if log:
+            log(f"OCR sample: {result['label']}: garbage "
+                f"{result['mean_garbage']:.0%}, score "
+                f"{result['mean_score']:.0f}, {result['seconds_per_page']}s/page")
+    for r in results:
+        r.setdefault("engine", "tesseract")
+    best = max(results, key=lambda r: (r["mean_score"],
+                                       -r["mean_garbage"]))
+    # Vision OCR comparison on the same sample pages (.19: Tesseract
+    # junk + text correction corrupting it further was the .18
+    # sample failure; the multimodal model reads the page image).
+    vision_error = ""
+    vision_texts: dict[int, str] = {}
+    if vision_model:
+        from .vision_ocr import transcribe_page, vision_remedy
+        llm = vision_llm
+        try:
+            if llm is None:
+                from .llm import LocalLLM
+                llm = LocalLLM(llm_backend, vision_model, llm_url,
+                               timeout=900, retries=1, think=False)
+                ok, detail = llm.health()
+                if not ok:
+                    raise RuntimeError(detail)
+            per_page = []; _vt0=_time.time()
+            for page in pages:
+                text = transcribe_page(
+                    llm, Path(path), page, dpi=300,
+                    split_spreads=split_spreads, language=language)
+                vision_texts[page] = text
+                scored = _score_sample_text(text, language)
+                scored["page"] = page
+                per_page.append(scored)
+            scored_pages = [q for q in per_page if q["chars"] >= 40]
+            if not scored_pages:
+                raise RuntimeError(
+                    "vision model returned no readable text on the "
+                    "sample pages")
+            vision_result = {
+                "engine": "vision", "preprocess": False, "psm": 3,
+                "dpi": 300, "langs": ocr_langs,
+                "vision_model": vision_model,
+                "label": f"Vision OCR {vision_model} 300 DPI",
+                "pages": per_page,
+                "mean_garbage": round(
+                    sum(q["garbage_token_ratio"] for q in scored_pages)
+                    / len(scored_pages), 3),
+                "mean_score": round(
+                    sum(q["score"] for q in scored_pages)
+                    / len(scored_pages), 1),
+                "bad_pages": sum(1 for q in scored_pages
+                                 if q["verdict"] == "bad"),
+                "seconds": round(_time.time()-_vt0,1),
+                "seconds_per_page": round((_time.time()-_vt0)/max(1,len(pages)),1),
+            }
+            results.append(vision_result)
+            if log:
+                log(f"OCR sample: {vision_result['label']}: garbage "
+                    f"{vision_result['mean_garbage']:.0%}, score "
+                    f"{vision_result['mean_score']:.0f}, {vision_result['seconds_per_page']}s/page")
+            if (vision_result["mean_score"], -vision_result["mean_garbage"]) >= \
+                    (best["mean_score"], -best["mean_garbage"]):
+                best = vision_result
+        except Exception as exc:
+            vision_error = vision_remedy(vision_model, str(exc))
+            vision_texts = {}
+            if log:
+                log(f"OCR sample: Vision OCR {vision_model} FAILED: "
+                    f"{exc}")
+    # Optional Surya comparison: only when already installed
+    # (its ~1.4 GB model download is approval-gated, never auto).
+    surya_texts: dict[int, str] = {}; surya_error = ""
+    try:
+        from .vision_ocr import surya_available, surya_transcribe_page, SURYA_DOWNLOAD_NOTE
+        if surya and not surya_available():
+            surya_error = SURYA_DOWNLOAD_NOTE
+            if log: log("OCR sample: Surya OCR requested but not installed")
+        elif surya or surya_available():
+            per_page = []; _st0=_time.time()
+            for page in pages:
+                text = surya_transcribe_page(Path(path), page)
+                surya_texts[page] = text
+                scored = _score_sample_text(text, language)
+                scored["page"] = page
+                per_page.append(scored)
+            scored_pages = [q for q in per_page if q["chars"] >= 40]
+            if scored_pages:
+                surya_result = {
+                    "engine": "surya", "preprocess": False, "psm": 3,
+                    "dpi": 300, "langs": ocr_langs,
+                    "label": "Surya OCR 300 DPI",
+                    "pages": per_page,
+                    "mean_garbage": round(
+                        sum(q["garbage_token_ratio"]
+                            for q in scored_pages)
+                        / len(scored_pages), 3),
+                    "mean_score": round(
+                        sum(q["score"] for q in scored_pages)
+                        / len(scored_pages), 1),
+                    "bad_pages": sum(1 for q in scored_pages
+                                     if q["verdict"] == "bad"),
+                    "seconds": round(_time.time()-_st0,1),
+                    "seconds_per_page": round((_time.time()-_st0)/max(1,len(pages)),1),
+                }
+                results.append(surya_result)
+                if log:
+                    log(f"OCR sample: {surya_result['label']}: "
+                        f"garbage {surya_result['mean_garbage']:.0%}, "
+                        f"score {surya_result['mean_score']:.0f}, {surya_result['seconds_per_page']}s/page")
+                if (surya_result["mean_score"],
+                        -surya_result["mean_garbage"]) >= (
+                        best["mean_score"], -best["mean_garbage"]):
+                    best = surya_result
+                    vision_texts = surya_texts
+    except Exception as exc:
+        if surya: surya_error = str(exc)
+        if log:
+            log(f"OCR sample: Surya OCR unavailable/failed: {exc}")
+    # Retest the winner at 400 DPI on body pages only (cover/contents
+    # at 400 DPI are slow and stay garbage under every recipe).
+    if best.get("engine") not in ("vision","surya") and best["dpi"] == 300 and body_pages:
+        variant400 = {**best, "dpi": 400}
+        result400 = run_variant(
+            {k: variant400[k] for k in
+             ("preprocess", "psm", "dpi", "langs")}, body_pages)
+        result400["body_only"] = True
+        results.append(result400)
+        if log:
+            log(f"OCR sample: {result400['label']} (body pages): "
+                f"garbage {result400['mean_garbage']:.0%}, score "
+                f"{result400['mean_score']:.0f}")
+        body300 = [p for p in best["pages"]
+                   if p["page"] in body_pages and p["chars"] >= 40]
+        body300_score = (sum(p["score"] for p in body300)
+                         / len(body300)) if body300 else -1000.0
+        if result400["mean_score"] > body300_score + 20:
+            best = {**best, "dpi": 400,
+                    "label": result400["label"]}
+    garbage = best["mean_garbage"]
+    if surya_error and best.get("engine") != "surya":
+        verdict = "fail"
+    elif vision_error and best.get("engine") != "surya":
+        # Vision was requested (default for old Telugu print) but is
+        # unavailable: stop the sample with the exact remedy rather
+        # than silently falling back to Tesseract junk.
+        verdict = "fail"
+    elif garbage <= OCR_SAMPLE_PASS_GARBAGE and best["bad_pages"] <= 1:
+        verdict = "pass"
+    elif garbage <= OCR_SAMPLE_FAIL_GARBAGE:
+        verdict = "warn"
+    else:
+        verdict = "fail"
+    remedy = surya_error or vision_error or (
+        "Keep Vision OCR ticked (gemma4:26b) for old print -- "
+        "text-only correction corrupts bad OCR further -- then run "
+        "the 5-page sample first and check it before the full book. "
+        "Only tick 'Convert anyway' if you accept garbage text.")
+    return {
+        "total_pages": total,
+        "sample_pages": pages,
+        "variants": results,
+        "best": {**{k: best[k] for k in
+                    ("preprocess", "psm", "dpi", "langs", "label",
+                     "mean_garbage", "mean_score", "bad_pages")},
+                 "engine": best.get("engine", "tesseract"),
+                 "vision_model": best.get("vision_model", ""),
+                 "seconds_per_page": best.get("seconds_per_page", 0)},
+        "verdict": verdict,
+        "remedy": remedy,
+        "vision_error": vision_error, "surya_error": surya_error,
+        # Internal reuse (pipeline): sample-page vision texts so the
+        # sample run does not pay for the same pages twice.  The web
+        # check endpoint strips this before sending JSON.
+        "vision_texts": vision_texts if best.get("engine") in ("vision","surya") else {},
+        "summary": (
+            f"OCR sample pages {pages}: best is {best['label']} "
+            f"(garbage {garbage:.0%}) — {verdict.upper()}"
+            + ("; Vision OCR unavailable" if vision_error else "")),
+    }

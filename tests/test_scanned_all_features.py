@@ -7,7 +7,7 @@ from telugu_book.roles import can
 
 class AllFeaturesTests(unittest.TestCase):
     def test_defaults_unchanged_and_new_outputs(self):
-        self.assertEqual(normalize_scanned_outputs(None), ("searchable","txt"))
+        self.assertEqual(normalize_scanned_outputs(None), ("searchable","typed_pdf","txt"))
         self.assertIn("markdown", normalize_scanned_outputs(["markdown","html","audio","chapters"]))
         d=_default_web_options(); self.assertFalse(d["scanned_remove_blank"]); self.assertTrue(d["scanned_bookmarks"])
     def test_options_parse_advanced(self):

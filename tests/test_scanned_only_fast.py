@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedOnlyFastUiTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-18.11-mantra-marker-quality")
+        self.assertEqual(APP_BUILD, "2026-12-20.23-surya-status-instant")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_dashboard_and_new_book_fast_card(self):
@@ -80,8 +80,8 @@ class ConvertSourceToTextPdfTests(unittest.TestCase):
             opts = new["options"]
             self.assertEqual(opts["conversion_mode"], "telugu-text")
             self.assertEqual(opts["scanned_ocr_language"], "sanskrit")
-            self.assertEqual(list(opts["scanned_outputs"]), ["searchable", "txt"])
-            self.assertFalse(opts["ocr_correction"])
+            self.assertEqual(list(opts["scanned_outputs"]), ["searchable", "typed_pdf", "txt"])
+            self.assertTrue(opts["ocr_correction"])
             self.assertFalse(opts["images"])
             self.assertEqual(new["derived_from"], job["id"])
             new_dir = manager.job_dir(new["id"])
