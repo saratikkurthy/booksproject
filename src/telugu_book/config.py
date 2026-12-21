@@ -25,6 +25,7 @@ DEFAULT_OCR_LANGS = {
 
 # Scanned PDF -> Text PDF page: OCR language choices (label -> the
 # Tesseract language pack string).  Telugu is the default.
+SCANNED_SOURCE_KINDS = ("printed", "handwritten", "mixed")
 SCANNED_OCR_LANGUAGES = {
     "auto": "tel+hin+eng",
     "telugu": "tel",
@@ -177,6 +178,10 @@ class Config:
     # OCR language for the scanned conversion page (see
     # SCANNED_OCR_LANGUAGES); drives ocr_langs in telugu-text mode.
     scanned_ocr_language: str = "telugu"
+    # printed (default, unchanged) | handwritten notes | mixed
+    # printed+handwritten.  Drives OCR engine weights/prompts and
+    # the OCR checkpoint fingerprint.
+    scanned_source_kind: str = "printed"
     # Outputs to generate for a scanned conversion; searchable is
     # always included (see normalize_scanned_outputs).
     scanned_outputs: tuple[str, ...] = DEFAULT_SCANNED_OUTPUTS
@@ -409,6 +414,11 @@ class Config:
             raise ValueError(
                 "Scanned OCR language must be one of: "
                 + ", ".join(SCANNED_OCR_LANGUAGES))
+        self.scanned_source_kind = (
+            self.scanned_source_kind or "printed").strip().lower()
+        if self.scanned_source_kind not in SCANNED_SOURCE_KINDS:
+            raise ValueError(
+                "Scanned source kind must be printed, handwritten or mixed")
         self.scanned_outputs = normalize_scanned_outputs(
             self.scanned_outputs)
         self.scanned_cleanup = (

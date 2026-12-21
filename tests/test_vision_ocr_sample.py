@@ -58,8 +58,8 @@ class VisionDefaultsTests(unittest.TestCase):
         self.assertTrue(opts["ocr_correction"])
         self.assertIn('id="scannedVision" type="checkbox" checked',
                       INDEX_HTML)
-        self.assertNotIn('id="scannedCorrection" type="checkbox" checked',
-                         INDEX_HTML)
+        self.assertIn('id="scannedCorrection" type="checkbox" checked',
+                      INDEX_HTML)
         self.assertIn("gemma4:26b", INDEX_HTML)
 
 
@@ -74,7 +74,7 @@ class VisionGateTests(unittest.TestCase):
                 result = ocr_sample_preflight(
                     src, vision_model="gemma4:26b",
                     vision_llm=FakeVisionLLM("ollama", "gemma4:26b"))
-            self.assertEqual(result["best"]["engine"], "vision")
+            self.assertEqual(result["best"]["engine"], "vote")
             self.assertEqual(result["best"]["vision_model"],
                              "gemma4:26b")
             self.assertTrue(result["vision_texts"])
@@ -129,7 +129,7 @@ class VisionPipelineSampleTests(unittest.TestCase):
             self.assertFalse(report["ocr_correction"])
             self.assertEqual(report["correction_calls"], 0)
             self.assertEqual(
-                report["typed_pdf_build"]["renderer_version"], 8)
+                report["typed_pdf_build"]["renderer_version"], 17)
             typed = Path(report["typed_pdf"])
             self.assertTrue(typed.is_file())
             with fitz.open(typed) as doc:

@@ -1039,3 +1039,14 @@ the clean title, detected language (e.g. Hindi for Hindi instructions
 + Sanskrit mantras), leaf count and whether Archive full OCR text
 exists as a fallback reference. Raw OCR checkpoints from older
 preprocessing are not reused.
+
+## Handwritten notes → Text PDF (.31)
+
+Text PDF only → **What are you converting?** → Printed book /
+Handwritten notes / Mixed printed + handwritten (default Printed,
+unchanged). Handwritten supports Telugu, English, Sanskrit and
+Hindi (plus Auto per page); script is preserved (Telugu/Latin/
+Devanagari), no translation. Vision OCR gemma4:26b is primary,
+Surya cross-checks, Tesseract is tie-break only; uncertain words
+are marked `[unclear: ...]`. Sample first 2–5 pages, check the
+unclear count, then tick Sample approved for the full run.

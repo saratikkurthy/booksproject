@@ -1684,10 +1684,12 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         f"pages {pages[0]}-{pages[-1]}" if len(pages) > 1 else
         f"Input: {config.input_pdf}; processing page {pages[0]}")
     ocr_language = config.scanned_ocr_language
+    source_kind = getattr(config, "scanned_source_kind", "printed") or "printed"
+    handwritten = source_kind in ("handwritten", "mixed")
     outputs = config.scanned_outputs
     log("Mode: Scanned PDF -> Text PDF (plain OCR conversion; "
         "no translation, pratipadartha or images)")
-    log(f"OCR language: {ocr_language} ({config.ocr_langs}); "
+    log(f"Source kind: {source_kind}; OCR language: {ocr_language} ({config.ocr_langs}); "
         f"outputs: {', '.join(outputs)}")
     log(f"OCR languages: {config.ocr_langs}; local-LLM OCR correction: "
         + ("on" if config.ocr_correction else
@@ -1696,7 +1698,14 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         return script_letter_count(text, ocr_language)
 
     correction_model = config.correction_model or config.llm_model
-    if config.ocr_correction and (config.vision_model or config.surya_ocr):
+    voting = bool(config.surya_ocr and config.vision_model
+                  and (ocr_language in ("telugu", "telugu-english")
+                       or handwritten))
+    if voting and config.ocr_correction:
+        # .27: constrained edits only, gemma4:31b.
+        from .ocr_voting import CONSTRAINED_CORRECTION_MODEL
+        correction_model = CONSTRAINED_CORRECTION_MODEL
+    if config.ocr_correction and (config.vision_model or config.surya_ocr) and not voting:
         # Vision replaces text correction (see gate below); do not
         # health-check / load the correction model at all.
         pass
@@ -1745,7 +1754,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             + (f" vs Vision OCR ({config.vision_model})"
                if config.vision_model else "")
             + (" vs Surya OCR" if config.surya_ocr else "")
-            + " on sample pages 1, 2, 5, 51 before converting...")
+            + " on sample pages 1, 2, 3, 5, 51 before converting...")
         try:
             if config.vision_model:
                 _gate_llm = LocalLLM(
@@ -1757,6 +1766,23 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                     raise RuntimeError(_detail)
             else:
                 _gate_llm = None
+            _correction_llm = None
+            if voting and config.ocr_correction:
+                _correction_llm = LocalLLM(
+                    config.llm_backend, correction_model,
+                    config.llm_url, timeout=config.llm_timeout,
+                    retries=1, think=False)
+                _ok, _detail = _correction_llm.health()
+                if not _ok:
+                    log(f"Constrained correction {correction_model} "
+                        f"unavailable ({_detail}); voting only, "
+                        "no invented corrections")
+                    _correction_llm = None
+                else:
+                    _attach_usage(_correction_llm, checkpoint,
+                                  "ocr_correction")
+                    log(f"Constrained correction: {correction_model} "
+                        "(validated edits only)")
             ocr_sample = ocr_sample_preflight(
                 config.input_pdf, language=ocr_language,
                 ocr_langs=config.ocr_langs,
@@ -1766,7 +1792,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                 llm_backend=config.llm_backend,
                 llm_url=config.llm_url,
                 surya=config.surya_ocr,
-                sample_pages=None)
+                correction_llm=_correction_llm,
+                correction_model=correction_model,
+                sample_pages=None, source_kind=source_kind)
         except Exception as exc:
             if config.vision_model and not config.scanned_allow_garbage:
                 from .vision_ocr import vision_remedy
@@ -1778,7 +1806,22 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         if ocr_sample:
             best = ocr_sample["best"]
             log(f"OCR sample gate: {ocr_sample['summary']}")
-            if best.get("engine") == "surya":
+            if best.get("engine") == "vote":
+                gate_vision_texts = {int(k): v for k, v in
+                    (ocr_sample.get("vision_texts") or {}).items()}
+                log("OCR engine chosen by sample: weighted vote "
+                    + ("Vision 3 / Surya 2 / Tesseract 0.5 tie-break "
+                       "(handwritten; [unclear: ...] kept) + "
+                       if source_kind == "handwritten" else
+                       "Vision 2.5 / Surya 2.5 / Tesseract 0.5 + "
+                       if source_kind == "mixed" else
+                       "Surya 3 / Vision 2 / Tesseract 0.5 tie-break "
+                       "(contents + front matter Surya-only) + ")
+                    + f"constrained {correction_model} edits; "
+                    f"{len(ocr_sample.get('voting_corrections') or [])} "
+                    "correction(s) logged; sample pages re-OCR'd, "
+                    "old checkpoints not reused for them")
+            elif best.get("engine") == "surya":
                 config.surya_ocr = True; config.vision_model = None
                 gate_vision_texts = {int(k): v for k, v in
                     (ocr_sample.get("vision_texts") or {}).items()}
@@ -1826,7 +1869,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                     + ocr_sample["remedy"])
     # Vision replaces text-only correction: qwen correction of bad
     # OCR made Sarat's .18 sample worse, so never run both.
-    if (config.vision_model or config.surya_ocr) and config.ocr_correction:
+    if (config.vision_model or config.surya_ocr) and config.ocr_correction and not voting:
         log("Text-only OCR correction OFF: Vision OCR "
             f"{config.vision_model} replaces it (correction of bad "
             "OCR corrupts text further)")
@@ -1844,17 +1887,28 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                 config.vision_model, _detail))
         log(f"Vision OCR model: {config.vision_model} ({_detail})")
 
-    def _scanned_fp_data(page_no=None, legacy=False):
+    from .vision_ocr import OCR_TEXT_VERSION
+    from .ocr_voting import VOTING_VERSION
+    def _scanned_fp_data(page_no=None, legacy=False, ocr_text_version=None):
         data = {
             "input_sha256": input_hash, "dpi": config.dpi,
             "ocr": config.ocr, "force_ocr": config.force_ocr,
             "vision_model": config.vision_model, "surya_ocr": config.surya_ocr,
+            "ocr_voting": voting,
+            # .28 weighted voting: bump invalidates .27 voted
+            # checkpoints, so Resume sample re-OCRs pages 1-5
+            # (incl. 3-4, which the sample gate does not cover)
+            # instead of reusing Tesseract-dragged text.  Only
+            # present for voting jobs; other jobs keep their fp.
+            **({"voting_version": VOTING_VERSION} if voting else {}),
+            "correction_model": correction_model if voting and config.ocr_correction else None,
             "ocr_langs": config.ocr_langs,
             "preprocess": config.preprocess,
             "split": config.split_spreads,
             "preprocess_version": PREPROCESS_VERSION,
             "source_language": "telugu", "conversion_mode": "telugu-text",
             "scanned_ocr_language": ocr_language,
+            **({"scanned_source_kind": source_kind} if handwritten else {}),
         }
         if legacy:
             data["pages"] = pages
@@ -1862,7 +1916,10 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             # Per-page, no page range: Process-more-pages reuses
             # finished pages; any OCR setting change redoes OCR.
             data["page"] = page_no
-            data["ocr_fp_version"] = 4
+            data["ocr_fp_version"] = 5
+            data["ocr_text_version"] = (OCR_TEXT_VERSION
+                                         if ocr_text_version is None
+                                         else ocr_text_version)
             data["scanned_ocr_psm"] = config.scanned_ocr_psm
         return data
 
@@ -1870,12 +1927,20 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         return fingerprint(_scanned_fp_data(page_no))
 
     legacy_source_fp = fingerprint(_scanned_fp_data(legacy=True))
+    def _legacy_page_fp(page_no):
+        # .24 and earlier: ocr_fp_version 4, no ocr_text_version key.
+        data = _scanned_fp_data(page_no)
+        data["ocr_fp_version"] = 4
+        data.pop("ocr_text_version", None)
+        data.pop("voting_version", None)
+        return fingerprint(data)
     # OCR line boxes (PDF points) for the searchable same-look PDF,
     # checkpointed per page.  Jobs from before boxes existed re-OCR
     # pages for boxes only on Resume; text checkpoints are reused.
     def boxes_fp_for(page_no):
         return fingerprint({"source_fp": source_fp_for(page_no),
-                            "boxes": "tsv-v3"})
+                            "boxes": "tsv-v4",
+                            "ocr_text_version": OCR_TEXT_VERSION})
 
     boxes_by_page: dict[int, list[dict]] = {}
 
@@ -1883,6 +1948,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         data = checkpoint.read_json(f"page-{page_no:04d}.boxes.json")
         if data and data.get("fp") in (
                 boxes_fp_for(page_no),
+                fingerprint({"source_fp": _legacy_page_fp(page_no),
+                             "boxes": "tsv-v3"}),
                 fingerprint({"source_fp": legacy_source_fp,
                              "boxes": "tsv-v2"})):
             return data.get("lines") or []
@@ -1955,14 +2022,29 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         if ocr_language != "sanskrit":
             book_fp_data["source_language"] = ocr_language
         source_fp = source_fp_for(page_no)
-        cached = checkpoint.read_guarded_text_any(
-            name, [source_fp, legacy_source_fp,
-                   fingerprint(book_fp_data)])[0] \
-            if config.resume else None
+        _cached_text, _matched_fp = (
+            checkpoint.read_guarded_text_any(
+                name, [source_fp, _legacy_page_fp(page_no),
+                       legacy_source_fp,
+                       fingerprint(book_fp_data)])
+            if config.resume else (None, None))
+        cached = _cached_text
+        if page_no in gate_vision_texts:
+            cached = None  # .27 sample pages re-OCR'd by gate vote
+        if config.sample_mode and len(pages) <= 10:
+            cached = None  # .30: no checkpoint reuse for sample pages
+        if cached is not None and voting and _matched_fp != source_fp:
+            cached = None  # legacy single-engine text not reused
         if cached is not None and not (
                 config.retry_failed and checkpoint.is_failed(name)):
+            from .vision_ocr import dedupe_page_text_with_count
+            cached, _removed = dedupe_page_text_with_count(cached)
             log(f"page {i}/{len(pages)} (PDF page {page_no}): "
-                "OCR checkpoint reused")
+                "OCR checkpoint reused"
+                + (" (legacy OCR text; render dedupe applied, "
+                   "no re-OCR)" if _matched_fp != source_fp else "")
+                + (f"; {_removed} duplicate line(s) removed"
+                   if _removed else ""))
             lines = load_boxes(page_no)
             if lines is None:
                 log(f"  page {page_no}: no OCR line boxes checkpoint; "
@@ -1973,7 +2055,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             continue
         log(f"page {i}/{len(pages)} (PDF page {page_no}): rendering/OCR")
         try:
-            text = "" if config.force_ocr else _digital_text(config, page_no)
+            text = "" if (config.force_ocr or handwritten) else _digital_text(config, page_no)
             if text and script_letter_count_lang(text) >= 200:
                 log(f"  digital text layer found "
                     f"({len(text)} chars); OCR skipped for this page")
@@ -1989,9 +2071,90 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                     text = gate_vision_texts[page_no]
                     log(f"  {'Surya OCR' if config.surya_ocr else 'vision OCR'}: "
                         f"{len(text)} chars (sample gate, reused)")
+                elif voting:
+                    from .ocr_voting import (constrained_llm_correct,
+                                             page_ocr_mode,
+                                             vote_engine_texts)
+                    from .vision_ocr import (surya_transcribe_image,
+                                             transcribe_image)
+                    engine_texts = {}
+                    try:
+                        if page_no in (2, 3) and not handwritten:
+                            from .vision_ocr import surya_transcribe_page
+                            log(f"  page {page_no}: forced Surya-only "
+                                "400 DPI front-matter re-OCR "
+                                "(no checkpoint reuse)")
+                            engine_texts["surya"] = surya_transcribe_page(
+                                config.input_pdf, page_no, dpi=400)
+                        else:
+                            engine_texts["surya"] = "\n".join(
+                                surya_transcribe_image(part) for part in parts)
+                    except Exception as exc:
+                        log(f"  Surya OCR page {page_no} failed ({exc}); "
+                            "voting with remaining engines")
+                    _mode = page_ocr_mode(engine_texts,
+                                          page_no=page_no)
+                    if _mode in ("contents-surya", "front-surya"):
+                        # Surya lines only: do not even run Vision/
+                        # Tesseract on contents/front-matter pages.
+                        log(f"  page {page_no}: {_mode} -- Surya "
+                            "lines only, Vision/Tesseract skipped")
+                    else:
+                        _vllm = LocalLLM(
+                            config.llm_backend, config.vision_model,
+                            config.llm_url, timeout=config.llm_timeout,
+                            retries=config.llm_retries, think=False)
+                        _attach_usage(_vllm, checkpoint, "vision_ocr")
+                        _set_usage_unit(_vllm, "page", page_no)
+                        try:
+                            engine_texts["vision"] = "\n\n".join(
+                                transcribe_image(_vllm, part, ocr_language,
+                                                 source_kind=source_kind)
+                                for part in parts)
+                        except Exception as exc:
+                            log(f"  Vision OCR page {page_no} failed ({exc}); "
+                                "voting with remaining engines")
+                        try:
+                            engine_texts["tesseract"] = "\n\n".join(
+                                ocr_image(part, config.ocr_langs,
+                                          psm=config.scanned_ocr_psm)
+                                for part in parts)
+                        except Exception as exc:
+                            log(f"  Tesseract page {page_no} failed ({exc})")
+                    voted = vote_engine_texts(engine_texts,
+                                              page_no=page_no,
+                                              source_kind=source_kind,
+                                              language=ocr_language)
+                    text = voted["text"]
+                    log(f"  weighted vote page {page_no} "
+                        f"[{voted.get('mode', 'weighted')}]: "
+                        f"{'+'.join(voted['engines'])} confidence "
+                        f"{voted['confidence']:.0%}, dictionary "
+                        f"{voted['dictionary']:.0%}, "
+                        f"{len(voted['corrections'])} correction(s)"
+                        + (f", {voted.get('unclear_count', 0)} unclear, "
+                           f"language {voted.get('detected_language')}"
+                           if handwritten else ""))
+                    for c in voted["corrections"][:20]:
+                        log(f"    vote correction: {c.get('from')} -> "
+                            f"{c.get('to')} ({c.get('source')})")
+                    if config.ocr_correction and voted.get(
+                            "constrained_correction", True):
+                        _cllm = LocalLLM(
+                            config.llm_backend, correction_model,
+                            config.llm_url, timeout=config.llm_timeout,
+                            retries=1, think=False)
+                        _attach_usage(_cllm, checkpoint,
+                                      "ocr_correction")
+                        _set_usage_unit(_cllm, "page", page_no)
+                        fixed = constrained_llm_correct(
+                            _cllm, text, page_no=page_no, log=log,
+                            expected_only=voted.get('mode','').startswith('contents'),
+                            source_kind=source_kind)
+                        text = fixed["text"]
                 elif config.surya_ocr:
                     from .vision_ocr import surya_transcribe_image
-                    text = "\n\n".join(surya_transcribe_image(part)
+                    text = "\n".join(surya_transcribe_image(part)
                                          for part in parts)
                     log(f"  Surya OCR: {len(text)} chars")
                 elif config.vision_model:
@@ -2003,7 +2166,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                     _attach_usage(vision_llm, checkpoint, "vision_ocr")
                     _set_usage_unit(vision_llm, "page", page_no)
                     text = "\n\n".join(
-                        transcribe_image(vision_llm, part, ocr_language)
+                        transcribe_image(vision_llm, part, ocr_language,
+                                         source_kind=source_kind)
                         for part in parts)
                     log(f"  vision OCR ({config.vision_model}): "
                         f"{len(text)} chars")
@@ -2057,6 +2221,11 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             else:
                 log(f"  raw OCR page {page_no}: {len(text)} chars, "
                     f"{script_letter_count_lang(text)} script letters")
+            from .vision_ocr import dedupe_page_text_with_count
+            text, _removed = dedupe_page_text_with_count(text)
+            if _removed:
+                log(f"  page {page_no}: {_removed} duplicate "
+                    "OCR line(s) removed")
             checkpoint.write_guarded_text(
                 name, text, source_fp, {"page": page_no})
             checkpoint.clear_failed(name)
@@ -2098,7 +2267,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
     for i, (page_no, raw) in enumerate(raw_pages, 1):
         _check_cancelled(config)
         name = f"page-{page_no:04d}.corrected"
-        correction_on = bool(config.ocr_correction
+        correction_on = bool(config.ocr_correction and not voting
                              and raw.strip() != UNREADABLE)
         fp = fingerprint({
             "raw_sha256": fingerprint(raw),
@@ -2108,6 +2277,8 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             "source_language": "telugu-text",
             "scanned_ocr_language": ocr_language,
             "conversion_mode": "telugu-text",
+            **({"scanned_source_kind": source_kind} if handwritten else {}),
+            "ocr_text_version": OCR_TEXT_VERSION,
         })
         cached = checkpoint.read_guarded_text(name, fp) \
             if config.resume else None
@@ -2165,6 +2336,17 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             f"OCR correction failed on {correction_failures}/"
             f"{correction_calls} pages; stopping before typing garbage. "
             "Check Ollama/model, or tick Convert anyway explicitly.")
+    from .vision_ocr import dedupe_page_text_with_count as _dedupe_count
+    _deduped_corrected = []
+    _total_removed = 0
+    for _page_no, _text in corrected_pages:
+        _clean, _removed = _dedupe_count(_text)
+        _total_removed += _removed
+        _deduped_corrected.append((_page_no, _clean))
+    corrected_pages = _deduped_corrected
+    if _total_removed:
+        log(f"Duplicate OCR lines removed from stored text: "
+            f"{_total_removed} (render dedupe, no re-OCR)")
     (config.output_dir / f"{config.output_name}.corrected.txt").write_text(
         "\n\n".join(f"--- page {n} ---\n{t}"
                      for n, t in corrected_pages),
@@ -2536,6 +2718,7 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
                 typed_pdf_path, title=config.book_title,
                 chapters=detected_chapters,
                 printed_numbers=printed_numbers, log=log,
+                source_kind=source_kind,
                 progress=lambda done, total: (
                     _check_cancelled(config),
                     log(f"Working: fresh typed PDF page {done}/{total} "
@@ -2613,6 +2796,9 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
         "images_skipped": 0,
         "ocr_langs": config.ocr_langs,
         "scanned_ocr_language": ocr_language,
+        "scanned_source_kind": source_kind,
+        "unclear_markers": sum(
+            t.count("[unclear") for _, t in edited_pages),
         "scanned_outputs": list(outputs),
         "detected_language": detected_language,
         "detected_chapters": detected_chapters,

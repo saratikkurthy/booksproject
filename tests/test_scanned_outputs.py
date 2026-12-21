@@ -26,7 +26,7 @@ class UiTests(unittest.TestCase):
         page = section("view-scanned", "view-jobs")
         for text in ("scan-hero", "scannedDropzone", "Drop your scanned",
                       "scannedFileInfo", "scannedOcrLanguage",
-                      "Telugu (default)", "Telugu + English",
+                      "Telugu (Telugu script, default)", "Telugu + English",
                       "scannedCorrection", "quality-card",
                       "Balanced (recommended)", "outSearchable",
                       "outTxt", "outDocx", "outEpub", "outPlainPdf",

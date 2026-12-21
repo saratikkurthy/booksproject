@@ -476,7 +476,11 @@ def build_searchable_overlay(input_pdf: Path,
 # layout and every image; v1/v2 kept scan positions so literally
 # that they still looked scanned.
 
-TYPED_RENDERER_VERSION = 8
+# v17 (.34): contents rebuilt per entry (split by printed page
+# numbers) even when OCR boxes match text -- .33 merged entries
+# into paragraphs losing dotted leaders; front/publication one
+# centered line each.  Stale <17 hidden.
+TYPED_RENDERER_VERSION = 17
 
 
 _OCR_REPAIRS = [
@@ -490,12 +494,110 @@ _OCR_REPAIRS = [
  ("సుసం(గ్రధితా","సుసంగ్రథితా"),("సుసంగ్రధితా","సుసంగ్రథితా"),
  ("విషయసూచిక","విషయసూచిక"),("దానమ్.ా","దానమ్"),
 ]
-def repair_telugu_ocr(text):
+def repair_telugu_ocr(text, source_kind="printed"):
+    if source_kind in ("handwritten", "mixed"):
+        # Handwriting (.31): never dictionary-repair into invented
+        # words; only normalise whitespace, keep [unclear: ...].
+        return "\n".join(re.sub(r"[ \t]{2,}", " ", l).strip()
+                          for l in (text or "").splitlines()).strip()
     out=text or ""
     for a,b in _OCR_REPAIRS: out=out.replace(a,b)
+    try:
+        from .ocr_voting import repair_dictionary_words
+        out, _ = repair_dictionary_words(out)
+    except Exception:
+        pass
     out=re.sub(r"[._]{3,}"," ",out)
     out=re.sub(r"\s+([,.;:!?])",r"\1",out)
     return re.sub(r"[ \t]{2,}"," ",out).strip()
+def _unclear_marker(page_no):
+    return {"kind": "unreadable",
+            "text": "[OCR unclear on this page — see the "
+                    f"searchable scan PDF, page {page_no}]",
+            "level": 1, "col": 0, "size": 12}
+
+
+def _is_readable_line(line: str) -> bool:
+    """A line worth typing: real script letters, not mostly junk.
+
+    Renderer v13: readable lines are always kept; the unclear
+    marker is only for a truly empty/garbage page.  (.27 replaced
+    page 4's merged publication line -- ప్రాప్తి స్థానము / ఫోన్ /
+    వెల / ప్రింటర్స్ -- with a marker and lost the details.)
+    """
+    stripped = (line or "").strip()
+    if not stripped or "OCR unclear" in stripped \
+            or stripped == UNREADABLE_PAGE:
+        return False
+    script = len(re.findall(
+        r"[\u0c00-\u0c7f\u0900-\u097fA-Za-z]", stripped))
+    if script < 2:
+        return False
+    from .prose_text import source_text_quality
+    lang = "telugu" if _TELUGU_RE.search(stripped) else (
+        "hindi" if re.search(r"[\u0900-\u097f]", stripped)
+        else "english")
+    quality = source_text_quality(stripped, lang)
+    return quality["garbage_token_ratio"] <= 0.6
+
+
+def _split_long_typed_line(line: str, max_chars: int = 84) -> list[str]:
+    """Split a merged OCR line into readable typed lines.
+
+    Surya sometimes merges a whole front-matter page into one long
+    line.  Split at sentence ends and before ``label:`` fields
+    (ముద్రణ: / ఫోన్: / వెల: ...), then wrap -- keeping every word
+    instead of replacing the line with an unclear marker.
+    """
+    text = re.sub(r"\s+", " ", line or "").strip()
+    if not text:
+        return []
+    parts = []
+    for sentence in re.split(r"(?<=[।॥.;])\s+", text):
+        # New line before a short label ending in ':' (not at start).
+        parts.extend(re.split(
+            r"\s+(?=[^\s:]{2,24}:(?:\s|$))", sentence))
+    chunks = []
+    for part in parts:
+        part = part.strip()
+        while len(part) > max_chars:
+            cut = part.rfind(" ", 0, max_chars)
+            if cut < max_chars * 0.4:
+                cut = max_chars
+            chunks.append(part[:cut].strip())
+            part = part[cut:].strip()
+        if part:
+            chunks.append(part)
+    return chunks
+
+
+def _readable_chunks(text: str) -> list[str]:
+    """Readable lines/chunks of a block; garbage lines dropped."""
+    chunks = []
+    for raw in (text or "").splitlines() or [text or ""]:
+        line = raw.strip()
+        if not line:
+            continue
+        pieces = (_split_long_typed_line(line)
+                  if len(line) > 120 else [line])
+        chunks.extend(piece for piece in pieces
+                      if _is_readable_line(piece))
+    return chunks
+
+
+def _block_has_readable(block: dict) -> bool:
+    if block.get("kind") == "unreadable":
+        return False
+    text_b = block.get("text") or "\n".join(block.get("lines") or [])
+    if "OCR unclear" in text_b or UNREADABLE_PAGE in text_b \
+            or "page not readable in source" in text_b:
+        return False
+    if len(re.findall(r"[\u0c00-\u0c7f\u0900-\u097fA-Za-z]",
+                      text_b)) >= 10:
+        return True
+    return bool(_readable_chunks(text_b))
+
+
 def clean_book_title(title):
     t=repair_telugu_ocr((title or "").replace("_"," "))
     t=re.sub(r"\b(Enhanced|enhanced|scan|scanned|copy|final|typed|text|pdf)\b\s*\d*"," ",t,flags=re.I)
@@ -918,7 +1020,7 @@ def _clean_image_crop(rgb):
 
 
 def extract_page_images(src_page, lines, page_width, page_height,
-                        dpi=200):
+                        dpi=200, front_matter=False):
     """Detect illustration/diagram/table regions on a source page.
 
     OCR line boxes are masked out; remaining ink components are
@@ -950,7 +1052,12 @@ def extract_page_images(src_page, lines, page_width, page_height,
                 rect = fitz.Rect(info["bbox"])
                 if rect.width < page_width * 0.9 \
                         or rect.height < page_height * 0.9:
-                    if rect.width >= 55 and rect.height >= 42:
+                    if rect.width >= 55 and rect.height >= 42 and not (
+                            rect.x0 <= 2 or rect.y0 <= 2
+                            or rect.x1 >= page_width - 2
+                            or rect.y1 >= page_height - 2) and not (
+                            front_matter and (rect.width < 90
+                                              or rect.height < 90)):
                         pix = src_page.get_pixmap(
                             matrix=fitz.Matrix(dpi / 72, dpi / 72),
                             clip=rect, alpha=False)
@@ -1067,6 +1174,26 @@ def extract_page_images(src_page, lines, page_width, page_height,
                                      * (comp["y1"] - comp["y0"]))
         if density < 0.012:
             continue
+        # v11: true illustrations/diagrams only.  Edge-touching
+        # high-density wedges are scan borders/shadows, not art.
+        touches_edge = (x <= 3 or y <= 3 or x + w >= page_width - 3
+                        or y + h >= page_height - 3)
+        if touches_edge and density > 0.30:
+            continue
+        if touches_edge and (w > page_width * 0.6
+                             or h > page_height * 0.6):
+            continue
+        # Region substantially overlapping OCR text boxes is a
+        # scanned text fragment (title/author/publication lines),
+        # not an illustration -- typed text already carries it.
+        overlap_area = 0.0
+        for line in lines or []:
+            ox = max(0.0, min(x + w, line["x"] + line["w"])
+                     - max(x, line["x"]))
+            oy = max(0.0, min(y + h, line["y"] + line["h"])
+                     - max(y, line["y"]))
+            overlap_area += ox * oy
+        text_overlap = overlap_area / max(1.0, w * h)
         # Table grid? Long horizontal + vertical ink runs.
         sub = ink[comp["y0"]:comp["y1"], comp["x0"]:comp["x1"]]
         row_cov = sub.mean(axis=1)
@@ -1083,7 +1210,18 @@ def extract_page_images(src_page, lines, page_width, page_height,
         h_lines = bands(row_cov)
         v_lines = bands(col_cov)
         kind = "table" if h_lines >= 3 and v_lines >= 3 else "image"
-        if kind != "table" and w > page_width * 0.45:
+        if kind != "table" and text_overlap > 0.22:
+            continue
+        # Front matter (cover/title/publication): only a large,
+        # roughly central illustration survives (cover Shiva);
+        # title/author/publication fragments and wedges do not.
+        if front_matter and kind != "table":
+            cx, cy = x + w / 2, y + h / 2
+            if not (w >= 90 and h >= 90 and 0.35 <= w / h <= 2.8
+                    and page_width * 0.18 <= cx <= page_width * 0.82
+                    and density <= 0.90 and not touches_edge):
+                continue
+        if kind != "table" and w > page_width * 0.30:
             # Unmasked text (OCR missed lines) forms many thin
             # horizontal bands; illustrations/diagrams do not.
             # Reject so text is not duplicated as a scanned image.
@@ -1100,7 +1238,7 @@ def extract_page_images(src_page, lines, page_width, page_height,
             if in_band:
                 bands.append(band_h / zoom)
             thin = [b for b in bands if 3 <= b <= 24]
-            if len(thin) >= 5 and len(thin) >= len(bands) * 0.7:
+            if len(thin) >= 3 and len(thin) >= len(bands) * 0.6:
                 continue
         # Pad slightly, clamped to the page.
         pad = 4.0
@@ -1124,11 +1262,85 @@ def extract_page_images(src_page, lines, page_width, page_height,
     return regions
 
 
+def _dedupe_render_blocks(blocks):
+    """Render-time dedupe of blocks from any checkpoint text.
+
+    Stored OCR from older builds may contain duplicate lines even
+    when the current OCR path dedupes; the renderer must clean it
+    itself so Resume fixes the PDF without re-OCR.  Returns
+    (blocks, removed_count).  Contents entries dedupe by trailing
+    page number + fuzzy title; other blocks by fuzzy text nearby.
+    """
+    from .vision_ocr import (clean_ocr_junk, dedupe_page_text_with_count,
+                             _fuzzy_dup)
+    out, removed = [], 0
+    for block in blocks:
+        block = dict(block)
+        if block.get("lines"):
+            joined, count = dedupe_page_text_with_count(
+                "\n".join(block["lines"]))
+            removed += count
+            block["lines"] = [clean_ocr_junk(l) for l in
+                              joined.splitlines() if l.strip()]
+            if not block["lines"]:
+                continue
+            text_b = "\n".join(block["lines"])
+        else:
+            text_b = clean_ocr_junk(block.get("text") or "")
+            block["text"] = text_b
+        if not text_b.strip():
+            continue
+        dup = None
+        for prev in out[-10:]:
+            # Similar clean body/verse blocks (columns, refrains)
+            # are legitimate; line-level dedupe already handled
+            # stored duplicate lines.  Block dedupe targets
+            # contents/heading/author-style repeats and junk variants.
+            if block.get("kind") in ("paragraph", "verse") and \
+                    prev.get("kind") in ("paragraph", "verse"):
+                from .vision_ocr import _norm_line as _nl
+                _prev_text = prev.get("text") or "\n".join(
+                    prev.get("lines") or [])
+                if _nl(text_b) != _nl(_prev_text) and not any(
+                        ch in text_b + _prev_text
+                        for ch in "₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹�"):
+                    continue
+            prev_text = prev.get("text") or "\n".join(prev.get("lines") or [])
+            # Contents only dedupe against contents; a body line
+            # repeating a contents title is legitimate.
+            if (block.get("kind") == "contents") != \
+                    (prev.get("kind") == "contents"):
+                continue
+            if _fuzzy_dup(text_b, prev_text):
+                from .vision_ocr import _norm_line
+                if (_norm_line(text_b) == _norm_line(prev_text)
+                        and block.get("kind") in ("paragraph", "verse")
+                        and len(text_b) > 90):
+                    continue
+                dup = prev
+                break
+        if dup is not None:
+            removed += 1
+            # Keep the variant with more script letters (cleaner /
+            # carries the author name), preserving position/bbox.
+            if telugu_letter_count(text_b) > \
+                    telugu_letter_count(dup.get("text") or
+                                        "\n".join(dup.get("lines") or "")) + 2:
+                keep = {k: dup[k] for k in ("bbox", "col", "level", "size")
+                        if k in dup}
+                dup.update(block)
+                dup.update(keep)
+            continue
+        out.append(block)
+    return out, removed
+
+
 def build_typed_pdf(input_pdf: Path, pages: list[dict],
                     output_path: Path, title: str = "",
                     chapters: list[dict] | None = None,
                     printed_numbers: dict | None = None,
-                    log=None, progress=None) -> dict:
+                    log=None, progress=None,
+                    source_kind: str = "printed") -> dict:
     """Fresh typed PDF preserving original layout and images.
 
     ``pages`` is [{page_no, text, lines}] for exactly the selected
@@ -1272,19 +1484,21 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                 sizes[page_no] = (rect.width, rect.height)
     prepared = []
     fallback_pages = 0
+    dedupe_removed = 0
+    from .vision_ocr import dedupe_page_text_with_count as _render_dedupe
     for entry in pages:
         page_no = int(entry["page_no"])
         width, height = sizes.get(page_no, (595.0, 842.0))
-        text = repair_telugu_ocr(entry.get("text") or "")
+        text = repair_telugu_ocr(entry.get("text") or "", source_kind)
         text = "\n".join(l for l in text.splitlines()
-                         if "Enhanced" not in l and "_" not in l
+                         if "Enhanced" not in l
                          and "Fresh typed edition" not in l
                          and not l.strip().startswith("Page ")
                          and l.strip() not in {str(page_no), f"{page_no} {page_no}"})
         lines = entry.get("lines") or []
         clean_lines = []
         for line in lines:
-            line_text = repair_telugu_ocr(clean_ocr_text(line.get("text") or ""))
+            line_text = repair_telugu_ocr(clean_ocr_text(line.get("text") or ""), source_kind)
             if line_text:
                 clean_lines.append({
                     "text": line_text,
@@ -1302,6 +1516,13 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             fallback_pages += 1
         elif use_text:
             fallback_pages += 1
+        if use_text:
+            # Render-time dedupe of stored checkpoint text.  When
+            # OCR boxes are used instead, block dedupe below cleans
+            # duplicates without breaking line/text matching or
+            # two-column detection.
+            text, _removed = _render_dedupe(text)
+            dedupe_removed += _removed
         numbered = sum(1 for l in clean_lines
                        if re.search(r"\d{1,4}\s*$",
                                     _ascii_digits(l["text"])))
@@ -1318,10 +1539,25 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                          line.strip().lower())
                 for word in _CONTENTS_WORDS)
             for line in text.splitlines())
-        is_contents = bool(page_no <= 20 and (contents_heading or (page_no > 2 and numbered >= 5)))
+        # Publication pages end lines in years/prices/phone numbers;
+        # numbered lines alone must not make contents (dotted
+        # leaders on page 4, .25 sample).  Require a contents
+        # heading, or many entries with plausible monotonic book
+        # page numbers (1-999, mostly increasing).
+        _nums = []
+        for _l in clean_lines:
+            _m = re.search(r"(\d{1,3})\s*$", _ascii_digits(_l["text"]))
+            if _m and len(_l["text"]) > 8:
+                _nums.append(int(_m.group(1)))
+        _mono = sum(1 for a, b in zip(_nums, _nums[1:]) if b >= a)
+        _contents_like = (len(_nums) >= 8
+                          and _mono >= max(1, (len(_nums) - 1) * 0.7)
+                          and max(_nums or [0]) <= 999)
+        is_contents = bool(page_no <= 20 and (contents_heading
+                                              or _contents_like))
         blocks, two_columns = _content_blocks(
             [] if use_text else clean_lines, text, width, is_contents)
-        if is_contents and use_text:
+        if is_contents and (use_text or source_kind == "printed"):
             # Vision transcription: one entry per line ending with
             # its page number (prompt rule); tolerate entry and
             # number on separate lines.
@@ -1330,24 +1566,25 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             # into one line ("... 16 entry 17 entry 23", .19 sample
             # kept only 6 entries).  Split merged lines back into
             # one entry per trailing page number.
-            split_lines = []
-            for raw in text.splitlines():
-                line = raw.strip()
-                while True:
-                    m = re.match(
-                        r"^(.+?\d{1,4})\s+(\S.*\d{1,4})\s*$",
-                        _ascii_digits(line))
-                    if not m or len(line) < 30:
-                        break
-                    split_lines.append(m.group(1))
-                    line = m.group(2)
-                if line:
-                    split_lines.append(line)
+            from .ocr_voting import split_contents_entries
+            split_lines = [repair_telugu_ocr(l, source_kind)
+                           for l in split_contents_entries(text)]
             for raw_line in split_lines:
                 line = raw_line.strip()
                 if not line:
                     continue
-                if any(w in line.lower() for w in _CONTENTS_WORDS) \
+                _hm = re.match(
+                    r"^(విషయసూచిక|విషయ\s*సూచిక|contents|index)"
+                    r"\s*[:.-]?\s+(.+)$", line, flags=re.I)
+                if _hm and re.search(r"\d{1,4}\s*$",
+                                     _ascii_digits(_hm.group(2))):
+                    entries.append({"kind": "heading",
+                                    "text": "విషయసూచిక",
+                                    "level": 1, "col": 0})
+                    entries.append({"kind": "contents",
+                                    "text": _hm.group(2).strip(),
+                                    "col": 0})
+                elif any(w in line.lower() for w in _CONTENTS_WORDS) \
                         and len(line) <= 40:
                     entries.append({"kind": "heading", "text": line,
                                     "level": 1, "col": 0})
@@ -1371,23 +1608,80 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                                 "col": 0})
             if entries:
                 blocks = entries
-        if use_text and not is_contents and page_no <= 3 \
+        if use_text and not is_contents and page_no <= 4 \
                 and page_no > 1:
             # Title/front page from vision text: each printed line
             # centered, title-sized for the book title line.
             front = []
-            for raw_line in text.splitlines():
+            _front_lines = text.splitlines()
+            if source_kind == "printed":
+                from .ocr_voting import split_front_matter_lines
+                _front_lines = split_front_matter_lines(
+                    repair_telugu_ocr(text))
+            for raw_line in _front_lines:
                 line = raw_line.strip()
                 if not line or line in ("i", "ii", "iii"):
+                    continue
+                if len(line) > 170:
+                    # Surya merged the page into one long line:
+                    # split and keep its readable details (v13);
+                    # a marker here lost page 4's publication
+                    # details in .27.  Garbage chunks are dropped;
+                    # the marker sweep below adds a marker only if
+                    # no readable line survives on the page.
+                    for chunk in _split_long_typed_line(line):
+                        if _is_readable_line(chunk):
+                            front.append({
+                                "kind": "verse", "text": chunk.strip(),
+                                "level": 1, "col": 0, "size": 12,
+                                "align": "center"})
                     continue
                 is_title = clean_book_title(line) == \
                     clean_book_title(title) and bool(title)
                 front.append({
                     "kind": "heading" if is_title else "verse",
-                    "text": line, "level": 1, "col": 0,
+                    "text": line.strip(), "level": 1, "col": 0,
+                    "align": "center",
                     "size": 15.5 if is_title else 12})
             if front:
                 blocks = front
+        if not use_text and not is_contents and 2 <= page_no <= 4:
+            # Benchmark front matter: centered printed lines, no
+            # justified merged paragraph, no dotted leaders.
+            front = []
+            _src_blocks = blocks
+            if source_kind == "printed" and text.strip():
+                # .34: split the whole page text, not per block --
+                # merged author/publication lines span OCR blocks.
+                _src_blocks = [{"text": text, "bbox": None}]
+            for block in _src_blocks:
+                _blines = (block.get("lines")
+                           or [block.get("text") or ""])
+                if source_kind == "printed":
+                    from .ocr_voting import split_front_matter_lines
+                    _blines = split_front_matter_lines(
+                        repair_telugu_ocr("\n".join(_blines)))
+                for line in _blines:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if len(line) > 170:
+                        for chunk in _split_long_typed_line(line):
+                            if _is_readable_line(chunk):
+                                front.append({
+                                    "kind": "verse", "text": chunk.strip(),
+                                    "level": 1, "col": 0,
+                                    "size": 12, "align": "center",
+                                    "bbox": block.get("bbox")})
+                    else:
+                        front.append({"kind": "verse", "text": line.strip(),
+                                      "level": 1, "col": 0,
+                                      "size": 12, "align": "center",
+                                      "bbox": block.get("bbox")})
+            if front:
+                blocks = front
+        blocks, _removed = _dedupe_render_blocks(blocks)
+        dedupe_removed += _removed
         prepared.append({"page_no": page_no, "width": width,
                          "height": height, "text": text,
                          "blocks": blocks, "two_columns": two_columns,
@@ -1421,7 +1715,9 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                 try:
                     regions = extract_page_images(
                         src[page_no - 1], page["clean_lines"],
-                        page["width"], page["height"])
+                        page["width"], page["height"],
+                        front_matter=bool(page_no <= 4
+                                          and not page["is_contents"]))
                 except Exception as exc:
                     if log:
                         log(f"  page {page_no}: image/diagram "
@@ -1547,7 +1843,16 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             if not page2_lines:
                 page2_lines = [l["text"] for l in
                                prepared[1]["clean_lines"]]
-        page2_lines = [repair_telugu_ocr(l) for l in page2_lines]
+        if source_kind == "printed":
+            from .ocr_voting import split_front_matter_lines
+            page2_lines = split_front_matter_lines(
+                repair_telugu_ocr("\n".join(page2_lines)))
+        else:
+            page2_lines = [repair_telugu_ocr(l, source_kind)
+                           for l in page2_lines]
+        _joined, _removed = _render_dedupe("\n".join(page2_lines))
+        dedupe_removed += _removed
+        page2_lines = [l for l in _joined.splitlines() if l.strip()]
         invocation = next((l for l in page2_lines
                            if "గురవే" in l or "గురుభ్యో" in l), "")
         subtitle = next((l for l in page2_lines
@@ -1571,6 +1876,9 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                 continue
             if _clean_line(line):
                 author.append(line)
+        _joined, _removed = _render_dedupe("\n".join(author))
+        dedupe_removed += _removed
+        author = [l for l in _joined.splitlines() if l.strip()]
         blocks = []
         y = 56
         def cover_block(text, yy, h=28, kind="heading", size=None):
@@ -1600,27 +1908,69 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             b for b in page["blocks"] if not (
                 b.get("bbox") and b["bbox"]["y"] < page["height"] * 0.075
                 and len(b.get("text") or "") < 90)]
-    # Never type garbage as clean: replace bad blocks with an
-    # honest marker pointing at the searchable scan page.
-    garbage_blocks = 0
+    # Dotted leaders belong to contents pages only.
     for page in prepared:
+        if not page["is_contents"]:
+            for block in page["blocks"]:
+                if block.get("kind") == "contents":
+                    block["kind"] = "verse"
+                    block.setdefault("size", 12)
+    # Never type garbage as clean, but never lose readable text
+    # either (v13): a garbage block is reduced to its readable
+    # lines; the unclear marker appears only on a page with no
+    # readable line at all (truly empty/garbage), and any marker
+    # coexisting with readable lines is removed.
+    garbage_blocks = 0
+    readable_lines_kept = 0
+    unclear_markers = 0
+    for page in prepared:
+        new_blocks = []
         for block in page["blocks"]:
-            text_b = block.get("text") or " ".join(
+            text_b = block.get("text") or "\n".join(
                 block.get("lines") or [])
             if len(text_b) < 80 or block["kind"] in (
                     "contents", "unreadable"):
+                new_blocks.append(block)
                 continue
             lang_b = "telugu" if _TELUGU_RE.search(text_b) else (
                 "hindi" if re.search(r"[\u0900-\u097f]", text_b)
                 else "english")
             q_b = source_text_quality(text_b, lang_b)
-            if q_b["garbage_token_ratio"] > 0.45:
-                block["kind"] = "unreadable"
-                block["text"] = (
-                    "[OCR unclear on this page — see the searchable "
-                    f"scan PDF, page {page['page_no']}]")
-                block.pop("lines", None)
-                garbage_blocks += 1
+            if q_b["garbage_token_ratio"] <= 0.45:
+                new_blocks.append(block)
+                continue
+            garbage_blocks += 1
+            chunks = _readable_chunks(text_b)
+            if chunks:
+                readable_lines_kept += len(chunks)
+                for chunk in chunks:
+                    kept = dict(block)
+                    kept["kind"] = ("verse" if len(chunk) <= 90
+                                    else "paragraph")
+                    kept["text"] = chunk
+                    kept.pop("lines", None)
+                    new_blocks.append(kept)
+            else:
+                new_blocks.append(_unclear_marker(page["page_no"]))
+        if any(_block_has_readable(b) for b in new_blocks):
+            new_blocks = [
+                b for b in new_blocks
+                if b.get("kind") != "unreadable"
+                and "OCR unclear" not in (b.get("text") or "")
+                and UNREADABLE_PAGE not in (b.get("text") or "")]
+        elif any((r.get("w") or 0) * (r.get("h") or 0) >= 8000
+                 for r in page.get("images") or []):
+            # Illustration page with no readable text: keep the
+            # preserved image, drop junk text, no marker.  (v16:
+            # a small/blank region must not suppress the marker
+            # on a garbage-only page cleaned to empty.)
+            new_blocks = []
+        else:
+            # Truly empty/garbage page: one honest marker.
+            new_blocks = [_unclear_marker(page["page_no"])]
+        unclear_markers += sum(
+            1 for b in new_blocks if b.get("kind") == "unreadable")
+        page["blocks"] = new_blocks
     # --- Layout v8: DOCX-first benchmark typeset -----------------
     # v1-v7 drew text with PyMuPDF insert_text, which does NO
     # OpenType shaping: every Telugu conjunct broke apart and the
@@ -1636,9 +1986,12 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     stats = {"bytes": rendered["bytes"],
              "pages": rendered["pages"],
              "renderer_version": TYPED_RENDERER_VERSION,
-             "layout": "benchmark-a4-serif-docx-v8",
+             "layout": "benchmark-a4-serif-docx-v17",
              "shaping": "libreoffice-docx",
              "garbage_blocks_marked": garbage_blocks,
+             "readable_lines_kept": readable_lines_kept,
+             "unclear_markers": unclear_markers,
+             "dedupe_removed": dedupe_removed,
              "images_preserved": total_images,
              "tables_preserved": total_tables,
              "image_pages": len(images_by_page),
@@ -1661,7 +2014,10 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
         log(f"Fresh typed PDF (DOCX-first, LibreOffice Telugu "
             f"shaping, renderer v{TYPED_RENDERER_VERSION}): "
             f"{stats['pages']} A4 page(s), benchmark serif layout, "
-            f"{garbage_blocks} garbage block(s) marked, "
+            f"{garbage_blocks} garbage block(s) cleaned to "
+            f"{readable_lines_kept} readable line(s), "
+            f"{unclear_markers} unclear marker(s), "
+            f"{dedupe_removed} duplicate line(s) removed at render, "
             f"{total_images} image/diagram region(s) + "
             f"{total_tables} table region(s) preserved on "
             f"{len(images_by_page)} page(s), "

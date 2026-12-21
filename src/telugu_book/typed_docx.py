@@ -1,4 +1,4 @@
-"""Fresh typed PDF via DOCX -> LibreOffice (renderer v8).
+"""Fresh typed PDF via DOCX -> LibreOffice (renderer v17).
 
 Why not PyMuPDF insert_text (v1-v7): it places glyphs codepoint by
 codepoint with NO OpenType shaping, so every Telugu conjunct broke
@@ -74,8 +74,10 @@ def _para(doc, align=None, space_before=0, space_after=0,
     pf.space_after = _pt(space_after)
     pf.line_spacing = line_spacing
     pf.widow_control = False
-    if first_indent:
-        pf.first_line_indent = _pt(first_indent)
+    # v16: explicit zero indents -- front matter must centre on the
+    # page, never inherit a Normal-style indent shifting it right.
+    pf.left_indent = _pt(0); pf.right_indent = _pt(0)
+    pf.first_line_indent = _pt(first_indent or 0)
     if align is not None:
         p.alignment = align
     if outline is not None:
@@ -373,7 +375,7 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                     _add_bookmark(p, f"pg{page['page_no']}",
                                   bookmark_id)
                     first_para_done = True
-                _set_run(p.add_run(text), hsize, bold=True)
+                _set_run(p.add_run(text.strip()), hsize, bold=True)
                 if len(text) >= 3 and not page["is_contents"]:
                     heading_entries.append((text[:80], idx))
                 continue
@@ -381,6 +383,7 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                 vsize = float(block.get("size") or size) * (
                     scale if block.get("size") else 1)
                 for line in (block.get("lines") or [text]):
+                    line = line.strip()  # no leading-space shift
                     p = _para(doc, WD_ALIGN_PARAGRAPH.CENTER,
                               line_spacing=spacing)
                     if not first_para_done:

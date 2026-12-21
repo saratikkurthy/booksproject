@@ -744,7 +744,7 @@ OCR_SAMPLE_FAIL_GARBAGE = 0.35
 def ocr_sample_pages(total_pages: int) -> list[int]:
     """5 sample pages: cover, title/front, contents-ish, two body."""
     total = max(1, int(total_pages or 1))
-    candidates = [1, 2, 5, 51] if total >= 51 else [1, 2, 5, max(6,total//4), max(7,total//2)]
+    candidates = [1, 2, 3, 5, 51] if total >= 51 else [1, 2, 5, max(6,total//4), max(7,total//2)]
     pages: list[int] = []
     for page in candidates:
         page = min(page, total)
@@ -776,7 +776,9 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
                          vision_llm=None, llm_backend: str = "ollama",
                          llm_url: str = "http://127.0.0.1:11434",
                          sample_pages: list[int] | None = None,
-                         surya: bool = False) -> dict:
+                         surya: bool = False, correction_llm=None,
+                         correction_model: str = "",
+                         source_kind: str = "printed") -> dict:
     """OCR a 5-page sample with variants; return scores + best recipe.
 
     Variants: raw/preprocessed x PSM 3/4/6 at 300 DPI, tel+eng when
@@ -816,7 +818,7 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
         return rendered[key]
 
     def run_variant(variant: dict, sample_pages: list[int]) -> dict:
-        per_page = []
+        per_page = []; texts = {}
         for page in sample_pages:
             image = page_image(page, variant["dpi"])
             parts = preprocess(image, split_spreads,
@@ -824,6 +826,7 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
             text = "\n".join(
                 ocr_image(part, variant["langs"], psm=variant["psm"])
                 for part in parts)
+            texts[page] = text
             scored = _score_sample_text(text, language)
             scored["page"] = page
             per_page.append(scored)
@@ -844,6 +847,7 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
             "mean_score": round(mean_score, 1),
             "bad_pages": sum(1 for p in scored_pages
                              if p["verdict"] == "bad"),
+            "texts": texts,
         }
 
     import time as _time
@@ -879,8 +883,9 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
             for page in pages:
                 text = transcribe_page(
                     llm, Path(path), page, dpi=300,
-                    split_spreads=split_spreads, language=language)
-                vision_texts[page] = text
+                    split_spreads=split_spreads, language=language,
+                    source_kind=source_kind)
+                text=__import__("telugu_book.vision_ocr",fromlist=["dedupe_page_text"]).dedupe_page_text(text); vision_texts[page] = text
                 scored = _score_sample_text(text, language)
                 scored["page"] = page
                 per_page.append(scored)
@@ -922,6 +927,7 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
                     f"{exc}")
     # Optional Surya comparison: only when already installed
     # (its ~1.4 GB model download is approval-gated, never auto).
+    raw_vision_texts = dict(vision_texts)
     surya_texts: dict[int, str] = {}; surya_error = ""
     try:
         from .vision_ocr import surya_available, surya_transcribe_page, SURYA_DOWNLOAD_NOTE
@@ -931,8 +937,10 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
         elif surya or surya_available():
             per_page = []; _st0=_time.time()
             for page in pages:
-                text = surya_transcribe_page(Path(path), page)
-                surya_texts[page] = text
+                dpi = 400 if page in (2, 3) and source_kind == "printed" else 300
+                text = surya_transcribe_page(Path(path), page, dpi=dpi)
+                if log and page in (2, 3) and source_kind == "printed": log(f"OCR sample page {page}: forced Surya-only {dpi} DPI front-matter re-OCR (no checkpoint)")
+                text=__import__("telugu_book.vision_ocr",fromlist=["dedupe_page_text"]).dedupe_page_text(text); surya_texts[page] = text
                 scored = _score_sample_text(text, language)
                 scored["page"] = page
                 per_page.append(scored)
@@ -941,7 +949,7 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
                 surya_result = {
                     "engine": "surya", "preprocess": False, "psm": 3,
                     "dpi": 300, "langs": ocr_langs,
-                    "label": "Surya OCR 300 DPI",
+                    "label": "Surya OCR (front pages 2-3 at 400 DPI, else 300 DPI)",
                     "pages": per_page,
                     "mean_garbage": round(
                         sum(q["garbage_token_ratio"]
@@ -969,9 +977,118 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
         if surya: surya_error = str(exc)
         if log:
             log(f"OCR sample: Surya OCR unavailable/failed: {exc}")
+    # Per-page best single engine (.24): never merge engines on a
+    # page; each sample page uses exactly one engine's text.
+    engine_by_page={}
+    if vision_texts or surya_texts:
+        chosen={}
+        cand={}
+        if vision_texts: cand['vision']=vision_texts
+        if surya_texts: cand['surya']=surya_texts
+        for page in pages:
+            scored=[]
+            for eng,texts in cand.items():
+                if page in texts:
+                    sc=_score_sample_text(texts[page],language)
+                    scored.append((sc['score'],-sc['garbage_token_ratio'],eng,texts[page]))
+            if scored:
+                scored.sort(reverse=True); _,_,eng,txt=scored[0]
+                chosen[page]=txt; engine_by_page[page]=eng
+                if log: log(f"OCR sample page {page}: chosen engine {eng} only (no merging)")
+        if chosen:
+            vision_texts=chosen
+            # overall best = majority engine for remaining pages
+            from collections import Counter
+            maj=Counter(engine_by_page.values()).most_common(1)[0][0]
+            for r in results:
+                if r.get('engine')==maj: best=r
+    # Weighted voting (.28): Surya 3 / Vision 2 / Tesseract 0.5
+    # tie-break on body pages; contents + front-matter pages use
+    # Surya lines only (Tesseract/Vision readings ignored there,
+    # however the gate scored them); constrained gemma4:31b edits
+    # only, and never on contents pages.
+    voting_corrections = []
+    voted_texts = {}
+    tesseract_texts = {}
+    for r in results:
+        if r.get("engine") == "tesseract" and r.get("texts"):
+            if not tesseract_texts or r["mean_score"] > max(
+                    x["mean_score"] for x in results
+                    if x.get("engine") == "tesseract" and x.get("texts")):
+                tesseract_texts = r["texts"]
+    if language in ("telugu", "telugu-english") or source_kind in ("handwritten", "mixed"):
+        from .ocr_voting import (benchmark_word_score,
+                                 constrained_llm_correct,
+                                 vote_engine_texts)
+        for page in pages:
+            engine_texts = {}
+            if surya_texts.get(page): engine_texts["surya"] = surya_texts[page]
+            # vision_texts may have been replaced by per-page chosen;
+            # only use it as vision when it differs from surya text.
+            if raw_vision_texts.get(page):
+                engine_texts["vision"] = raw_vision_texts[page]
+            if tesseract_texts.get(page):
+                engine_texts["tesseract"] = tesseract_texts[page]
+            if len(engine_texts) < 2:
+                continue
+            voted = vote_engine_texts(engine_texts, page_no=page,
+                                      source_kind=source_kind,
+                                      language=language)
+            text = voted["text"]
+            applied = []
+            if correction_llm is not None and voted.get(
+                    "constrained_correction", True):
+                fixed = constrained_llm_correct(
+                    correction_llm, text, page_no=page, log=log,
+                    expected_only=voted.get('mode','').startswith('contents'),
+                    source_kind=source_kind)
+                text, applied = fixed["text"], fixed["applied"]
+            voted_texts[page] = text
+            voting_corrections.extend(voted["corrections"])
+            voting_corrections.extend(
+                {**a, "page": page} for a in applied)
+            if log:
+                log(f"OCR sample page {page}: weighted vote "
+                    f"[{voted.get('mode', 'weighted')}] "
+                    f"{'+'.join(voted['engines'])} confidence "
+                    f"{voted['confidence']:.0%}, dictionary "
+                    f"{voted['dictionary']:.0%}, "
+                    f"{len(voted['corrections']) + len(applied)} "
+                    f"correction(s)")
+        if voted_texts:
+            vision_texts = {**vision_texts, **voted_texts}
+            engine_by_page = {p: "vote" for p in voted_texts}
+            bench = benchmark_word_score(voted_texts)
+            if log:
+                log(f"OCR sample benchmark words: dictionary "
+                    f"{bench['dictionary']:.0%}, "
+                    f"{bench['expected_hits']} expected-word hits, "
+                    f"{len(voting_corrections)} total correction(s)")
+            # Voted text is the sample result; score it as best.
+            scored = [_score_sample_text(t, language)
+                      for t in voted_texts.values()
+                      if len(t) >= 40]
+            if scored:
+                best = {**best, "engine": "vote",
+                        "label": ("Handwritten vote (Vision 3 / Surya 2 "
+                                  "/ Tesseract 0.5 tie-break)"
+                                  if source_kind == "handwritten" else
+                                  "Mixed vote (Vision 2.5 / Surya 2.5 "
+                                  "/ Tesseract 0.5 tie-break)"
+                                  if source_kind == "mixed" else
+                                  "Weighted vote (Surya 3 / Vision 2 "
+                                  "/ Tesseract 0.5 tie-break; "
+                                  "contents+front Surya-only)"),
+                        "mean_garbage": round(sum(
+                            q["garbage_token_ratio"] for q in scored)
+                            / len(scored), 3),
+                        "mean_score": round(sum(
+                            q["score"] for q in scored) / len(scored), 1),
+                        "bad_pages": sum(1 for q in scored
+                                         if q["verdict"] == "bad")}
     # Retest the winner at 400 DPI on body pages only (cover/contents
     # at 400 DPI are slow and stay garbage under every recipe).
-    if best.get("engine") not in ("vision","surya") and best["dpi"] == 300 and body_pages:
+    if best.get("engine") not in ("vision","surya","vote") and best["dpi"] == 300 and body_pages:
         variant400 = {**best, "dpi": 400}
         result400 = run_variant(
             {k: variant400[k] for k in
@@ -990,6 +1107,18 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
             best = {**best, "dpi": 400,
                     "label": result400["label"]}
     garbage = best["mean_garbage"]
+    from .ocr_voting import unclear_count as _uc, detect_page_language as _dpl
+    _sample_texts = voted_texts or vision_texts or {}
+    unclear_total = sum(_uc(t) for t in _sample_texts.values())
+    unclear_pages = {str(p): _uc(t) for p, t in _sample_texts.items()}
+    detected_languages = {str(p): _dpl(t, language)
+                          for p, t in _sample_texts.items()}
+    _words = max(1, sum(len(t.split()) for t in _sample_texts.values()))
+    unclear_ratio = round(unclear_total / _words, 3)
+    if log and source_kind in ("handwritten", "mixed"):
+        log(f"Handwritten sample: {unclear_total} [unclear] marker(s) "
+            f"({unclear_ratio:.0%} of words), languages "
+            f"{detected_languages}; approve only if readable")
     if surya_error and best.get("engine") != "surya":
         verdict = "fail"
     elif vision_error and best.get("engine") != "surya":
@@ -1011,7 +1140,7 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
     return {
         "total_pages": total,
         "sample_pages": pages,
-        "variants": results,
+        "variants": [{k: v for k, v in r.items() if k != "texts"} for r in results],
         "best": {**{k: best[k] for k in
                     ("preprocess", "psm", "dpi", "langs", "label",
                      "mean_garbage", "mean_score", "bad_pages")},
@@ -1024,9 +1153,17 @@ def ocr_sample_preflight(path, *, language: str = "telugu",
         # Internal reuse (pipeline): sample-page vision texts so the
         # sample run does not pay for the same pages twice.  The web
         # check endpoint strips this before sending JSON.
-        "vision_texts": vision_texts if best.get("engine") in ("vision","surya") else {},
+        "vision_texts": vision_texts if engine_by_page else {}, "engine_by_page": engine_by_page,
+        "voting_corrections": voting_corrections,
+        "source_kind": source_kind, "language": language,
+        "unclear_count": unclear_total, "unclear_ratio": unclear_ratio,
+        "unclear_by_page": unclear_pages,
+        "detected_languages": detected_languages,
+        "benchmark_words": benchmark_word_score(voted_texts) if voted_texts else {},
         "summary": (
             f"OCR sample pages {pages}: best is {best['label']} "
-            f"(garbage {garbage:.0%}) — {verdict.upper()}"
+            f"(garbage {garbage:.0%}"
+            + (f", {unclear_total} unclear marker(s)" if source_kind in ("handwritten", "mixed") else "")
+            + f") — {verdict.upper()}"
             + ("; Vision OCR unavailable" if vision_error else "")),
     }

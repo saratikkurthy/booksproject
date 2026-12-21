@@ -12,7 +12,7 @@ from telugu_book.telugu_text import (
 @unittest.skipIf(fitz is None,"PyMuPDF unavailable")
 class FreshTypedPdfTests(unittest.TestCase):
     def test_build_and_defaults(self):
-        self.assertEqual(APP_BUILD,"2026-12-20.23-surya-status-instant")
+        self.assertEqual(APP_BUILD,"2026-12-20.34-contents-front-lines")
         self.assertIn("typed_pdf",DEFAULT_SCANNED_OUTPUTS)
         self.assertIn("typed_pdf",normalize_scanned_outputs("searchable,typed_pdf"))
     def make_source(self,tmp):
@@ -120,16 +120,16 @@ class FreshTypedPdfTests(unittest.TestCase):
                          "telugu-book-fresh-typed.pdf",
                          "telugu-book.txt"):
                 (output/name).write_bytes(b"x"*100)
-            # v3 typed file (lost layout/images): hidden until
-            # Resume regenerates it with layout + images.
+            # v12 typed file (.27 voting): hidden until Resume
+            # regenerates it with renderer v17.
             job["report"]={"build":APP_BUILD,
                            "typed_pdf_build":{"pages":3,
-                                              "renderer_version":3}}
+                                              "renderer_version":12}}
             public=manager.public(job)
             labels=[d["label"] for d in public["downloads"]]
             self.assertFalse(any("fresh typed" in x for x in labels))
             self.assertTrue(public["file_sizes"]["typed_stale"])
-            # Renderer v4: typed first + primary, searchable second.
+            # Renderer v13: typed first + primary, searchable second.
             job["report"]={"build":APP_BUILD,"typed_pdf_build":{
                 "pages":3,"renderer_version":TYPED_RENDERER_VERSION}}
             public=manager.public(job)
@@ -183,8 +183,8 @@ class TypesetLayoutTests(unittest.TestCase):
                       "text": "\n".join(l["text"] for l in lines),
                       "lines": lines}]
             stats = build_typed_pdf(src, pages, out, title="పుస్తకం")
-            self.assertEqual(stats["renderer_version"], 8)
-            self.assertEqual(stats["layout"], "benchmark-a4-serif-docx-v8")
+            self.assertEqual(stats["renderer_version"], 17)
+            self.assertEqual(stats["layout"], "benchmark-a4-serif-docx-v17")
             doc = fitz.open(out); page = doc[0]
             self.assertEqual(page.get_images(), [])
             self.assertLessEqual(len(page.get_drawings()), 2)
@@ -344,7 +344,7 @@ class LayoutImagesTests(unittest.TestCase):
             stats = build_typed_pdf(
                 src, [{"page_no": 1, "text": text, "lines": lines}],
                 out, title="Synthetic")
-            self.assertEqual(stats["renderer_version"], 8)
+            self.assertEqual(stats["renderer_version"], 17)
             self.assertGreaterEqual(stats["images_preserved"], 1)
             self.assertGreaterEqual(stats["tables_preserved"], 1)
             self.assertGreaterEqual(stats["images_by_page"]["1"], 2)
@@ -391,7 +391,7 @@ class LayoutImagesTests(unittest.TestCase):
 class OcrSampleGateTests(unittest.TestCase):
     def test_sample_pages_cover_contents_body(self):
         from telugu_book.precheck import ocr_sample_pages
-        self.assertEqual(ocr_sample_pages(481), [1, 2, 5, 51])
+        self.assertEqual(ocr_sample_pages(481), [1, 2, 3, 5, 51])
         self.assertEqual(ocr_sample_pages(3), [1, 2, 3])
 
     def test_gate_options_default_on(self):
@@ -433,18 +433,18 @@ class BenchmarkCoverV6Tests(unittest.TestCase):
         self.assertEqual(clean_book_title("శ్రీ_యజుర్వేదీయ_స్తార్తాను_అపర_ప్రయోగ_చంద్రిక_Enhanced_1"),
                          "శ్రీ యజుర్వేదీయ స్మార్తాపర ప్రయోగ చంద్రిక")
         self.assertIn("ప్రాయశ్చిత్త", repair_telugu_ocr("మృతస్మ పురుషస ప్రాయశ్లైత్తవిథిః"))
-        self.assertEqual(TYPED_RENDERER_VERSION, 8)
+        self.assertEqual(TYPED_RENDERER_VERSION, 17)
     def test_correction_default_and_sample_approved_ui(self):
         from telugu_book.web import INDEX_HTML
         # .19: vision on, text correction off by default.
         self.assertIn('id="scannedVision" type="checkbox" checked', INDEX_HTML)
-        self.assertNotIn('id="scannedCorrection" type="checkbox" checked', INDEX_HTML)
+        self.assertIn('id="scannedCorrection" type="checkbox" checked', INDEX_HTML)
         self.assertIn('id="scannedSampleApproved"', INDEX_HTML)
         self.assertIn("Sample first: tick Sample first", INDEX_HTML)
 
 class ShapedTypedV8Tests(unittest.TestCase):
     def test_renderer_v8_docx_shaping(self):
-        self.assertEqual(TYPED_RENDERER_VERSION, 8)
+        self.assertEqual(TYPED_RENDERER_VERSION, 17)
     def test_strip_dedupe_and_surya_note(self):
         from telugu_book.vision_ocr import (
             _dedupe_strip, surya_available, SURYA_DOWNLOAD_NOTE)
@@ -489,3 +489,10 @@ class ShapedTypedV8Tests(unittest.TestCase):
                                 or "Noto Serif Telugu" in f
                                 for f in fonts), fonts)
             doc.close()
+
+class SingleEngineDedupeTests(unittest.TestCase):
+    def test_fuzzy_adjacent_and_contents_dedupe(self):
+        from telugu_book.vision_ocr import dedupe_page_text,_surya_text_from_json
+        out=dedupe_page_text("ధర్మశాస్త్ర పురాణాది బహుగ్రంథ సమీక్షాదక్ష\nధర్మశాస్త్ర పురాణాల₂ ది బహుగ్రంథ సమీక్షాదక్ష\nవిధవా ప్రాయశ్చిత్తమ్ 10\nవిధహా ప్రాయశ్చిత్తమ్ 10")
+        self.assertEqual(out.count("సమీక్షాదక్ష"),1); self.assertEqual(out.count("10"),1)
+        self.assertEqual(_surya_text_from_json({"html":"<p>line one</p>","text":"line one","blocks":[{"html":"<p>line one</p>","text":"line one"}]}),"line one")
