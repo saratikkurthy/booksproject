@@ -35,7 +35,7 @@ CLEAN = (
 
 class WholePageDedupeV23(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.40-whole-page-dedupe")
+        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
 
     def test_garbage_then_clean_keeps_clean_only(self):
         out, removed = dedupe_whole_page_versions(
@@ -101,14 +101,14 @@ class WholePageDedupeV23(unittest.TestCase):
             language="english")
         self.assertIn("My notes line one", voted["text"])
 
-    def test_stale_below_v23_hidden(self):
+    def test_stale_below_v24_hidden(self):
         from telugu_book.web import JobManager
         def job(v):
             return {"options": {"conversion_mode": "telugu-text"},
                     "report": {"typed_pdf_build":
                                {"renderer_version": v}}}
-        self.assertTrue(JobManager._typed_is_stale(job(22)))
-        self.assertFalse(JobManager._typed_is_stale(job(23)))
+        self.assertTrue(JobManager._typed_is_stale(job(23)))
+        self.assertFalse(JobManager._typed_is_stale(job(24)))
 
 
 if __name__ == "__main__":

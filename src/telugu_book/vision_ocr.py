@@ -222,7 +222,18 @@ def _version_quality(text: str) -> float:
     garbage glyphs heavily penalised, per character."""
     text = text or ""
     script = len(re.findall(_TELUGU_OR_DEVANAGARI, text))
-    return (script - _garbage_count(text) * 10) / max(1, len(text))
+    # .41: malformed tokens (dependent sign at token start, virama
+    # followed by a vowel sign, doubled dependent signs) mark the
+    # worse reading even without garbage glyphs (Jathaka p.2:
+    # ఇషద్టైవములగు / పరా్వతీ / మూరర్తిి vs clean dedication).
+    malformed = 0
+    for tok in text.split():
+        if re.match(r"^[ాిీుూృెేైొోౌంః్]", tok):
+            malformed += 1
+        malformed += len(re.findall(
+            r"్[ాిీుూృెేైొోౌ]|[ాిీుూృెేైొోౌ]{2}", tok))
+    return (script - _garbage_count(text) * 10
+            - malformed * 6) / max(1, len(text))
 
 def dedupe_whole_page_versions(text: str) -> tuple[str, int]:
     """Keep only the best single version of a duplicated page (.40).
@@ -235,7 +246,9 @@ def dedupe_whole_page_versions(text: str) -> tuple[str, int]:
     whose two halves are fuzzy duplicates of each other (trigram
     containment x length balance) and keep the cleaner half,
     preserving its line breaks, headings and page numbers.
-    Guards: both halves substantial and balanced, containment
+    .41: threshold lowered for short pages (Jathaka p.2 dedication,
+    ~220 norm chars, duplicate remained).  Guards: both halves
+    substantial and balanced, containment
     high, and either garbage glyphs mark one half or containment
     is very high -- legitimate refrains/contents/handwriting,
     whose halves merely share vocabulary, are untouched.
@@ -246,19 +259,19 @@ def dedupe_whole_page_versions(text: str) -> tuple[str, int]:
     for li, line in enumerate(lines):
         for m in re.finditer(r"\S+", line):
             tokens.append((m.group(0), li, m.start(), m.end()))
-    if len(tokens) < 24:
+    if len(tokens) < 16:
         return text, 0
     norms = [_norm_line(t[0]) for t in tokens]
     total = sum(len(n) for n in norms)
-    if total < 240:  # short front matter: line dedupe handles it
+    if total < 120:
         return text, 0
     # Candidate splits in the balanced middle, coarse then refine.
     def evaluate(k):
         a = "".join(norms[:k]); b = "".join(norms[k:])
-        if min(len(a), len(b)) < 90:
+        if min(len(a), len(b)) < (40 if total < 400 else 90):
             return None
         bal = min(len(a), len(b)) / max(len(a), len(b))
-        if bal < (0.6 if total < 400 else 0.5):
+        if bal < (0.55 if total < 400 else 0.5):
             return None
         ta, tb = _trigrams(a), _trigrams(b)
         if not ta or not tb:

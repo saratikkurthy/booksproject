@@ -29,7 +29,7 @@ import re
 # 3 (.29): expanded ritual dictionary, contents heading split,
 # second constrained pass on low-confidence words.  In the
 # scanned-OCR fingerprint, so Resume re-OCRs .28 sample pages.
-VOTING_VERSION = 10  # .40 whole-page duplicate-version dedupe
+VOTING_VERSION = 11  # .41 short-page dedupe + split-word joins
 ENGINE_WEIGHTS = {"surya": 3.0, "vision": 2.0, "tesseract": 0.5}
 # .31 handwritten: Vision reads handwriting best, Surya cross-checks,
 # Tesseract (printed-text OCR) is tie-break only.  Mixed: equal top.
@@ -478,6 +478,63 @@ def split_front_matter_lines(text: str) -> list[str]:
     return [l for l in joined if l]
 
 
+# .41: generic split-Telugu-word joins (Jathaka body: శ్లో కములు,
+# శ్ లోకములు, వ్రా సి, యో గములు, దైవజ్ఞు డు...).  Safe rules only:
+# fragment ending in virama, next token starting with a dependent
+# vowel sign, or a known stem+suffix pair.  Real short words
+# (నా, ఈ, మొదట) are never joined.
+_SPLIT_STEMS = {
+    "శ్లో": ("కము",), "యో": ("గవిషయము", "గములు", "గావఖండము",
+                            "గభాగము", "గవిషయమున"),
+    "వ్రా": ("సి", "సియు", "సిన", "యుటకు", "సితిని"),
+    "గ్రా": ("హ్యము",), "మా": ("త్రమే",),
+    "జన్మకా": ("లశుభ",), "ఆయుర్దా": ("యఖండము", "యము"),
+    "ఖం": ("డము",), "చం": ("ద్రకి",), "విష": ("యమున", "యమును"),
+    "భాగ": ("ములోని",), "దైవజ్ఞు": ("డు",),
+    "ఎన": ("ుబది",), "జదువ": ("ని",), "సామాన్య": ("ముగా",),
+    "క్లిష్ట": ("ములుగ",), "ఉత్కృ": ("ష్టతను",),
+    "ప్రశం": ("సా",), "వ్యాఖ్యా": ("నము", "నములు", "నములను"),
+    "అభిప్రా": ("యమును", "యములు"), "ఉదాహ": ("రణముల",),
+    "విడదీసితి": ("ని",), "వివరింపబడి": ("నవి",),
+    "గ్రంథక": ("రత్యగు", "ర్తయగు"), "గ్రంథప్రా": ("శస్త్యమునకు",),
+    "బలా": ("బ",), "ఆర": ("ుశ్లో",), "యం": ("దలి",),
+}
+_DEPENDENT_START = tuple("ాిీుూృెేైొోౌంః్")
+
+
+def join_split_telugu_words(line: str) -> str:
+    toks = (line or "").split(" ")
+    out: list[str] = []
+    for tok in toks:
+        if out and tok:
+            prev = out[-1]
+            core_prev = prev.strip(_PUNCT)
+            core_tok = tok.strip(_PUNCT)
+            join = False
+            if core_prev.endswith("్") and not core_prev.endswith(
+                    ("ట్", "డ్")) and re.search(
+                    r"[\u0c00-\u0c7f\u0900-\u097f]", core_tok):
+                join = True  # శ్ లోకములు, ముప్ పది, శాస్త్ రములో
+            elif core_tok[:1] in _DEPENDENT_START and core_prev:
+                join = True  # క్రి ంద, యం దలి, విమర్శి ంచి
+            elif core_prev.endswith(("ఖం", "చం")) and core_tok.startswith(
+                    ("డము", "ద్రకి")):
+                join = True  # మిశ్రఫలఖం డము, జాతకచం ద్రకి
+            elif core_prev in _SPLIT_STEMS and any(
+                    core_tok.startswith(suf)
+                    for suf in _SPLIT_STEMS[core_prev]):
+                join = True
+            if join:
+                out[-1] = prev + tok
+                continue
+        out.append(tok)
+    return " ".join(out)
+
+
+_HEADING_LINE_RE = re.compile(
+    r"^(పీఠిక|అంకితము|విషయసూచిక)\s+(?=\S)")
+
+
 def repair_dictionary_words(text: str) -> tuple[str, list[dict]]:
     """Whole-token dictionary repairs; returns (text, corrections)."""
     corrections = []
@@ -500,7 +557,10 @@ def repair_dictionary_words(text: str) -> tuple[str, list[dict]]:
                                     "source": "dictionary"})
                 return tok.replace(core, fixed, 1)
             return tok
-        out_lines.append(_TOKEN_RE.sub(repl, line))
+        line = join_split_telugu_words(_TOKEN_RE.sub(repl, line))
+        # .41: heading on its own line (పీఠిక సంస్కృత... merged).
+        line = _HEADING_LINE_RE.sub(r"\1\n", line, count=1)
+        out_lines.extend(line.splitlines())
     return "\n".join(out_lines), corrections
 
 

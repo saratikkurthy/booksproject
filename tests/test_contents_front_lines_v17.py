@@ -31,9 +31,9 @@ PUB = (
 
 class ContentsFrontLinesV17(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.40-whole-page-dedupe")
-        self.assertEqual(TYPED_RENDERER_VERSION, 23)
-        self.assertEqual(VOTING_VERSION, 10)
+        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
+        self.assertEqual(TYPED_RENDERER_VERSION, 24)
+        self.assertEqual(VOTING_VERSION, 11)
 
     def test_contents_one_entry_per_page_number(self):
         entries = split_contents_entries(repair_telugu_ocr(CONTENTS))

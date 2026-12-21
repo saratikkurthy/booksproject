@@ -476,6 +476,7 @@ def build_searchable_overlay(input_pdf: Path,
 # layout and every image; v1/v2 kept scan positions so literally
 # that they still looked scanned.
 
+# v24 (.41): short-page dedupe + split-word joins + heading line.
 # v23 (.40): whole-page duplicate-version dedupe at render
 # (garbage reading + cleaner reading of same page -> best single
 # version, private-use/garbage glyphs stripped).
@@ -490,7 +491,7 @@ def build_searchable_overlay(input_pdf: Path,
 # Force rebuild whenever page text splits into >=6 numbered
 # entries, and split again in typed_docx as a last defence.
 # Stale <19 hidden.
-TYPED_RENDERER_VERSION = 23
+TYPED_RENDERER_VERSION = 24
 
 _COVER_PUBLICATION_RE = re.compile(
     r"(సర్వస్వామ్య|సంకలితమ్|copyright|all rights|ఫోన్|phone|"
@@ -2064,7 +2065,7 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     stats = {"bytes": rendered["bytes"],
              "pages": rendered["pages"],
              "renderer_version": TYPED_RENDERER_VERSION,
-             "layout": "benchmark-a4-serif-docx-v23",
+             "layout": "benchmark-a4-serif-docx-v24",
              "shaping": "libreoffice-docx",
              "garbage_blocks_marked": garbage_blocks,
              "readable_lines_kept": readable_lines_kept,

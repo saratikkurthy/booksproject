@@ -323,7 +323,7 @@ class LLMEventTests(unittest.TestCase):
 
 class WebUITests(unittest.TestCase):
     def test_build_marker_and_settings_panel(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.40-whole-page-dedupe")
+        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
         self.assertIn("Token telemetry", INDEX_HTML)
         self.assertIn('data-settings-tab="telemetry"', INDEX_HTML)
         self.assertIn('id="telemetrySummary"', INDEX_HTML)
