@@ -1,4 +1,4 @@
-"""Fresh typed PDF via DOCX -> LibreOffice (renderer v17).
+"""Fresh typed PDF via DOCX -> LibreOffice (renderer v23).
 
 Why not PyMuPDF insert_text (v1-v7): it places glyphs codepoint by
 codepoint with NO OpenType shaping, so every Telugu conjunct broke
@@ -233,10 +233,14 @@ def _page_fit(page, scale):
                     height += _est_lines(block.get("text", ""), 15) \
                         * 15 * spacing + 8
                 elif kind == "verse":
+                    # Estimate at the block's own size (cover
+                    # front lines shrink with count, .39) so a
+                    # full, untruncated cover is not over-shrunk.
+                    vsize = float(block.get("size") or size)
                     for line in (block.get("lines")
                                  or [block.get("text", "")]):
-                        height += _est_lines(line, size) \
-                            * size * spacing
+                        height += _est_lines(line, vsize) \
+                            * vsize * spacing
                     height += 4
                 else:
                     height += _est_lines(block.get("text", ""), size) \
@@ -445,9 +449,65 @@ def _printed_target(printed, num):
     return printed.get(num, num)
 
 
+def _expand_contents_blocks(prepared):
+    """Last defence (.35): no contents block may render merged.
+
+    Any contents block whose text splits into several numbered
+    entries becomes one block per entry, each rendered with its
+    own dotted-leader tab.  Runs whatever checkpoint/render path
+    produced the blocks."""
+    from .ocr_voting import split_contents_entries
+    for page in prepared:
+        if not page.get("is_contents"):
+            continue
+        expanded = []
+        for block in page.get("blocks") or []:
+            text = block.get("text") or ""
+            if block.get("kind") == "contents" and text:
+                parts = [e for e in split_contents_entries(text)
+                         if e.strip()]
+                numbered = [e for e in parts
+                            if re.search(r"\d{1,3}$", _ascii(e))]
+                if len(numbered) >= 2:
+                    for part in parts:
+                        if re.fullmatch(
+                                r"(విషయసూచిక|contents|index)",
+                                part.strip(), flags=re.I):
+                            expanded.append(
+                                {"kind": "heading", "text": part,
+                                 "level": 1, "col": 0})
+                        else:
+                            expanded.append(
+                                {"kind": "contents", "text": part,
+                                 "col": 0})
+                    continue
+            expanded.append(block)
+        page["blocks"] = expanded
+    return prepared
+
+
+def _repair_printed_blocks(prepared, source_kind="printed"):
+    """Last defence (.36): dictionary-repair every printed block
+    at render time, whatever checkpoint path produced it, so
+    known OCR word errors (.35 sample) cannot type as clean text.
+    Handwritten/mixed blocks are never dictionary-repaired."""
+    if source_kind in ("handwritten", "mixed"):
+        return prepared
+    from .telugu_text import repair_telugu_ocr
+    for page in prepared:
+        for block in page.get("blocks") or []:
+            if block.get("text"):
+                block["text"] = repair_telugu_ocr(
+                    block["text"], source_kind)
+            if block.get("lines"):
+                block["lines"] = [repair_telugu_ocr(l, source_kind)
+                                  for l in block["lines"]]
+    return prepared
+
+
 def render_typed_pdf(prepared, output_path, title, chapters,
                      printed, index_of_page_no, contents_idx,
-                     cover_idx, log=None):
+                     cover_idx, log=None, source_kind="printed"):
     """DOCX -> LibreOffice -> stamped PDF. Returns render stats."""
     from .docx_book import find_libreoffice
     soffice = find_libreoffice()
@@ -457,6 +517,18 @@ def render_typed_pdf(prepared, output_path, title, chapters,
             "shapes Telugu conjuncts correctly (the previous "
             "renderer broke every conjunct). Install LibreOffice "
             "from libreoffice.org, then Resume.")
+    # .37: expand contents first, then repair EVERY printed text
+    # (cover/front/contents blocks, title/header, chapter labels)
+    # so no path bypasses the dictionary defence.
+    prepared = _expand_contents_blocks(prepared)
+    prepared = _repair_printed_blocks(prepared, source_kind)
+    if source_kind not in ("handwritten", "mixed"):
+        from .telugu_text import repair_telugu_ocr
+        title = repair_telugu_ocr(title or "", source_kind)
+        for _ch in chapters or []:
+            if _ch.get("title"):
+                _ch["title"] = repair_telugu_ocr(
+                    _ch["title"], source_kind)
     contents = [i for i, p in enumerate(prepared[:20])
                 if p["is_contents"]]
     body_start = (max(contents) + 1) if contents else (

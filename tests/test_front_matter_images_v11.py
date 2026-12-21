@@ -13,8 +13,8 @@ LONG = "శ్రద్ధా శాస్త్ర " + "కల్పిత వ�
 
 class FrontMatterV11Tests(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.34-contents-front-lines")
-        self.assertEqual(TYPED_RENDERER_VERSION, 17)
+        self.assertEqual(APP_BUILD, "2026-12-20.40-whole-page-dedupe")
+        self.assertEqual(TYPED_RENDERER_VERSION, 23)
 
     @unittest.skipIf(fitz is None, "PyMuPDF unavailable")
     def test_publication_no_dotted_and_long_front_kept(self):
@@ -38,7 +38,7 @@ class FrontMatterV11Tests(unittest.TestCase):
                 {"page_no": 5, "text": contents, "lines": []}]
             out = Path(tmp) / "typed.pdf"
             stats = build_typed_pdf(src, pages, out, title="శీర్షిక")
-            self.assertEqual(stats["renderer_version"], 17)
+            self.assertEqual(stats["renderer_version"], 20)
             self.assertEqual(stats["contents_page"], 5)
             doc = fitz.open(out)
             texts = [p.get_text() for p in doc]; doc.close()
@@ -103,7 +103,7 @@ class FrontMatterV11Tests(unittest.TestCase):
                  "lines": []}]
             out = Path(tmp) / "typed.pdf"
             stats = build_typed_pdf(src, pages, out, title="శీర్షిక")
-            self.assertEqual(stats["renderer_version"], 17)
+            self.assertEqual(stats["renderer_version"], 20)
             self.assertEqual(stats["unclear_markers"], 1)
             doc = fitz.open(out)
             texts = [pg.get_text() for pg in doc]; doc.close()

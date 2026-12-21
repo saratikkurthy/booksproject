@@ -138,7 +138,7 @@ class LLMRecordingTests(unittest.TestCase):
 
 class WebUITests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.34-contents-front-lines")
+        self.assertEqual(APP_BUILD, "2026-12-20.40-whole-page-dedupe")
 
     def test_card_and_progress_show_translation_tokens(self):
         self.assertIn("Translation tokens", INDEX_HTML)

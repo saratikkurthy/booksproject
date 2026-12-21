@@ -5,7 +5,7 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-20.34-contents-front-lines"
+APP_BUILD = "2026-12-20.40-whole-page-dedupe"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
     "(handwritten notes / mixed printed+handwritten Text PDF mode (Vision primary, Surya cross-check, Tesseract tie-break, [unclear: ...] markers, sample-first); Archive OCR visible: one-click Prefer Archive OCR resume, "
@@ -16,7 +16,7 @@ BUILD_LOG_LINE = (
     "OCR sample quality gate before full scanned runs, "
     "Vision OCR gemma4:26b strip transcription default, "
     "Tesseract-vs-vision sample gate, correction off by default, "
-    "one-click Install Surya OCR (instant status check), Surya-vs-Vision-vs-Tesseract sample gate pages 1/2/3/5/51, front matter pages 2-3 forced Surya-only 400 DPI re-OCR (no sample checkpoint reuse), DOCX-first LibreOffice-shaped fresh typed renderer v17, weighted voting Surya 3/Vision 2/Tesseract 0.5 tie-break (contents+front matter Surya-only, no unclear marker when readable lines exist), constrained gemma4:31b edits + 2nd pass low-confidence words (contents expected-words only), expanded Telugu ritual dictionary/front-matter repairs, contents heading separate line + split merged entries by printed page numbers, Resume sample re-OCR via voting fingerprint, stale renderer <17 hidden, front garbage stripped/merged lines split/centered, contents known terms, contents per-entry split by printed page numbers with dotted leaders, publication labels intact, converting menu compact cards, "
+    "one-click Install Surya OCR (instant status check), Surya-vs-Vision-vs-Tesseract sample gate pages 1/2/3/5/51, front matter pages 2-3 forced Surya-only 400 DPI re-OCR (no sample checkpoint reuse), DOCX-first LibreOffice-shaped fresh typed renderer v23, weighted voting Surya 3/Vision 2/Tesseract 0.5 tie-break (contents+front matter Surya-only, no unclear marker when readable lines exist), constrained gemma4:31b edits + 2nd pass low-confidence words (contents expected-words only), expanded Telugu ritual dictionary/front-matter repairs, contents heading separate line + split merged entries by printed page numbers, Resume sample re-OCR via voting fingerprint, stale renderer <23 hidden, cover front lines not truncated (full author item 2 incl. గ్రంథకర్తృణా, wrap/shrink to fit), joined-variant OCR repairs on all printed text (cover/front/contents/title), front garbage stripped/merged lines split/centered, contents known terms, contents number-driven render split after each printed page number with dotted leaders each, remaining OCR word repairs with render-time dictionary defence, publication labels intact, converting menu compact cards, whole-page duplicate-version dedupe (best single version per page, private-use/garbage glyphs stripped, headings/page numbers preserved), "
     "typeset, preserved images, searchable original-look secondary)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation

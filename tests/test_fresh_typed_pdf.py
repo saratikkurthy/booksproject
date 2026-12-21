@@ -12,7 +12,7 @@ from telugu_book.telugu_text import (
 @unittest.skipIf(fitz is None,"PyMuPDF unavailable")
 class FreshTypedPdfTests(unittest.TestCase):
     def test_build_and_defaults(self):
-        self.assertEqual(APP_BUILD,"2026-12-20.34-contents-front-lines")
+        self.assertEqual(APP_BUILD,"2026-12-20.40-whole-page-dedupe")
         self.assertIn("typed_pdf",DEFAULT_SCANNED_OUTPUTS)
         self.assertIn("typed_pdf",normalize_scanned_outputs("searchable,typed_pdf"))
     def make_source(self,tmp):
@@ -121,7 +121,7 @@ class FreshTypedPdfTests(unittest.TestCase):
                          "telugu-book.txt"):
                 (output/name).write_bytes(b"x"*100)
             # v12 typed file (.27 voting): hidden until Resume
-            # regenerates it with renderer v17.
+            # regenerates it with renderer v22.
             job["report"]={"build":APP_BUILD,
                            "typed_pdf_build":{"pages":3,
                                               "renderer_version":12}}
@@ -183,8 +183,8 @@ class TypesetLayoutTests(unittest.TestCase):
                       "text": "\n".join(l["text"] for l in lines),
                       "lines": lines}]
             stats = build_typed_pdf(src, pages, out, title="పుస్తకం")
-            self.assertEqual(stats["renderer_version"], 17)
-            self.assertEqual(stats["layout"], "benchmark-a4-serif-docx-v17")
+            self.assertEqual(stats["renderer_version"], 20)
+            self.assertEqual(stats["layout"], "benchmark-a4-serif-docx-v20")
             doc = fitz.open(out); page = doc[0]
             self.assertEqual(page.get_images(), [])
             self.assertLessEqual(len(page.get_drawings()), 2)
@@ -344,7 +344,7 @@ class LayoutImagesTests(unittest.TestCase):
             stats = build_typed_pdf(
                 src, [{"page_no": 1, "text": text, "lines": lines}],
                 out, title="Synthetic")
-            self.assertEqual(stats["renderer_version"], 17)
+            self.assertEqual(stats["renderer_version"], 20)
             self.assertGreaterEqual(stats["images_preserved"], 1)
             self.assertGreaterEqual(stats["tables_preserved"], 1)
             self.assertGreaterEqual(stats["images_by_page"]["1"], 2)
@@ -433,7 +433,7 @@ class BenchmarkCoverV6Tests(unittest.TestCase):
         self.assertEqual(clean_book_title("శ్రీ_యజుర్వేదీయ_స్తార్తాను_అపర_ప్రయోగ_చంద్రిక_Enhanced_1"),
                          "శ్రీ యజుర్వేదీయ స్మార్తాపర ప్రయోగ చంద్రిక")
         self.assertIn("ప్రాయశ్చిత్త", repair_telugu_ocr("మృతస్మ పురుషస ప్రాయశ్లైత్తవిథిః"))
-        self.assertEqual(TYPED_RENDERER_VERSION, 17)
+        self.assertEqual(TYPED_RENDERER_VERSION, 23)
     def test_correction_default_and_sample_approved_ui(self):
         from telugu_book.web import INDEX_HTML
         # .19: vision on, text correction off by default.
@@ -444,7 +444,7 @@ class BenchmarkCoverV6Tests(unittest.TestCase):
 
 class ShapedTypedV8Tests(unittest.TestCase):
     def test_renderer_v8_docx_shaping(self):
-        self.assertEqual(TYPED_RENDERER_VERSION, 17)
+        self.assertEqual(TYPED_RENDERER_VERSION, 23)
     def test_strip_dedupe_and_surya_note(self):
         from telugu_book.vision_ocr import (
             _dedupe_strip, surya_available, SURYA_DOWNLOAD_NOTE)

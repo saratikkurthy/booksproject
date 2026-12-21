@@ -21,7 +21,7 @@ DEFAULT_VISION_MODEL = "gemma4:26b"
 # Bump when stored OCR text cleaning/dedupe changes.  Resume accepts
 # legacy checkpoints and applies the current dedupe at render time,
 # so a version bump alone never forces a costly re-OCR.
-OCR_TEXT_VERSION = 3
+OCR_TEXT_VERSION = 4  # .40 whole-page duplicate-version dedupe
 
 _LANGUAGE_NAMES = {
     "telugu": "Telugu", "telugu-english": "Telugu and English",
@@ -118,12 +118,42 @@ def _strip_prompt(language: str, index: int, total: int,
 
 _JUNK_CHARS = "₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹�"
 _TELUGU_OR_DEVANAGARI = r"[\u0c00-\u0c7f\u0900-\u097f]"
+# Old Telugu print OCR (Jathaka Narayaneeyamu sample, .40) emits
+# private-use and Latin-1/extended glyphs inside Telugu words:
+# Ɩ Ʈ ƣ ò į À ¬  » ÷ « Ã and PUA/control chars.  In an Indic
+# line they are never real text; standalone English lines keep
+# their letters (handwritten English must survive).
+_GARBAGE_RE = re.compile(
+    "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f"
+    "\ue000-\uf8ff\ufffd]")
+
+def _garbage_count(text: str) -> int:
+    """Private-use/control/replacement + non-Indic foreign glyphs
+    embedded in Indic text (the .40 garbage-version signature)."""
+    text = text or ""
+    count = len(_GARBAGE_RE.findall(text))
+    if re.search(_TELUGU_OR_DEVANAGARI, text):
+        for ch in text:
+            o = ord(ch)
+            if o > 127 and not (0x0c00 <= o <= 0x0c7f
+                                or 0x0900 <= o <= 0x097f
+                                or ch in "॥।❦–—‘’“”"):
+                count += 1
+    return count
 
 def clean_ocr_junk(line: str) -> str:
-    """Remove subscript/superscript/replacement junk and Latin runs
+    """Remove subscript/superscript/replacement junk, private-use
+    and foreign garbage glyphs in Indic lines, and Latin runs
     embedded directly inside Telugu/Devanagari words (``GURU`` in
     శారదాగURUభో, ``ena`` in దీక్షీతena).  Standalone English is kept."""
     out = re.sub(f"[{_JUNK_CHARS}]", "", line or "")
+    out = _GARBAGE_RE.sub("", out)
+    if re.search(_TELUGU_OR_DEVANAGARI, out):
+        out = "".join(
+            ch for ch in out
+            if ord(ch) <= 127 or 0x0c00 <= ord(ch) <= 0x0c7f
+            or 0x0900 <= ord(ch) <= 0x097f
+            or ch in "॥।❦–—‘’“”")
     out = re.sub(rf"(?<={_TELUGU_OR_DEVANAGARI})[A-Za-z]{{2,}}", "", out)
     out = re.sub(rf"[A-Za-z]{{2,}}(?={_TELUGU_OR_DEVANAGARI})", "", out)
     return re.sub(r"[ \t]{2,}", " ", out).strip()
@@ -184,7 +214,131 @@ def _line_quality(line: str) -> float:
     telugu = len(re.findall(_TELUGU_OR_DEVANAGARI, line or ""))
     junk = len(re.findall(f"[{_JUNK_CHARS}]", line or ""))
     latin = len(re.findall(r"[A-Za-z]", line or "")) if telugu else 0
-    return telugu - junk * 8 - latin * 2
+    return telugu - junk * 8 - latin * 2 - _garbage_count(line) * 8
+
+
+def _version_quality(text: str) -> float:
+    """Cleaner duplicate version wins: script letters rewarded,
+    garbage glyphs heavily penalised, per character."""
+    text = text or ""
+    script = len(re.findall(_TELUGU_OR_DEVANAGARI, text))
+    return (script - _garbage_count(text) * 10) / max(1, len(text))
+
+def dedupe_whole_page_versions(text: str) -> tuple[str, int]:
+    """Keep only the best single version of a duplicated page (.40).
+
+    Jathaka Narayaneeyamu sample: every page stored TWO readings of
+    the same page back to back -- a garbage version full of
+    private-use/foreign glyphs (Ɩ ò į À ¬) then a cleaner version
+    of the identical content, reflowed so line-level dedupe (which
+    only compares nearby lines) never fired.  Find the token split
+    whose two halves are fuzzy duplicates of each other (trigram
+    containment x length balance) and keep the cleaner half,
+    preserving its line breaks, headings and page numbers.
+    Guards: both halves substantial and balanced, containment
+    high, and either garbage glyphs mark one half or containment
+    is very high -- legitimate refrains/contents/handwriting,
+    whose halves merely share vocabulary, are untouched.
+    Returns (text, removed_line_count)."""
+    lines = (text or "").splitlines()
+    # Token stream with (line_index, char_offset) for reconstruction.
+    tokens = []  # (token, line_index, start, end)
+    for li, line in enumerate(lines):
+        for m in re.finditer(r"\S+", line):
+            tokens.append((m.group(0), li, m.start(), m.end()))
+    if len(tokens) < 24:
+        return text, 0
+    norms = [_norm_line(t[0]) for t in tokens]
+    total = sum(len(n) for n in norms)
+    if total < 240:  # short front matter: line dedupe handles it
+        return text, 0
+    # Candidate splits in the balanced middle, coarse then refine.
+    def evaluate(k):
+        a = "".join(norms[:k]); b = "".join(norms[k:])
+        if min(len(a), len(b)) < 90:
+            return None
+        bal = min(len(a), len(b)) / max(len(a), len(b))
+        if bal < (0.6 if total < 400 else 0.5):
+            return None
+        ta, tb = _trigrams(a), _trigrams(b)
+        if not ta or not tb:
+            return None
+        cont = len(ta & tb) / min(len(ta), len(tb))
+        return cont * bal, cont, bal
+    lo = next(i for i in range(len(tokens))
+              if sum(len(n) for n in norms[:i]) >= total * 0.28)
+    hi = next(i for i in range(len(tokens))
+              if sum(len(n) for n in norms[:i]) >= total * 0.72)
+    best = None
+    for k in range(max(lo, 8), min(hi, len(tokens) - 8), 4):
+        r = evaluate(k)
+        if r and (best is None or r[0] > best[0][0]):
+            best = (r, k)
+    if best is None:
+        return text, 0
+    for k in range(max(lo, best[1] - 4), min(hi, best[1] + 5)):
+        r = evaluate(k)
+        if r and r[0] > best[0][0]:
+            best = (r, k)
+    (score, cont, bal), k = best
+    if cont < 0.50 or score < 0.32:
+        return text, 0
+    # Boundary refinement: the clean version usually restarts at
+    # the page opening (heading/title repeated: పీఠిక, అంకితము,
+    # ఓం జాతకనారాయణీయము).  Prefer a near-best split at that
+    # repeat so the kept half does not begin mid-garbage.
+    import difflib as _dl
+    opening = [n for n in norms[:8] if len(n) >= 3][:3]
+    span = max(10, len(tokens) // 6)
+    repeat_k = None
+    if opening:
+        for kk in range(max(lo, k - span), min(hi, k + span + 1)):
+            cand = [n for n in norms[kk:kk + 8] if len(n) >= 3][:3]
+            if len(cand) < len(opening):
+                continue
+            ratio = _dl.SequenceMatcher(
+                None, "".join(opening), "".join(cand)).ratio()
+            if ratio >= 0.72:
+                r = evaluate(kk)
+                if r and r[0] >= score * 0.82:
+                    repeat_k = kk
+                    break
+    if repeat_k is not None:
+        k = repeat_k
+    # Reconstruct each half with original line breaks.
+    def half(start, end):
+        out = []
+        for li in range(tokens[start][1], tokens[end - 1][1] + 1):
+            seg = [t for t in tokens[start:end] if t[1] == li]
+            if seg:
+                out.append(lines[li][seg[0][2]:seg[-1][3]].strip())
+        return "\n".join(x for x in out if x)
+    first, second = half(0, k), half(k, len(tokens))
+    g_first, g_second = _garbage_count(first), _garbage_count(second)
+    if max(g_first, g_second) < 4 and cont < 0.62:
+        return text, 0  # no garbage signature, not clearly duplicated
+    keep, drop = ((second, first)
+                  if _version_quality(second) >= _version_quality(first)
+                  else (first, second))
+    # Preserve a heading / standalone page number that only the
+    # dropped version carried (cleaner half may start mid-heading).
+    keep_norm = _norm_line(keep)
+    extras = []
+    drop_lines = [l for l in drop.splitlines() if l.strip()]
+    for idx, raw_line in enumerate(drop_lines[:3]):
+        if _garbage_count(raw_line):
+            continue
+        line = clean_ocr_junk(raw_line)
+        is_number = bool(re.fullmatch(r"\d{1,4}", line))
+        is_heading = (idx == 0 and len(line) <= 40
+                      and len(line.split()) <= 4)
+        if (line and (is_number or is_heading)
+                and "telugu-book" not in line.lower()
+                and _norm_line(line) not in keep_norm):
+            extras.append(line)
+    removed = max(1, len(drop.splitlines()))
+    result = "\n".join(extras + [keep]) if extras else keep
+    return result.strip(), removed
 
 def dedupe_page_text_with_count(text: str) -> tuple[str, int]:
     """Remove adjacent/nearby duplicate lines; return (text, removed).
@@ -194,9 +348,13 @@ def dedupe_page_text_with_count(text: str) -> tuple[str, int]:
     without re-OCR.  Keeps the cleaner/longer variant: a duplicate
     carrying extra printed text (author name) replaces a shorter one.
     """
+    # .40: whole-page duplicate versions first (garbage reading +
+    # cleaner reading of the same page); line dedupe below then
+    # cleans within the single kept version.
+    text, _whole_removed = dedupe_whole_page_versions(text or "")
     out: list[str] = []
     out_raw: list[str] = []
-    removed = 0
+    removed = _whole_removed
     exact_removed: set[str] = set()
     for raw in (text or '').splitlines():
         line = clean_ocr_junk(raw)

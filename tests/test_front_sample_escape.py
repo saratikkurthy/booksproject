@@ -96,7 +96,7 @@ class ResumeTrapTests(unittest.TestCase):
         self.assertIn("confirm_front_matter_sample", src)
         self.assertIn("stale 1-5 replaced", src)
         self.assertEqual(APP_BUILD,
-                         "2026-12-20.34-contents-front-lines")
+                         "2026-12-20.40-whole-page-dedupe")
 
 
 if __name__ == "__main__":

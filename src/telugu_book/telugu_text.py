@@ -476,11 +476,59 @@ def build_searchable_overlay(input_pdf: Path,
 # layout and every image; v1/v2 kept scan positions so literally
 # that they still looked scanned.
 
-# v17 (.34): contents rebuilt per entry (split by printed page
-# numbers) even when OCR boxes match text -- .33 merged entries
-# into paragraphs losing dotted leaders; front/publication one
-# centered line each.  Stale <17 hidden.
-TYPED_RENDERER_VERSION = 17
+# v23 (.40): whole-page duplicate-version dedupe at render
+# (garbage reading + cleaner reading of same page -> best single
+# version, private-use/garbage glyphs stripped).
+# v22 (.39): cover front lines not truncated (author[:6] cut
+# గ్రంథకర్తృణా); v21 (.38): visual-split/double-colon repairs;
+# v20 (.37): joined-variant repairs applied to ALL printed
+# text (cover/front/contents/title/chapters) at render.
+# v19 (.36): remaining OCR word repairs + render-time dictionary
+# defence in typed_docx. v18 (.35): contents split number-driven --
+# .34 still merged entries 16-48 because the checkpoint paragraph
+# did not end in a digit, so the per-line split never fired.
+# Force rebuild whenever page text splits into >=6 numbered
+# entries, and split again in typed_docx as a last defence.
+# Stale <19 hidden.
+TYPED_RENDERER_VERSION = 23
+
+_COVER_PUBLICATION_RE = re.compile(
+    r"(సర్వస్వామ్య|సంకలితమ్|copyright|all rights|ఫోన్|phone|"
+    r"వెల\s*:|price|ముద్రణ\s*:|ప్రతులు\s*:|సంవత్సర.*\d{4})",
+    re.I)
+
+
+def cover_front_lines(lines):
+    """Cover author/front lines, never truncated (.39).
+
+    .38 capped the cover at author[:6], cutting item 2's
+    continuation గ్రంథకర్తృణా (present on page 2).  Keep every
+    front line up to the place line; stop only at publication
+    matter (date/copyright/phone/price/printer), which belongs
+    on the title page, not the benchmark cover.  Long lines wrap
+    in the DOCX paragraph instead of being cut."""
+    out = []
+    for line in lines or []:
+        line = (line or "").strip()
+        if not line:
+            continue
+        if out and _COVER_PUBLICATION_RE.search(line):
+            break
+        out.append(line)
+    return out
+
+
+def cover_front_size(count):
+    """Author-line size shrinking with count so all cover front
+    lines fit one page instead of truncating the list."""
+    if count <= 8:
+        return 11.5
+    if count <= 12:
+        return 10.5
+    if count <= 16:
+        return 9.5
+    return 8.5
+
 
 
 _OCR_REPAIRS = [
@@ -1553,8 +1601,19 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
         _contents_like = (len(_nums) >= 8
                           and _mono >= max(1, (len(_nums) - 1) * 0.7)
                           and max(_nums or [0]) <= 999)
+        # .35 force: merged checkpoint paragraphs hide entry
+        # numbers mid-text, so line-end detection misses them.
+        # If the page text itself splits into many numbered
+        # entries, it is a contents page whatever the boxes say.
+        _split_probe = []
+        if page_no <= 20 and source_kind == "printed":
+            from .ocr_voting import split_contents_entries as _sce
+            _split_probe = [e for e in _sce(text)
+                            if re.search(r"\d{1,3}$",
+                                         _ascii_digits(e))]
         is_contents = bool(page_no <= 20 and (contents_heading
-                                              or _contents_like))
+                                              or _contents_like
+                                              or len(_split_probe) >= 6))
         blocks, two_columns = _content_blocks(
             [] if use_text else clean_lines, text, width, is_contents)
         if is_contents and (use_text or source_kind == "printed"):
@@ -1567,8 +1626,15 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             # kept only 6 entries).  Split merged lines back into
             # one entry per trailing page number.
             from .ocr_voting import split_contents_entries
+            _block_text = "\n".join(
+                b.get("text") or "\n".join(b.get("lines") or [])
+                for b in blocks)
+            _from_text = split_contents_entries(text)
+            _from_blocks = split_contents_entries(_block_text)
+            _best = (_from_blocks if len(_from_blocks)
+                     > len(_from_text) else _from_text)
             split_lines = [repair_telugu_ocr(l, source_kind)
-                           for l in split_contents_entries(text)]
+                           for l in _best]
             for raw_line in split_lines:
                 line = raw_line.strip()
                 if not line:
@@ -1822,7 +1888,8 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     # .18 gated this on garbage ratio > 0.15, which Mac OCR lines
     # did not trigger, so junk cover lines typed and title/author
     # vanished.  All cover OCR text is suppressed unconditionally.
-    clean_title = clean_book_title(title)
+    clean_title = repair_telugu_ocr(
+        clean_book_title(title), source_kind)
     cover_idx = -1
     _cover_large_image = bool(prepared) and any(
         r.get("kind") == "image"
@@ -1893,10 +1960,20 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
         blocks.append(cover_block(clean_title, y, 64, size=17)); y += 78
         if subtitle:
             blocks.append(cover_block(subtitle, y, 52, size=12.5)); y += 64
-        # author below image (~y 540 in source coords)
+        # Author/front lines below image (~y 540 in source
+        # coords).  .39: never truncate (author[:6] cut item 2's
+        # గ్రంథకర్తృణా); keep all front lines, shrink size/step
+        # with count, long lines wrap in the DOCX paragraph.
+        # Handwritten/mixed: keep lines as read, no publication
+        # filtering or dictionary repair.
+        if source_kind == "printed":
+            author = cover_front_lines(author)
+        asize = cover_front_size(len(author))
         ay = 510
-        for line in author[:6]:
-            blocks.append(cover_block(line, ay, 26, kind="verse", size=11.5)); ay += 32
+        for line in author:
+            blocks.append(cover_block(
+                line, ay, 26, kind="verse", size=asize))
+            ay += max(22.0, asize * 2.2)
         cover["blocks"] = blocks
         cover_idx = 0
         if log:
@@ -1982,11 +2059,12 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
         page["idx"] = i
     rendered = render_typed_pdf(
         prepared, output_path, clean_title, chapters, printed,
-        index_of_page_no, contents_idx, cover_idx, log=log)
+        index_of_page_no, contents_idx, cover_idx, log=log,
+        source_kind=source_kind)
     stats = {"bytes": rendered["bytes"],
              "pages": rendered["pages"],
              "renderer_version": TYPED_RENDERER_VERSION,
-             "layout": "benchmark-a4-serif-docx-v17",
+             "layout": "benchmark-a4-serif-docx-v23",
              "shaping": "libreoffice-docx",
              "garbage_blocks_marked": garbage_blocks,
              "readable_lines_kept": readable_lines_kept,
