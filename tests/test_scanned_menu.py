@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedMenuTests(unittest.TestCase):
     def test_build_marker_bumped(self):
-        self.assertEqual(APP_BUILD, "2026-12-18.11-mantra-marker-quality")
+        self.assertEqual(APP_BUILD, "2026-12-20.34-contents-front-lines")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_separate_sidebar_and_mobile_menu(self):
@@ -101,13 +101,15 @@ class ScannedMenuTests(unittest.TestCase):
                 sizes["searchable_size_reduction_percent"], 80.0)
             labels = [d["label"] for d in public["downloads"]]
             self.assertEqual(labels, [
-                "Download searchable PDF (same look, smaller)",
+                "Download searchable PDF (original scanned look, smaller)",
                 "Plain text (TXT)"])
-            self.assertTrue(public["downloads"][0]["primary"])
+            # Searchable original-look PDF is secondary now; the
+            # fresh typed PDF (absent here) is the primary download.
+            self.assertFalse(public["downloads"][0]["primary"])
             self.assertFalse(public["downloads"][1]["primary"])
             self.assertNotIn("Plain text PDF (secondary)", INDEX_HTML)
             self.assertIn(
-                "Download searchable PDF (same look, smaller)",
+                "Download searchable PDF (original scanned look, smaller)",
                 INDEX_HTML)
             self.assertIn("primary-download", INDEX_HTML)
             self.assertIn("scannedDownloadHtml", INDEX_HTML)
@@ -145,7 +147,7 @@ class ScannedMenuTests(unittest.TestCase):
             public = manager.public(job)
             self.assertFalse(public["file_sizes"]["searchable_stale"])
             self.assertEqual(public["downloads"][0]["label"],
-                             "Download searchable PDF (same look, smaller)")
+                             "Download searchable PDF (original scanned look, smaller)")
 
     def test_sample_size_not_compared_with_full_source(self):
         # 5 sample pages vs the whole book must not claim ~98%.
@@ -195,7 +197,9 @@ class ScannedMenuTests(unittest.TestCase):
             self.assertIsNone(sizes["size_reduction_percent"])
             self.assertIsNone(sizes["saved_bytes"])
             # UI: clear error + Resume, never a plain-PDF primary.
-            self.assertIn("Searchable PDF is missing", INDEX_HTML)
+            self.assertIn("Fresh typed PDF not generated yet",
+                          INDEX_HTML)
+            self.assertIn("resumeTypedPdf", INDEX_HTML)
             self.assertIn("resumeScannedJob", INDEX_HTML)
             self.assertIn(
                 "Resume to regenerate searchable PDF", INDEX_HTML)

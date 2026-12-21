@@ -8,11 +8,11 @@ headings/paragraphs are kept as far as OCR layout allows, and
 unreadable pages are marked honestly in place.  No translation,
 pratipadartha, introduction or generated images.
 
-The primary output is a searchable PDF that looks like the original
-scan (page images re-encoded compressed, so usually smaller than the
-source) with an invisible OCR text layer placed on the printed lines
-(Tesseract TSV boxes), so selectable Telugu copies in reading order.
-There is no secondary plain-text PDF or Word output.
+Outputs: a Fresh typed PDF (newly typeset clean white book pages,
+no scan image, same page count, clickable index) as the primary
+download, plus a searchable PDF that looks
+like the original scan (page images re-encoded compressed, usually
+smaller than the source) with an invisible OCR text layer, and TXT.
 """
 from __future__ import annotations
 
@@ -461,3 +461,1569 @@ def build_searchable_overlay(input_pdf: Path,
         [{"page_no": n, "text": t, "lines": []} for n, t in pages],
         output_path)
     return output_path
+
+
+# --- Fresh typed PDF -------------------------------------------------
+# Clean white typed pages (no scanned dots/lines/shadows/texture),
+# same page count/size, clickable outline/index and footer nav.
+# Renderer v4 balances the verdicts on v1-v3: text blocks keep
+# their original page/block locations, alignment and hierarchy
+# (headings, paragraphs, verse, columns, page numbers) but are
+# re-typeset cleanly inside those blocks with uniform font/leading;
+# illustrations, diagrams and tables are detected as non-text
+# regions, background-cleaned, and placed at their original
+# location/size.  v3 re-typeset from scratch and lost the original
+# layout and every image; v1/v2 kept scan positions so literally
+# that they still looked scanned.
+
+# v17 (.34): contents rebuilt per entry (split by printed page
+# numbers) even when OCR boxes match text -- .33 merged entries
+# into paragraphs losing dotted leaders; front/publication one
+# centered line each.  Stale <17 hidden.
+TYPED_RENDERER_VERSION = 17
+
+
+_OCR_REPAIRS = [
+ ("స్తార్తాను","స్మార్తాపర"),("స్తార్తా","స్మార్తా"),("స్మార్తాను","స్మార్తాపర"),
+ ("సవావ్యాఖ్యాన","సవ్యాఖ్యాన"),("సవ్యాఖ్యాన","సవ్యాఖ్యాన"),
+ ("ప్రాయశ్లైత్త","ప్రాయశ్చిత్త"),("ప్రాయశ్చిత్త","ప్రాయశ్చిత్త"),
+ ("ప్రాయశి్చత","ప్రాయశ్చిత్త"),("పా్రయశి్చత","ప్రాయశ్చిత్త"),
+ ("మృతస్మ","మృతస్య"),("మృతస్క","మృతస్య"),("పురుషస","పురుషస్య"),
+ ("సంపన్నగర్","సంపత్నగర్"),("సంపన్నగర","సంపత్నగర"),
+ ("గురుభ్యోనమః","గురుభ్యో నమః"),("గురవేనమః","గురవే నమః"),
+ ("సుసం(గ్రధితా","సుసంగ్రథితా"),("సుసంగ్రధితా","సుసంగ్రథితా"),
+ ("విషయసూచిక","విషయసూచిక"),("దానమ్.ా","దానమ్"),
+]
+def repair_telugu_ocr(text, source_kind="printed"):
+    if source_kind in ("handwritten", "mixed"):
+        # Handwriting (.31): never dictionary-repair into invented
+        # words; only normalise whitespace, keep [unclear: ...].
+        return "\n".join(re.sub(r"[ \t]{2,}", " ", l).strip()
+                          for l in (text or "").splitlines()).strip()
+    out=text or ""
+    for a,b in _OCR_REPAIRS: out=out.replace(a,b)
+    try:
+        from .ocr_voting import repair_dictionary_words
+        out, _ = repair_dictionary_words(out)
+    except Exception:
+        pass
+    out=re.sub(r"[._]{3,}"," ",out)
+    out=re.sub(r"\s+([,.;:!?])",r"\1",out)
+    return re.sub(r"[ \t]{2,}"," ",out).strip()
+def _unclear_marker(page_no):
+    return {"kind": "unreadable",
+            "text": "[OCR unclear on this page — see the "
+                    f"searchable scan PDF, page {page_no}]",
+            "level": 1, "col": 0, "size": 12}
+
+
+def _is_readable_line(line: str) -> bool:
+    """A line worth typing: real script letters, not mostly junk.
+
+    Renderer v13: readable lines are always kept; the unclear
+    marker is only for a truly empty/garbage page.  (.27 replaced
+    page 4's merged publication line -- ప్రాప్తి స్థానము / ఫోన్ /
+    వెల / ప్రింటర్స్ -- with a marker and lost the details.)
+    """
+    stripped = (line or "").strip()
+    if not stripped or "OCR unclear" in stripped \
+            or stripped == UNREADABLE_PAGE:
+        return False
+    script = len(re.findall(
+        r"[\u0c00-\u0c7f\u0900-\u097fA-Za-z]", stripped))
+    if script < 2:
+        return False
+    from .prose_text import source_text_quality
+    lang = "telugu" if _TELUGU_RE.search(stripped) else (
+        "hindi" if re.search(r"[\u0900-\u097f]", stripped)
+        else "english")
+    quality = source_text_quality(stripped, lang)
+    return quality["garbage_token_ratio"] <= 0.6
+
+
+def _split_long_typed_line(line: str, max_chars: int = 84) -> list[str]:
+    """Split a merged OCR line into readable typed lines.
+
+    Surya sometimes merges a whole front-matter page into one long
+    line.  Split at sentence ends and before ``label:`` fields
+    (ముద్రణ: / ఫోన్: / వెల: ...), then wrap -- keeping every word
+    instead of replacing the line with an unclear marker.
+    """
+    text = re.sub(r"\s+", " ", line or "").strip()
+    if not text:
+        return []
+    parts = []
+    for sentence in re.split(r"(?<=[।॥.;])\s+", text):
+        # New line before a short label ending in ':' (not at start).
+        parts.extend(re.split(
+            r"\s+(?=[^\s:]{2,24}:(?:\s|$))", sentence))
+    chunks = []
+    for part in parts:
+        part = part.strip()
+        while len(part) > max_chars:
+            cut = part.rfind(" ", 0, max_chars)
+            if cut < max_chars * 0.4:
+                cut = max_chars
+            chunks.append(part[:cut].strip())
+            part = part[cut:].strip()
+        if part:
+            chunks.append(part)
+    return chunks
+
+
+def _readable_chunks(text: str) -> list[str]:
+    """Readable lines/chunks of a block; garbage lines dropped."""
+    chunks = []
+    for raw in (text or "").splitlines() or [text or ""]:
+        line = raw.strip()
+        if not line:
+            continue
+        pieces = (_split_long_typed_line(line)
+                  if len(line) > 120 else [line])
+        chunks.extend(piece for piece in pieces
+                      if _is_readable_line(piece))
+    return chunks
+
+
+def _block_has_readable(block: dict) -> bool:
+    if block.get("kind") == "unreadable":
+        return False
+    text_b = block.get("text") or "\n".join(block.get("lines") or [])
+    if "OCR unclear" in text_b or UNREADABLE_PAGE in text_b \
+            or "page not readable in source" in text_b:
+        return False
+    if len(re.findall(r"[\u0c00-\u0c7f\u0900-\u097fA-Za-z]",
+                      text_b)) >= 10:
+        return True
+    return bool(_readable_chunks(text_b))
+
+
+def clean_book_title(title):
+    t=repair_telugu_ocr((title or "").replace("_"," "))
+    t=re.sub(r"\b(Enhanced|enhanced|scan|scanned|copy|final|typed|text|pdf)\b\s*\d*"," ",t,flags=re.I)
+    t=re.sub(r"\s+—\s*(Fresh typed edition|Text PDF only).*$","",t)
+    t=t.replace("స్మార్తాపర అపర","స్మార్తాపర")
+    t=re.sub(r"\s{2,}"," ",t).strip(" -—")
+    return t
+def _roman(n):
+    vals=[(1000,"m"),(900,"cm"),(500,"d"),(400,"cd"),(100,"c"),(90,"xc"),(50,"l"),(40,"xl"),(10,"x"),(9,"ix"),(5,"v"),(4,"iv"),(1,"i")]
+    s=""
+    for v,r in vals:
+        while n>=v: s+=r; n-=v
+    return s
+
+_CONTENTS_WORDS = ("విషయసూచిక", "విషయ సూచిక", "contents", "index",
+                   "सूची", "विषयसूची", "विषय सूची")
+_DIGITS = {"०": "0", "१": "1", "२": "2", "३": "3", "४": "4", "५": "5",
+           "६": "6", "७": "7", "८": "8", "९": "9",
+           "౦": "0", "౧": "1", "౨": "2", "౩": "3", "౪": "4", "౫": "5",
+           "౬": "6", "౭": "7", "౮": "8", "౯": "9"}
+
+
+def _ascii_digits(text: str) -> str:
+    return "".join(_DIGITS.get(ch, ch) for ch in text or "")
+
+
+def _line_font_key(text: str) -> str:
+    if _TELUGU_RE.search(text or ""):
+        return "telugu"
+    if re.search(r"[\u0900-\u097f]", text or ""):
+        return "devanagari"
+    return "latin"
+
+
+def _snap_size(size: float) -> float:
+    return round(size * 2) / 2.0
+
+
+def _wrap_words(words: list[str], width: float, measure) -> list[str]:
+    """Greedy word wrap; measure(text) -> width in points."""
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}".strip()
+        if current and measure(trial) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = trial
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _detect_columns(lines: list[dict], page_width: float) -> bool:
+    """True for a genuine two-column page.
+
+    OCR coordinates are used only for this structural decision (and
+    reading order / block grouping).  They never position typed
+    text: renderer v4 typesets clean text at original block locations, so the scanned
+    page's irregular margins, line positions and spacing cannot
+    leak into the output.
+    """
+    if len(lines) < 8 or page_width < 380:
+        return False
+    spanning = [l for l in lines if l["w"] > page_width * 0.62]
+    rest = [l for l in lines if l not in spanning]
+    if len(rest) < 8:
+        return False
+    left = [l for l in rest if l["x"] + l["w"] / 2 < page_width * 0.48]
+    right = [l for l in rest if l["x"] + l["w"] / 2 > page_width * 0.52]
+    if len(left) < 3 or len(right) < 3:
+        return False
+    if min(len(left), len(right)) < len(rest) * 0.25:
+        return False
+    left_x = sorted(l["x"] for l in left)[len(left) // 2]
+    right_x = sorted(l["x"] for l in right)[len(right) // 2]
+    if right_x - left_x < page_width * 0.28:
+        return False
+    # Columns must overlap vertically (side by side), not merely be
+    # a short line followed by an indented block lower down.
+    overlap = (min(max(l["y"] + l["h"] for l in left),
+                   max(l["y"] + l["h"] for l in right))
+               - max(min(l["y"] for l in left),
+                     min(l["y"] for l in right)))
+    return overlap > 48.0
+
+
+def _reading_order(lines: list[dict], page_width: float,
+                   two_columns: bool) -> list[dict]:
+    """Order OCR lines for reading; assign ``col`` (-1 spanning)."""
+    for line in lines:
+        line["col"] = -1
+    if not two_columns:
+        for line in lines:
+            line["col"] = 0
+        return sorted(lines, key=lambda l: (round(l["y"] / 4), l["x"]))
+    spanning = []
+    for line in lines:
+        if line["w"] > page_width * 0.62:
+            line["col"] = -1
+            spanning.append(line)
+        elif line["x"] + line["w"] / 2 < page_width / 2:
+            line["col"] = 0
+        else:
+            line["col"] = 1
+    spanning.sort(key=lambda l: l["y"])
+
+    def band(line):
+        return sum(1 for s in spanning
+                   if s["y"] + s["h"] <= line["y"] + 2)
+
+    def key(line):
+        if line["col"] == -1:
+            # A spanning heading comes before the columns below it,
+            # after the columns above it.
+            return (band(line), 0, 0, line["y"], line["x"])
+        return (band(line), 1, line["col"], line["y"], line["x"])
+
+    return sorted(lines, key=key)
+
+
+_LIST_RE = re.compile(
+    r"^\s*(?:[•·▪◦*\-–—]|\d{1,3}[.)]|[౦-౯]{1,3}[.)]|"
+    r"[०-९]{1,3}[.)])\s+")
+
+
+def _content_blocks(lines: list[dict], text: str, page_width: float,
+                    is_contents: bool) -> tuple[list[dict], bool]:
+    """OCR lines/text -> typeset blocks, ignoring OCR positions
+    except for reading order, columns and paragraph grouping.
+
+    Returns (blocks, two_columns).  Block kinds: heading,
+    paragraph, verse, list, contents, unreadable.
+    """
+    if text.strip() == UNREADABLE_PAGE:
+        return [{"kind": "unreadable", "text": UNREADABLE_PAGE,
+                 "col": 0}], False
+    if not lines:
+        blocks = []
+        for block in split_blocks(text):
+            if block["kind"] == "heading":
+                blocks.append({"kind": "heading", "text": block["text"],
+                               "level": 1, "col": 0})
+            elif block["kind"] == "unreadable":
+                blocks.append({"kind": "unreadable",
+                               "text": block["text"], "col": 0})
+            elif "\n" in block["text"]:
+                blocks.append({"kind": "verse",
+                               "lines": block["text"].splitlines(),
+                               "col": 0})
+            else:
+                blocks.append({"kind": "paragraph",
+                               "text": block["text"], "col": 0})
+        return blocks, False
+
+    two_columns = _detect_columns(lines, page_width)
+    ordered = _reading_order(lines, page_width, two_columns)
+    heights = sorted(l["h"] for l in ordered)
+    median_h = heights[len(heights) // 2] or 14.0
+    col_left = {}
+    for col in (0, 1):
+        xs = [l["x"] for l in ordered if l["col"] == col]
+        col_left[col] = min(xs) if xs else page_width * 0.1
+    col_width = page_width * (0.40 if two_columns else 0.80)
+
+    def is_heading(i, line):
+        text_l = line["text"].strip()
+        if len(text_l) > 90 or _LIST_RE.match(text_l):
+            return False
+        low = text_l.lower()
+        words = text_l.split()
+        # A heading word inside a body sentence is not a heading:
+        # require a short line that starts with the heading word
+        # (or a chapter pattern), with no sentence punctuation.
+        if len(words) <= 6 and not re.search(r"[.,;:!?]\s*$", text_l) \
+                and any(re.match(re.escape(word) + r"(?:\s|:|\d|$)",
+                                 low)
+                        for word in _HEADING_WORDS):
+            return True
+        # Tall OCR box alone is weak evidence (ragged scan boxes
+        # vary): only a short line can be a heading this way.
+        if line["h"] >= median_h * 1.45 and len(text_l) <= 55 \
+                and len(words) <= 8 \
+                and not re.search(r"[.,;:!?।॥]", text_l):
+            return True
+        # Isolated short line: clear space before/after, no sentence
+        # punctuation.  Verse lines are not isolated (small gaps),
+        # so they are not promoted to headings.
+        if len(text_l) > 38 or len(words) > 5 \
+                or re.search(r"[.,;:!?।॥]", text_l) \
+                or line["w"] > col_width * 0.62:
+            return False
+        if re.fullmatch(r"[\d\s.\-–—]+", _ascii_digits(text_l)):
+            return False
+        prev = ordered[i - 1] if i else None
+        nxt = ordered[i + 1] if i + 1 < len(ordered) else None
+        gap_before = (line["y"] - (prev["y"] + prev["h"])
+                      if prev and prev["col"] == line["col"]
+                      else median_h)
+        gap_after = (nxt["y"] - (line["y"] + line["h"])
+                     if nxt and nxt["col"] == line["col"]
+                     else median_h)
+        return gap_before > median_h * 1.15 \
+            and gap_after > median_h * 0.85
+
+    blocks: list[dict] = []
+    current: list[dict] = []
+
+    def bbox_of(group):
+        x = min(l["x"] for l in group)
+        y = min(l["y"] for l in group)
+        return {"x": x, "y": y,
+                "w": max(l["x"] + l["w"] for l in group) - x,
+                "h": max(l["y"] + l["h"] for l in group) - y,
+                "first_x": group[0]["x"],
+                "line_h": sorted(l["h"] for l in group)[
+                    len(group) // 2]}
+
+    def flush():
+        if not current:
+            return
+        texts = [l["text"].strip() for l in current]
+        col = current[0]["col"]
+        widths = [l["w"] for l in current]
+        verse = (
+            len(texts) >= 2
+            and sum(1 for w in widths if w < col_width * 0.82)
+            >= len(widths) * 0.7
+            and sum(len(t) for t in texts) / len(texts) <= 58
+            and not is_contents)
+        if verse:
+            blocks.append({"kind": "verse", "lines": texts, "col": col,
+                           "bbox": bbox_of(current),
+                           "line_bboxes": [bbox_of([l])
+                                           for l in current]})
+        else:
+            joined = ""
+            for t in texts:
+                if joined.endswith("-"):
+                    joined = joined[:-1] + t
+                elif joined:
+                    joined += " " + t
+                else:
+                    joined = t
+            blocks.append({"kind": "paragraph",
+                           "text": re.sub(r"\s+", " ", joined).strip(),
+                           "col": col, "bbox": bbox_of(current)})
+        current.clear()
+
+    for i, line in enumerate(ordered):
+        text_l = line["text"].strip()
+        if is_contents and re.search(r"\d{1,4}\s*$",
+                                     _ascii_digits(text_l)) \
+                and not any(w in text_l.lower()
+                            for w in _CONTENTS_WORDS):
+            flush()
+            blocks.append({"kind": "contents", "text": text_l,
+                           "col": 0, "bbox": bbox_of([line])})
+            continue
+        if is_heading(i, line) and not (
+                is_contents and not any(
+                    w in text_l.lower() for w in _CONTENTS_WORDS)):
+            flush()
+            level = 1 if (line["h"] >= median_h * 1.45 or any(
+                w in text_l.lower() for w in _HEADING_WORDS)) else 2
+            # Merge a heading wrapped over consecutive heading lines.
+            if blocks and blocks[-1]["kind"] == "heading" \
+                    and blocks[-1]["col"] == line["col"] \
+                    and len(blocks[-1]["text"]) + len(text_l) <= 90:
+                blocks[-1]["text"] += " " + text_l
+                merged = bbox_of([{"x": blocks[-1]["bbox"]["x"],
+                                   "y": blocks[-1]["bbox"]["y"],
+                                   "w": blocks[-1]["bbox"]["w"],
+                                   "h": blocks[-1]["bbox"]["h"]}, line])
+                blocks[-1]["bbox"] = merged
+            else:
+                blocks.append({"kind": "heading", "text": text_l,
+                               "level": level, "col": line["col"],
+                               "bbox": bbox_of([line])})
+            continue
+        if _LIST_RE.match(text_l):
+            flush()
+            blocks.append({"kind": "list", "text": text_l,
+                           "col": line["col"],
+                           "bbox": bbox_of([line])})
+            continue
+        if current:
+            prev = current[-1]
+            gap = line["y"] - (prev["y"] + prev["h"])
+            indent = line["x"] - col_left.get(line["col"], line["x"])
+            # Verse lines stay together across their printed
+            # line gaps; prose breaks on a blank-line gap or a
+            # clear indent after a short last line.  Ragged OCR
+            # x/gap jitter alone must not fragment paragraphs.
+            verse_like = (prev["w"] < col_width * 0.78
+                          and line["w"] < col_width * 0.78)
+            new_para = bool(
+                line["col"] != prev["col"]
+                or gap > median_h * (1.7 if verse_like else 1.05)
+                or (not verse_like
+                    and prev["w"] < col_width * 0.62
+                    and indent > 24))
+            if new_para:
+                flush()
+        current.append(line)
+    flush()
+    return blocks, two_columns
+
+
+
+def _label_components(mask):
+    """Connected components of a boolean mask (run-length union-find).
+
+    Returns (labels int32 array, components) where each component is
+    {label, x0, y0, x1, y1, area} in mask pixels.  No scipy/OpenCV
+    dependency: row runs are unioned with overlapping runs above.
+    """
+    import numpy as np
+
+    height, width = mask.shape
+    labels = np.zeros((height, width), dtype=np.int32)
+    parent = [0]
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    prev_runs = []  # (x0, x1, label)
+    for y in range(height):
+        row = mask[y]
+        runs = []
+        x = 0
+        while x < width:
+            if row[x]:
+                x0 = x
+                while x < width and row[x]:
+                    x += 1
+                label = len(parent)
+                parent.append(label)
+                runs.append((x0, x, label))
+                labels[y, x0:x] = label
+            else:
+                x += 1
+        for x0, x1, label in runs:
+            for px0, px1, plabel in prev_runs:
+                if px0 <= x1 and x0 <= px1:  # overlap/touch (8-conn)
+                    union(label, plabel)
+        prev_runs = runs
+    comps = {}
+    ys, xs = np.nonzero(labels)
+    for y, x in zip(ys.tolist(), xs.tolist()):
+        root = find(int(labels[y, x]))
+        labels[y, x] = root
+        comp = comps.get(root)
+        if comp is None:
+            comps[root] = {"label": root, "x0": x, "y0": y,
+                           "x1": x + 1, "y1": y + 1, "area": 1}
+        else:
+            comp["x0"] = min(comp["x0"], x)
+            comp["y0"] = min(comp["y0"], y)
+            comp["x1"] = max(comp["x1"], x + 1)
+            comp["y1"] = max(comp["y1"], y + 1)
+            comp["area"] += 1
+    return labels, list(comps.values())
+
+
+def _clean_image_crop(rgb):
+    """White-clean a cropped illustration/diagram (numpy RGB array).
+
+    Near-white paper -> pure white, faint gray scan background ->
+    white, tiny speckle components removed; ink/line art and colour
+    are kept.  Returns encoded bytes (PNG for line art/gray, JPEG
+    for colour/photo-like crops).
+    """
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    # White-balance against the crop border (aged paper colour):
+    # dividing by the paper colour turns the scanned background
+    # white while keeping illustration tones/line art.
+    border = np.concatenate([
+        rgb[:3].reshape(-1, 3), rgb[-3:].reshape(-1, 3),
+        rgb[:, :3].reshape(-1, 3), rgb[:, -3:].reshape(-1, 3)])
+    paper = np.median(border, axis=0)
+    scale = np.minimum(2.4, 255.0 / np.maximum(paper, 40.0))
+    rgb = np.clip(rgb.astype(np.float32) * scale, 0, 255)\
+        .astype(np.uint8)
+    arr = rgb.astype(np.int16)
+    lum = arr.mean(axis=2)
+    sat = arr.max(axis=2) - arr.min(axis=2)
+    out = rgb.copy()
+    background = (lum > 210) | ((lum > 195) & (sat < 42))
+    out[background] = 255
+    ink = ~background & (lum < 220)
+    if ink.any():
+        labels, comps = _label_components(ink)
+        small = [c["label"] for c in comps if c["area"] < 30]
+        if small:
+            out[np.isin(labels, small)] = 255
+    image = Image.fromarray(out)
+    colour = float((sat > 35).mean()) > 0.01
+    buf = io.BytesIO()
+    if colour:
+        image.save(buf, format="JPEG", quality=88, optimize=True)
+    else:
+        image.convert("L").point(
+            lambda v: 255 if v > 225 else v).save(
+                buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def extract_page_images(src_page, lines, page_width, page_height,
+                        dpi=200, front_matter=False):
+    """Detect illustration/diagram/table regions on a source page.
+
+    OCR line boxes are masked out; remaining ink components are
+    merged when close and kept when large enough to be a picture,
+    diagram or table grid -- not speckles, rules or text remnants.
+    Each kept region is cropped from the source render, background-
+    cleaned, and returned with its original rect in PDF points:
+    [{x, y, w, h, kind: image|table, data}].  Pages without OCR
+    boxes only yield embedded (non-full-page) image placements,
+    since text cannot be told apart from pictures without boxes.
+    """
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    import numpy as np
+
+    regions = []
+    # .16 lost the cover Shiva image here: cover OCR yields ~1 line,
+    # so the <2-lines shortcut returned only embedded images (the
+    # full-page scan, rejected) and never ran component detection.
+    # Only take the shortcut when a real embedded image exists.
+    if len(lines or []) < 2 and any(
+            fitz.Rect(info["bbox"]).width < page_width * 0.9
+            or fitz.Rect(info["bbox"]).height < page_height * 0.9
+            for info in src_page.get_image_info(xrefs=True)):
+        try:
+            for info in src_page.get_image_info(xrefs=True):
+                rect = fitz.Rect(info["bbox"])
+                if rect.width < page_width * 0.9 \
+                        or rect.height < page_height * 0.9:
+                    if rect.width >= 55 and rect.height >= 42 and not (
+                            rect.x0 <= 2 or rect.y0 <= 2
+                            or rect.x1 >= page_width - 2
+                            or rect.y1 >= page_height - 2) and not (
+                            front_matter and (rect.width < 90
+                                              or rect.height < 90)):
+                        pix = src_page.get_pixmap(
+                            matrix=fitz.Matrix(dpi / 72, dpi / 72),
+                            clip=rect, alpha=False)
+                        rgb = np.frombuffer(
+                            pix.samples, dtype=np.uint8).reshape(
+                                pix.height, pix.width, pix.n)
+                        if pix.n == 4:
+                            rgb = rgb[:, :, :3]
+                        regions.append({
+                            "x": rect.x0, "y": rect.y0,
+                            "w": rect.width, "h": rect.height,
+                            "kind": "image",
+                            "data": _clean_image_crop(rgb)})
+        except Exception:
+            pass
+        return regions
+
+    zoom = dpi / 72.0
+    pix = src_page.get_pixmap(matrix=fitz.Matrix(zoom, zoom),
+                              alpha=False)
+    rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+        pix.height, pix.width, pix.n)
+    if pix.n == 4:
+        rgb = rgb[:, :, :3]
+    arr = rgb.astype(np.int16)
+    lum = arr.mean(axis=2)
+    sat = arr.max(axis=2) - arr.min(axis=2)
+    # Adaptive ink: aged/dark paper (cover) has median luminance
+    # far below white, so a fixed threshold marks the whole page.
+    median_lum = float(np.median(lum))
+    median_sat = float(np.median(sat))
+    ink_threshold = max(65.0, min(205.0, median_lum - 32))
+    ink = (lum < ink_threshold) | (
+        (sat > max(38.0, median_sat + 30))
+        & (lum < median_lum + 25))
+    # Mask OCR text (expanded a little) so printed text is not
+    # mistaken for a picture; diagram labels inside a region are
+    # restored from the crop itself.
+    for line in lines or []:
+        # Mask only plausible text: garbage/low-confidence OCR boxes
+        # over a picture must not erase the picture (cover failure).
+        conf = line.get("confidence")
+        if conf is not None and conf < 25:
+            continue
+        if line.get("h", 0) > 46:
+            continue
+        x0 = max(0, int((line["x"] - 3) * zoom))
+        y0 = max(0, int((line["y"] - 2) * zoom))
+        x1 = min(pix.width, int((line["x"] + line["w"] + 3) * zoom))
+        y1 = min(pix.height, int((line["y"] + line["h"] + 2) * zoom))
+        ink[y0:y1, x0:x1] = False
+    # Detect on a 3x downsampled mask (481-page books must not take
+    # minutes in pure-Python labelling); crops use the full render.
+    factor = 3
+    h_ds = (ink.shape[0] + factor - 1) // factor
+    w_ds = (ink.shape[1] + factor - 1) // factor
+    padded = np.zeros((h_ds * factor, w_ds * factor), dtype=bool)
+    padded[:ink.shape[0], :ink.shape[1]] = ink
+    ink_ds = padded.reshape(h_ds, factor, w_ds, factor).any(axis=(1, 3))
+    _labels, comps_ds = _label_components(ink_ds)
+    comps = [{"x0": c["x0"] * factor, "y0": c["y0"] * factor,
+              "x1": c["x1"] * factor, "y1": c["y1"] * factor,
+              "area": c["area"] * factor * factor}
+             for c in comps_ds]
+    kept = []
+    for comp in comps:
+        w = (comp["x1"] - comp["x0"]) / zoom
+        h = (comp["y1"] - comp["y0"]) / zoom
+        if w < 14 or h < 10 or comp["area"] < 70:
+            continue  # speckle / fragment
+        if (h < 7 and w > 60) or (w < 7 and h > 60):
+            continue  # standalone rule/border line
+        density = comp["area"] / max(
+            1, (comp["x1"] - comp["x0"]) * (comp["y1"] - comp["y0"]))
+        if w > page_width * 0.82 and h > page_height * 0.82 \
+                and density < 0.18:
+            continue  # page frame/border enclosing the whole page
+        kept.append(comp)
+    # Merge nearby components (diagram parts, table grid pieces).
+    merged = True
+    while merged:
+        merged = False
+        out = []
+        for comp in kept:
+            target = None
+            for other in out:
+                gap_x = max(other["x0"] - comp["x1"],
+                            comp["x0"] - other["x1"]) / zoom
+                gap_y = max(other["y0"] - comp["y1"],
+                            comp["y0"] - other["y1"]) / zoom
+                if gap_x < 18 and gap_y < 18:
+                    target = other
+                    break
+            if target is None:
+                out.append(dict(comp))
+            else:
+                target["x0"] = min(target["x0"], comp["x0"])
+                target["y0"] = min(target["y0"], comp["y0"])
+                target["x1"] = max(target["x1"], comp["x1"])
+                target["y1"] = max(target["y1"], comp["y1"])
+                target["area"] += comp["area"]
+                merged = True
+        kept = out
+    for comp in kept:
+        x = comp["x0"] / zoom
+        y = comp["y0"] / zoom
+        w = (comp["x1"] - comp["x0"]) / zoom
+        h = (comp["y1"] - comp["y0"]) / zoom
+        if w < 55 or h < 42:
+            continue
+        if w > page_width * 0.94 and h > page_height * 0.94:
+            continue  # whole-page scan/border, not a picture
+        density = comp["area"] / max(1, (comp["x1"] - comp["x0"])
+                                     * (comp["y1"] - comp["y0"]))
+        if density < 0.012:
+            continue
+        # v11: true illustrations/diagrams only.  Edge-touching
+        # high-density wedges are scan borders/shadows, not art.
+        touches_edge = (x <= 3 or y <= 3 or x + w >= page_width - 3
+                        or y + h >= page_height - 3)
+        if touches_edge and density > 0.30:
+            continue
+        if touches_edge and (w > page_width * 0.6
+                             or h > page_height * 0.6):
+            continue
+        # Region substantially overlapping OCR text boxes is a
+        # scanned text fragment (title/author/publication lines),
+        # not an illustration -- typed text already carries it.
+        overlap_area = 0.0
+        for line in lines or []:
+            ox = max(0.0, min(x + w, line["x"] + line["w"])
+                     - max(x, line["x"]))
+            oy = max(0.0, min(y + h, line["y"] + line["h"])
+                     - max(y, line["y"]))
+            overlap_area += ox * oy
+        text_overlap = overlap_area / max(1.0, w * h)
+        # Table grid? Long horizontal + vertical ink runs.
+        sub = ink[comp["y0"]:comp["y1"], comp["x0"]:comp["x1"]]
+        row_cov = sub.mean(axis=1)
+        col_cov = sub.mean(axis=0)
+        def bands(cov):
+            count, in_band = 0, False
+            for value in cov:
+                if value > 0.92 and not in_band:
+                    count += 1
+                    in_band = True
+                elif value <= 0.92:
+                    in_band = False
+            return count
+        h_lines = bands(row_cov)
+        v_lines = bands(col_cov)
+        kind = "table" if h_lines >= 3 and v_lines >= 3 else "image"
+        if kind != "table" and text_overlap > 0.22:
+            continue
+        # Front matter (cover/title/publication): only a large,
+        # roughly central illustration survives (cover Shiva);
+        # title/author/publication fragments and wedges do not.
+        if front_matter and kind != "table":
+            cx, cy = x + w / 2, y + h / 2
+            if not (w >= 90 and h >= 90 and 0.35 <= w / h <= 2.8
+                    and page_width * 0.18 <= cx <= page_width * 0.82
+                    and density <= 0.90 and not touches_edge):
+                continue
+        if kind != "table" and w > page_width * 0.30:
+            # Unmasked text (OCR missed lines) forms many thin
+            # horizontal bands; illustrations/diagrams do not.
+            # Reject so text is not duplicated as a scanned image.
+            row_ink = row_cov > 0.02
+            bands, in_band, band_h = [], False, 0
+            for value in row_ink:
+                if value and not in_band:
+                    in_band, band_h = True, 1
+                elif value:
+                    band_h += 1
+                elif in_band:
+                    bands.append(band_h / zoom)
+                    in_band = False
+            if in_band:
+                bands.append(band_h / zoom)
+            thin = [b for b in bands if 3 <= b <= 24]
+            if len(thin) >= 3 and len(thin) >= len(bands) * 0.6:
+                continue
+        # Pad slightly, clamped to the page.
+        pad = 4.0
+        x = max(0.0, x - pad)
+        y = max(0.0, y - pad)
+        w = min(page_width - x, w + 2 * pad)
+        h = min(page_height - y, h + 2 * pad)
+        crop = rgb[int(y * zoom):int((y + h) * zoom),
+                   int(x * zoom):int((x + w) * zoom)]
+        if crop.size == 0:
+            continue
+        regions.append({"x": x, "y": y, "w": w, "h": h,
+                        "kind": kind,
+                        "data": _clean_image_crop(crop)})
+    # Drop a wide shallow title-text band when a real picture was
+    # also found (unmasked cover title merges into one band).
+    regions = [r for r in regions if not (
+        r["kind"] != "table" and r["w"] > page_width * 0.5
+        and r["h"] < page_height * 0.13)]
+    regions.sort(key=lambda r: (r["y"], r["x"]))
+    return regions
+
+
+def _dedupe_render_blocks(blocks):
+    """Render-time dedupe of blocks from any checkpoint text.
+
+    Stored OCR from older builds may contain duplicate lines even
+    when the current OCR path dedupes; the renderer must clean it
+    itself so Resume fixes the PDF without re-OCR.  Returns
+    (blocks, removed_count).  Contents entries dedupe by trailing
+    page number + fuzzy title; other blocks by fuzzy text nearby.
+    """
+    from .vision_ocr import (clean_ocr_junk, dedupe_page_text_with_count,
+                             _fuzzy_dup)
+    out, removed = [], 0
+    for block in blocks:
+        block = dict(block)
+        if block.get("lines"):
+            joined, count = dedupe_page_text_with_count(
+                "\n".join(block["lines"]))
+            removed += count
+            block["lines"] = [clean_ocr_junk(l) for l in
+                              joined.splitlines() if l.strip()]
+            if not block["lines"]:
+                continue
+            text_b = "\n".join(block["lines"])
+        else:
+            text_b = clean_ocr_junk(block.get("text") or "")
+            block["text"] = text_b
+        if not text_b.strip():
+            continue
+        dup = None
+        for prev in out[-10:]:
+            # Similar clean body/verse blocks (columns, refrains)
+            # are legitimate; line-level dedupe already handled
+            # stored duplicate lines.  Block dedupe targets
+            # contents/heading/author-style repeats and junk variants.
+            if block.get("kind") in ("paragraph", "verse") and \
+                    prev.get("kind") in ("paragraph", "verse"):
+                from .vision_ocr import _norm_line as _nl
+                _prev_text = prev.get("text") or "\n".join(
+                    prev.get("lines") or [])
+                if _nl(text_b) != _nl(_prev_text) and not any(
+                        ch in text_b + _prev_text
+                        for ch in "₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹�"):
+                    continue
+            prev_text = prev.get("text") or "\n".join(prev.get("lines") or [])
+            # Contents only dedupe against contents; a body line
+            # repeating a contents title is legitimate.
+            if (block.get("kind") == "contents") != \
+                    (prev.get("kind") == "contents"):
+                continue
+            if _fuzzy_dup(text_b, prev_text):
+                from .vision_ocr import _norm_line
+                if (_norm_line(text_b) == _norm_line(prev_text)
+                        and block.get("kind") in ("paragraph", "verse")
+                        and len(text_b) > 90):
+                    continue
+                dup = prev
+                break
+        if dup is not None:
+            removed += 1
+            # Keep the variant with more script letters (cleaner /
+            # carries the author name), preserving position/bbox.
+            if telugu_letter_count(text_b) > \
+                    telugu_letter_count(dup.get("text") or
+                                        "\n".join(dup.get("lines") or "")) + 2:
+                keep = {k: dup[k] for k in ("bbox", "col", "level", "size")
+                        if k in dup}
+                dup.update(block)
+                dup.update(keep)
+            continue
+        out.append(block)
+    return out, removed
+
+
+def build_typed_pdf(input_pdf: Path, pages: list[dict],
+                    output_path: Path, title: str = "",
+                    chapters: list[dict] | None = None,
+                    printed_numbers: dict | None = None,
+                    log=None, progress=None,
+                    source_kind: str = "printed") -> dict:
+    """Fresh typed PDF preserving original layout and images.
+
+    ``pages`` is [{page_no, text, lines}] for exactly the selected
+    source pages; output has exactly len(pages) pages at the source
+    page sizes.  Renderer v4: clean white typed text at the
+    original block locations/alignment/hierarchy (uniform font and
+    leading inside each block, no scanned dots/lines/shadows/
+    texture), with illustrations/diagrams/tables detected from the
+    source page, background-cleaned and placed at their original
+    location/size.  Clickable outline/index, contents links and
+    footer Prev | Index | Next; no extra index pages.  OCR quality
+    is reported per page -- garbage pages are flagged, not
+    presented as clean.
+    """
+    try:
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyMuPDF is not available for the fresh typed PDF") from exc
+    fonts_dir = Path(__file__).parent / "fonts"
+    font_files = {
+        ("telugu", False): fonts_dir / "NotoSerifTelugu-Regular.ttf",
+        ("telugu", True): fonts_dir / "NotoSerifTelugu-Bold.ttf",
+        ("devanagari", False):
+            fonts_dir / "NotoSerifDevanagari-Regular.ttf",
+        ("devanagari", True): fonts_dir / "NotoSerifDevanagari-Bold.ttf",
+        ("latin", False): fonts_dir / "NotoSerifTelugu-Regular.ttf",
+        ("latin", True): fonts_dir / "NotoSerifTelugu-Bold.ttf",
+    }
+    for path in set(font_files.values()):
+        if not path.exists():
+            raise RuntimeError(f"Bundled font not found: {path.name}")
+    font_objs = {key: fitz.Font(fontfile=str(path))
+                 for key, path in font_files.items()}
+    # Bundled Noto Sans Telugu has no Latin glyphs; Latin runs use
+    # built-in Helvetica sans (mixed lines split into script runs).
+    font_objs[("latin", False)] = fitz.Font("tiro")
+    font_objs[("latin", True)] = fitz.Font("tibo")
+    font_names = {key: f"Typed-{key[0]}-{'B' if key[1] else 'R'}"
+                  for key in font_files}
+    font_names[("latin", False)] = "tiro"
+    font_names[("latin", True)] = "tibo"
+    navy = (0.086, 0.149, 0.361)
+    body_color = (0.10, 0.10, 0.10)
+    gray = (0.42, 0.42, 0.42)
+    link_color = (0.15, 0.25, 0.55)
+
+    def script_runs(text, bold):
+        runs = []
+        for ch in text:
+            if "\u0c00" <= ch <= "\u0c7f":
+                script = "telugu"
+            elif "\u0900" <= ch <= "\u097f":
+                script = "devanagari"
+            elif ch.isalpha():
+                script = "latin"
+            else:
+                script = runs[-1][1][0] if runs else "latin"
+            if runs and runs[-1][1][0] == script:
+                runs[-1][0] += ch
+            else:
+                runs.append([ch, (script, bold)])
+        return [(run, key) for run, key in runs]
+
+    def text_width(text, bold, size):
+        return sum(font_objs[k].text_length(run, fontsize=size)
+                   for run, k in script_runs(text, bold))
+
+    def insert(pdf_page, x, baseline, text, bold, size, color):
+        cursor = x
+        for run, run_key in script_runs(text, bold):
+            kwargs = {}
+            if run_key[0] != "latin":
+                kwargs["fontfile"] = str(font_files[run_key])
+            pdf_page.insert_text(
+                (cursor, baseline), run, fontsize=size,
+                fontname=font_names[run_key], color=color, **kwargs)
+            cursor += font_objs[run_key].text_length(
+                run, fontsize=size)
+        return cursor
+
+    def insert_justified(pdf_page, x, baseline, text, size, width):
+        """Justified line as one string, gently stretched to width.
+
+        Inserting word by word (v2) made extraction/copy lose the
+        spaces between Telugu words and opened huge word gaps.
+        A small horizontal morph scale keeps the line a single
+        selectable string with its spaces intact.
+        """
+        natural = text_width(text, False, size)
+        if natural <= 0 or len(text.split()) < 3:
+            insert(pdf_page, x, baseline, text, False, size,
+                   body_color)
+            return
+        scale = width / natural
+        if scale < 1.0 or scale > 1.10:
+            insert(pdf_page, x, baseline, text, False, size,
+                   body_color)
+            return
+        cursor = x
+        for run, run_key in script_runs(text, False):
+            kwargs = {}
+            if run_key[0] != "latin":
+                kwargs["fontfile"] = str(font_files[run_key])
+            pdf_page.insert_text(
+                (cursor, baseline), run, fontsize=size,
+                fontname=font_names[run_key], color=body_color,
+                morph=(fitz.Point(cursor, baseline),
+                       fitz.Matrix(scale, 0, 0, 1, 0, 0)), **kwargs)
+            cursor += font_objs[run_key].text_length(
+                run, fontsize=size) * scale
+
+    def wrap(text, width, bold, size, first_width=None):
+        words = text.split()
+        if not words:
+            return [""]
+        lines, current = [], ""
+        limit = first_width if first_width else width
+        for word in words:
+            trial = f"{current} {word}".strip()
+            if current and text_width(trial, bold, size) > limit:
+                lines.append(current)
+                current = word
+                limit = width
+            else:
+                current = trial
+        if current:
+            lines.append(current)
+        return lines
+
+    # --- Prepare content (blocks keep original locations) -------
+    sizes = {}
+    with fitz.open(input_pdf) as src:
+        for entry in pages:
+            page_no = int(entry["page_no"])
+            if 1 <= page_no <= src.page_count:
+                rect = src[page_no - 1].rect
+                sizes[page_no] = (rect.width, rect.height)
+    prepared = []
+    fallback_pages = 0
+    dedupe_removed = 0
+    from .vision_ocr import dedupe_page_text_with_count as _render_dedupe
+    for entry in pages:
+        page_no = int(entry["page_no"])
+        width, height = sizes.get(page_no, (595.0, 842.0))
+        text = repair_telugu_ocr(entry.get("text") or "", source_kind)
+        text = "\n".join(l for l in text.splitlines()
+                         if "Enhanced" not in l
+                         and "Fresh typed edition" not in l
+                         and not l.strip().startswith("Page ")
+                         and l.strip() not in {str(page_no), f"{page_no} {page_no}"})
+        lines = entry.get("lines") or []
+        clean_lines = []
+        for line in lines:
+            line_text = repair_telugu_ocr(clean_ocr_text(line.get("text") or ""), source_kind)
+            if line_text:
+                clean_lines.append({
+                    "text": line_text,
+                    "x": float(line.get("x") or 0),
+                    "y": float(line.get("y") or 0),
+                    "w": float(line.get("w") or width * 0.8),
+                    "h": float(line.get("h") or 14),
+                    "confidence": line.get("confidence")})
+        # Edited text that no longer matches OCR boxes: typeset the
+        # edited text itself (structure from blank lines/headings).
+        use_text = bool(text.strip()) and (
+            not clean_lines
+            or not _lines_match_text(clean_lines, text))
+        if use_text and clean_lines:
+            fallback_pages += 1
+        elif use_text:
+            fallback_pages += 1
+        if use_text:
+            # Render-time dedupe of stored checkpoint text.  When
+            # OCR boxes are used instead, block dedupe below cleans
+            # duplicates without breaking line/text matching or
+            # two-column detection.
+            text, _removed = _render_dedupe(text)
+            dedupe_removed += _removed
+        numbered = sum(1 for l in clean_lines
+                       if re.search(r"\d{1,4}\s*$",
+                                    _ascii_digits(l["text"])))
+        # A contents word inside a body sentence does not make
+        # this a contents page; require a standalone heading line.
+        contents_heading = any(
+            len(l["text"]) <= 40 and any(
+                re.match(re.escape(word) + r"(?:\s|:|$)",
+                         l["text"].strip().lower())
+                for word in _CONTENTS_WORDS)
+            for l in clean_lines) or any(
+            len(line.strip()) <= 40 and any(
+                re.match(re.escape(word) + r"(?:\s|:|$)",
+                         line.strip().lower())
+                for word in _CONTENTS_WORDS)
+            for line in text.splitlines())
+        # Publication pages end lines in years/prices/phone numbers;
+        # numbered lines alone must not make contents (dotted
+        # leaders on page 4, .25 sample).  Require a contents
+        # heading, or many entries with plausible monotonic book
+        # page numbers (1-999, mostly increasing).
+        _nums = []
+        for _l in clean_lines:
+            _m = re.search(r"(\d{1,3})\s*$", _ascii_digits(_l["text"]))
+            if _m and len(_l["text"]) > 8:
+                _nums.append(int(_m.group(1)))
+        _mono = sum(1 for a, b in zip(_nums, _nums[1:]) if b >= a)
+        _contents_like = (len(_nums) >= 8
+                          and _mono >= max(1, (len(_nums) - 1) * 0.7)
+                          and max(_nums or [0]) <= 999)
+        is_contents = bool(page_no <= 20 and (contents_heading
+                                              or _contents_like))
+        blocks, two_columns = _content_blocks(
+            [] if use_text else clean_lines, text, width, is_contents)
+        if is_contents and (use_text or source_kind == "printed"):
+            # Vision transcription: one entry per line ending with
+            # its page number (prompt rule); tolerate entry and
+            # number on separate lines.
+            entries, pending = [], ""
+            # Vision sometimes collapses several contents entries
+            # into one line ("... 16 entry 17 entry 23", .19 sample
+            # kept only 6 entries).  Split merged lines back into
+            # one entry per trailing page number.
+            from .ocr_voting import split_contents_entries
+            split_lines = [repair_telugu_ocr(l, source_kind)
+                           for l in split_contents_entries(text)]
+            for raw_line in split_lines:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                _hm = re.match(
+                    r"^(విషయసూచిక|విషయ\s*సూచిక|contents|index)"
+                    r"\s*[:.-]?\s+(.+)$", line, flags=re.I)
+                if _hm and re.search(r"\d{1,4}\s*$",
+                                     _ascii_digits(_hm.group(2))):
+                    entries.append({"kind": "heading",
+                                    "text": "విషయసూచిక",
+                                    "level": 1, "col": 0})
+                    entries.append({"kind": "contents",
+                                    "text": _hm.group(2).strip(),
+                                    "col": 0})
+                elif any(w in line.lower() for w in _CONTENTS_WORDS) \
+                        and len(line) <= 40:
+                    entries.append({"kind": "heading", "text": line,
+                                    "level": 1, "col": 0})
+                elif re.fullmatch(r"\d{1,4}", _ascii_digits(line)) \
+                        and pending:
+                    entries.append({"kind": "contents",
+                                    "text": f"{pending} {line}",
+                                    "col": 0})
+                    pending = ""
+                elif re.search(r"\d{1,4}\s*$",
+                               _ascii_digits(line)):
+                    entries.append({"kind": "contents",
+                                    "text": (f"{pending} {line}"
+                                             if pending else line),
+                                    "col": 0})
+                    pending = ""
+                else:
+                    pending = f"{pending} {line}".strip()
+            if pending:
+                entries.append({"kind": "contents", "text": pending,
+                                "col": 0})
+            if entries:
+                blocks = entries
+        if use_text and not is_contents and page_no <= 4 \
+                and page_no > 1:
+            # Title/front page from vision text: each printed line
+            # centered, title-sized for the book title line.
+            front = []
+            _front_lines = text.splitlines()
+            if source_kind == "printed":
+                from .ocr_voting import split_front_matter_lines
+                _front_lines = split_front_matter_lines(
+                    repair_telugu_ocr(text))
+            for raw_line in _front_lines:
+                line = raw_line.strip()
+                if not line or line in ("i", "ii", "iii"):
+                    continue
+                if len(line) > 170:
+                    # Surya merged the page into one long line:
+                    # split and keep its readable details (v13);
+                    # a marker here lost page 4's publication
+                    # details in .27.  Garbage chunks are dropped;
+                    # the marker sweep below adds a marker only if
+                    # no readable line survives on the page.
+                    for chunk in _split_long_typed_line(line):
+                        if _is_readable_line(chunk):
+                            front.append({
+                                "kind": "verse", "text": chunk.strip(),
+                                "level": 1, "col": 0, "size": 12,
+                                "align": "center"})
+                    continue
+                is_title = clean_book_title(line) == \
+                    clean_book_title(title) and bool(title)
+                front.append({
+                    "kind": "heading" if is_title else "verse",
+                    "text": line.strip(), "level": 1, "col": 0,
+                    "align": "center",
+                    "size": 15.5 if is_title else 12})
+            if front:
+                blocks = front
+        if not use_text and not is_contents and 2 <= page_no <= 4:
+            # Benchmark front matter: centered printed lines, no
+            # justified merged paragraph, no dotted leaders.
+            front = []
+            _src_blocks = blocks
+            if source_kind == "printed" and text.strip():
+                # .34: split the whole page text, not per block --
+                # merged author/publication lines span OCR blocks.
+                _src_blocks = [{"text": text, "bbox": None}]
+            for block in _src_blocks:
+                _blines = (block.get("lines")
+                           or [block.get("text") or ""])
+                if source_kind == "printed":
+                    from .ocr_voting import split_front_matter_lines
+                    _blines = split_front_matter_lines(
+                        repair_telugu_ocr("\n".join(_blines)))
+                for line in _blines:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if len(line) > 170:
+                        for chunk in _split_long_typed_line(line):
+                            if _is_readable_line(chunk):
+                                front.append({
+                                    "kind": "verse", "text": chunk.strip(),
+                                    "level": 1, "col": 0,
+                                    "size": 12, "align": "center",
+                                    "bbox": block.get("bbox")})
+                    else:
+                        front.append({"kind": "verse", "text": line.strip(),
+                                      "level": 1, "col": 0,
+                                      "size": 12, "align": "center",
+                                      "bbox": block.get("bbox")})
+            if front:
+                blocks = front
+        blocks, _removed = _dedupe_render_blocks(blocks)
+        dedupe_removed += _removed
+        prepared.append({"page_no": page_no, "width": width,
+                         "height": height, "text": text,
+                         "blocks": blocks, "two_columns": two_columns,
+                         "is_contents": is_contents,
+                         "clean_lines": clean_lines,
+                         "fallback": use_text})
+    contents_idx = next((i for i, p in enumerate(prepared)
+                         if p["is_contents"]), None)
+    index_target = contents_idx if contents_idx is not None else 0
+    printed = {}
+    for key, value in (printed_numbers or {}).items():
+        try:
+            printed[int(_ascii_digits(str(value)))] = int(key)
+        except (TypeError, ValueError):
+            continue
+    index_of_page_no = {p["page_no"]: i
+                        for i, p in enumerate(prepared)}
+
+    # --- Images/diagrams/tables from the source pages -------------
+    # Extract before layout: regions are obstacles for text fitting
+    # and are placed back at their original location/size, cleaned
+    # to white so no scanned dots/lines/texture return.
+    total_images = 0
+    total_tables = 0
+    images_by_page = {}
+    with fitz.open(input_pdf) as src:
+        for page in prepared:
+            page_no = page["page_no"]
+            regions = []
+            if 1 <= page_no <= src.page_count:
+                try:
+                    regions = extract_page_images(
+                        src[page_no - 1], page["clean_lines"],
+                        page["width"], page["height"],
+                        front_matter=bool(page_no <= 4
+                                          and not page["is_contents"]))
+                except Exception as exc:
+                    if log:
+                        log(f"  page {page_no}: image/diagram "
+                            f"extraction failed ({exc}); typed text "
+                            "only for this page")
+            page["images"] = regions
+            if regions:
+                images_by_page[str(page_no)] = len(regions)
+                total_images += sum(1 for r in regions
+                                    if r["kind"] == "image")
+                total_tables += sum(1 for r in regions
+                                    if r["kind"] == "table")
+                if log:
+                    log(f"  page {page_no}: preserved "
+                        f"{len(regions)} image/diagram/table "
+                        "region(s) at original location")
+
+    # Suppress typed blocks that live inside a preserved table/
+    # diagram (their text is in the cleaned crop; typing it again
+    # would duplicate/overlap).  Captions outside stay typed.
+    suppressed_blocks = 0
+    for page in prepared:
+        if not page["images"]:
+            continue
+        kept_blocks = []
+        for block in page["blocks"]:
+            bbox = block.get("bbox")
+            suppress = False
+            if bbox:
+                cx = bbox["x"] + bbox["w"] / 2
+                cy = bbox["y"] + bbox["h"] / 2
+                for region in page["images"]:
+                    inside = (region["x"] <= cx
+                              <= region["x"] + region["w"]
+                              and region["y"] <= cy
+                              <= region["y"] + region["h"])
+                    overlap_w = max(0.0, min(
+                        bbox["x"] + bbox["w"],
+                        region["x"] + region["w"])
+                        - max(bbox["x"], region["x"]))
+                    overlap_h = max(0.0, min(
+                        bbox["y"] + bbox["h"],
+                        region["y"] + region["h"])
+                        - max(bbox["y"], region["y"]))
+                    overlap = (overlap_w * overlap_h
+                               / max(1.0, bbox["w"] * bbox["h"]))
+                    if inside and (region["kind"] == "table"
+                                   or overlap > 0.8):
+                        suppress = True
+                        break
+            if suppress:
+                suppressed_blocks += 1
+            else:
+                kept_blocks.append(block)
+        page["blocks"] = kept_blocks
+
+    # --- OCR quality report (honest, per page) ---------------------
+    from .prose_text import source_text_quality
+    quality_pages = []
+    for page in prepared:
+        text = page["text"] or ""
+        lang = "telugu" if _TELUGU_RE.search(text) else (
+            "hindi" if re.search(r"[\u0900-\u097f]", text)
+            else "english")
+        quality = source_text_quality(text, lang)
+        if text.strip() == UNREADABLE_PAGE:
+            quality = {**quality, "verdict": "bad",
+                       "reasons": ["page unreadable"]}
+        page["quality"] = quality
+        if quality["verdict"] != "good":
+            quality_pages.append({
+                "page_no": page["page_no"],
+                "verdict": quality["verdict"],
+                "garbage_token_ratio":
+                    quality["garbage_token_ratio"],
+                "reasons": quality["reasons"]})
+    bad_pages = [q["page_no"] for q in quality_pages
+                 if q["verdict"] == "bad"]
+    warn_pages = [q["page_no"] for q in quality_pages
+                  if q["verdict"] == "warn"]
+    ocr_quality = {
+        "verdict": ("fail" if len(bad_pages) > max(
+                        2, len(prepared) * 0.1)
+                    else "warn" if quality_pages else "pass"),
+        "bad_pages": bad_pages,
+        "warn_pages": warn_pages,
+        "pages": quality_pages[:200],
+        "recommendation": (
+            "OCR garbage on listed pages: keep Vision OCR "
+            "(gemma4:26b) ticked -- text-only correction corrupts "
+            "bad OCR further -- check OCR language, then Resume; "
+            "typed text there is not clean."
+            if quality_pages else ""),
+    }
+    if log and quality_pages:
+        log(f"OCR quality: {len(bad_pages)} bad page(s) "
+            f"{bad_pages[:20]}, {len(warn_pages)} warn page(s) "
+            f"{warn_pages[:20]}; {ocr_quality['recommendation']}")
+
+    # Cover v7: ALWAYS benchmark-typeset the cover when page 1 has
+    # a large preserved image and a title (filename/page-2 vision).
+    # .18 gated this on garbage ratio > 0.15, which Mac OCR lines
+    # did not trigger, so junk cover lines typed and title/author
+    # vanished.  All cover OCR text is suppressed unconditionally.
+    clean_title = clean_book_title(title)
+    cover_idx = -1
+    _cover_large_image = bool(prepared) and any(
+        r.get("kind") == "image"
+        and r.get("w", 0) * r.get("h", 0) >= 8000
+        for r in prepared[0]["images"])
+    if prepared and len(prepared) >= 3 \
+            and prepared[0]["page_no"] == 1 \
+            and _cover_large_image and clean_title \
+            and (_TELUGU_RE.search(clean_title)
+                 or re.search(r"[\u0900-\u097f]", clean_title)):
+        cover = prepared[0]
+        page2_lines = []
+        if len(prepared) > 1:
+            # Vision text lines first (clean); OCR boxes only if the
+            # page text is empty.  Junk box text must not leak in.
+            page2_lines = [l.strip() for l in
+                           prepared[1]["text"].splitlines() if l.strip()]
+            if not page2_lines:
+                page2_lines = [l["text"] for l in
+                               prepared[1]["clean_lines"]]
+        if source_kind == "printed":
+            from .ocr_voting import split_front_matter_lines
+            page2_lines = split_front_matter_lines(
+                repair_telugu_ocr("\n".join(page2_lines)))
+        else:
+            page2_lines = [repair_telugu_ocr(l, source_kind)
+                           for l in page2_lines]
+        _joined, _removed = _render_dedupe("\n".join(page2_lines))
+        dedupe_removed += _removed
+        page2_lines = [l for l in _joined.splitlines() if l.strip()]
+        invocation = next((l for l in page2_lines
+                           if "గురవే" in l or "గురుభ్యో" in l), "")
+        subtitle = next((l for l in page2_lines
+                         if l.startswith("(") and len(l) > 15), "")
+        def _clean_line(line):
+            if len(line) > 130 or telugu_letter_count(line) < 4:
+                return False
+            q = source_text_quality(line, "telugu")
+            return q["garbage_token_ratio"] <= 0.35
+        author = []
+        seen_subtitle = not subtitle
+        for line in page2_lines:
+            if subtitle and line == subtitle:
+                seen_subtitle = True
+                continue
+            if not seen_subtitle:
+                continue
+            if line in (invocation, subtitle, clean_title):
+                continue
+            if clean_book_title(line) == clean_title:
+                continue
+            if _clean_line(line):
+                author.append(line)
+        _joined, _removed = _render_dedupe("\n".join(author))
+        dedupe_removed += _removed
+        author = [l for l in _joined.splitlines() if l.strip()]
+        blocks = []
+        y = 56
+        def cover_block(text, yy, h=28, kind="heading", size=None):
+            return {"kind": kind, "text": text, "level": 1, "col": 0,
+                    "size": size,
+                    "bbox": {"x": cover["width"] * 0.12, "y": yy,
+                             "w": cover["width"] * 0.76, "h": h,
+                             "first_x": cover["width"] * 0.12,
+                             "line_h": 20}}
+        if invocation:
+            blocks.append(cover_block(invocation, y, size=13)); y += 42
+        blocks.append(cover_block(clean_title, y, 64, size=17)); y += 78
+        if subtitle:
+            blocks.append(cover_block(subtitle, y, 52, size=12.5)); y += 64
+        # author below image (~y 540 in source coords)
+        ay = 510
+        for line in author[:6]:
+            blocks.append(cover_block(line, ay, 26, kind="verse", size=11.5)); ay += 32
+        cover["blocks"] = blocks
+        cover_idx = 0
+        if log:
+            log("Cover: benchmark typeset (title from filename/"
+                "page 2, image centered); cover OCR junk suppressed")
+    # Drop OCR header lines duplicated by the benchmark header.
+    for page in prepared[1:]:
+        page["blocks"] = [
+            b for b in page["blocks"] if not (
+                b.get("bbox") and b["bbox"]["y"] < page["height"] * 0.075
+                and len(b.get("text") or "") < 90)]
+    # Dotted leaders belong to contents pages only.
+    for page in prepared:
+        if not page["is_contents"]:
+            for block in page["blocks"]:
+                if block.get("kind") == "contents":
+                    block["kind"] = "verse"
+                    block.setdefault("size", 12)
+    # Never type garbage as clean, but never lose readable text
+    # either (v13): a garbage block is reduced to its readable
+    # lines; the unclear marker appears only on a page with no
+    # readable line at all (truly empty/garbage), and any marker
+    # coexisting with readable lines is removed.
+    garbage_blocks = 0
+    readable_lines_kept = 0
+    unclear_markers = 0
+    for page in prepared:
+        new_blocks = []
+        for block in page["blocks"]:
+            text_b = block.get("text") or "\n".join(
+                block.get("lines") or [])
+            if len(text_b) < 80 or block["kind"] in (
+                    "contents", "unreadable"):
+                new_blocks.append(block)
+                continue
+            lang_b = "telugu" if _TELUGU_RE.search(text_b) else (
+                "hindi" if re.search(r"[\u0900-\u097f]", text_b)
+                else "english")
+            q_b = source_text_quality(text_b, lang_b)
+            if q_b["garbage_token_ratio"] <= 0.45:
+                new_blocks.append(block)
+                continue
+            garbage_blocks += 1
+            chunks = _readable_chunks(text_b)
+            if chunks:
+                readable_lines_kept += len(chunks)
+                for chunk in chunks:
+                    kept = dict(block)
+                    kept["kind"] = ("verse" if len(chunk) <= 90
+                                    else "paragraph")
+                    kept["text"] = chunk
+                    kept.pop("lines", None)
+                    new_blocks.append(kept)
+            else:
+                new_blocks.append(_unclear_marker(page["page_no"]))
+        if any(_block_has_readable(b) for b in new_blocks):
+            new_blocks = [
+                b for b in new_blocks
+                if b.get("kind") != "unreadable"
+                and "OCR unclear" not in (b.get("text") or "")
+                and UNREADABLE_PAGE not in (b.get("text") or "")]
+        elif any((r.get("w") or 0) * (r.get("h") or 0) >= 8000
+                 for r in page.get("images") or []):
+            # Illustration page with no readable text: keep the
+            # preserved image, drop junk text, no marker.  (v16:
+            # a small/blank region must not suppress the marker
+            # on a garbage-only page cleaned to empty.)
+            new_blocks = []
+        else:
+            # Truly empty/garbage page: one honest marker.
+            new_blocks = [_unclear_marker(page["page_no"])]
+        unclear_markers += sum(
+            1 for b in new_blocks if b.get("kind") == "unreadable")
+        page["blocks"] = new_blocks
+    # --- Layout v8: DOCX-first benchmark typeset -----------------
+    # v1-v7 drew text with PyMuPDF insert_text, which does NO
+    # OpenType shaping: every Telugu conjunct broke apart and the
+    # virama showed explicitly (.19 sample junk).  v8 builds a DOCX
+    # and converts with LibreOffice -- the same shaping engine as
+    # the Muse benchmark and the main Telugu-book PDF.
+    from .typed_docx import render_typed_pdf
+    for i, page in enumerate(prepared):
+        page["idx"] = i
+    rendered = render_typed_pdf(
+        prepared, output_path, clean_title, chapters, printed,
+        index_of_page_no, contents_idx, cover_idx, log=log)
+    stats = {"bytes": rendered["bytes"],
+             "pages": rendered["pages"],
+             "renderer_version": TYPED_RENDERER_VERSION,
+             "layout": "benchmark-a4-serif-docx-v17",
+             "shaping": "libreoffice-docx",
+             "garbage_blocks_marked": garbage_blocks,
+             "readable_lines_kept": readable_lines_kept,
+             "unclear_markers": unclear_markers,
+             "dedupe_removed": dedupe_removed,
+             "images_preserved": total_images,
+             "tables_preserved": total_tables,
+             "image_pages": len(images_by_page),
+             "images_by_page": images_by_page,
+             "suppressed_blocks_in_images": suppressed_blocks,
+             "ocr_quality": ocr_quality,
+             "body_size": 14.0,
+             "page_body_sizes": rendered["page_body_sizes"],
+             "fit_scale": rendered["fit_scale"],
+             "two_column_pages": sum(1 for p in prepared
+                                     if p["two_columns"]),
+             "index_entries": rendered["index_entries"],
+             "heading_entries": rendered["heading_entries"],
+             "contents_links": rendered["contents_links"],
+             "contents_page": (prepared[contents_idx]["page_no"]
+                               if contents_idx is not None else None),
+             "fallback_pages": fallback_pages,
+             "page_count_matches": rendered["page_count_matches"]}
+    if log:
+        log(f"Fresh typed PDF (DOCX-first, LibreOffice Telugu "
+            f"shaping, renderer v{TYPED_RENDERER_VERSION}): "
+            f"{stats['pages']} A4 page(s), benchmark serif layout, "
+            f"{garbage_blocks} garbage block(s) cleaned to "
+            f"{readable_lines_kept} readable line(s), "
+            f"{unclear_markers} unclear marker(s), "
+            f"{dedupe_removed} duplicate line(s) removed at render, "
+            f"{total_images} image/diagram region(s) + "
+            f"{total_tables} table region(s) preserved on "
+            f"{len(images_by_page)} page(s), "
+            f"{stats['index_entries']} clickable index entries, "
+            f"{rendered['contents_links']} contents link(s), "
+            f"OCR quality {ocr_quality['verdict']} "
+            f"({len(bad_pages)} bad, {len(warn_pages)} warn), "
+            f"{rendered['bytes']} bytes")
+    return stats

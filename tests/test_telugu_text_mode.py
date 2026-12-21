@@ -154,7 +154,7 @@ def run_telugu_text(tmp, ocr_texts, correction=False, llm=None,
         mock.patch.object(pipeline, "ocr_image", side_effect=fake_ocr),
         mock.patch.object(
             pipeline, "ocr_image_lines",
-            side_effect=lambda img, langs: calls.__setitem__(
+            side_effect=lambda img, langs, **kw: calls.__setitem__(
                 "boxes", calls["boxes"] + 1) or []),
         mock.patch.object(pipeline, "build_searchable_pdf",
                           side_effect=fake_overlay),

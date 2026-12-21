@@ -723,23 +723,38 @@ become text (no translation/pratipadartha/images):
    Mac (one click, Homebrew `tesseract` + `tesseract-lang`), then
    Resume the same job.
 
-Downloads show ONE primary button: **Download searchable PDF
-(same look, smaller)** (always generated), with source → output
+Downloads show **Download fresh typed PDF** as the primary button
+(clean white typed pages — no scanned dots, lines, shadows or
+texture — with the original book layout preserved: headings,
+paragraphs, verse, columns and page numbers at their original
+block locations, and illustrations/diagrams/tables detected,
+background-cleaned and placed at their original location/size;
+same number of pages and page sizes, clickable PDF
+outline/index, contents-page entries linked when page numbers are
+detected, and a Fresh typed edition / Prev / Index / Next /
+Page X of N footer — no extra index pages; OCR quality is
+reported per page and garbage pages are flagged with a
+correction/vision-OCR remedy), and **Download searchable PDF (original scanned look, smaller)**
+as the secondary button (always generated; keeps the scan image
+look), with source → output
 sizes, per-page status, a first-page text preview and recent
 conversions on the Scanned page — page images
 re-encoded compressed (grayscale when the scan is near-grayscale;
 Balanced steps compression down automatically until smaller than
 the source share, unless the source is already highly compressed)
 with an invisible Telugu text layer on the printed lines (Tesseract
-TSV line boxes), so text selects/copies in reading order. A small
-TXT is on by default; Word (DOCX), EPUB, plain-text PDF (reflowed
+TSV line boxes), so text selects/copies in reading order. Fresh typed PDF and a small
+TXT are on by default (typed can be unticked in Outputs); Word (DOCX), EPUB, plain-text PDF (reflowed
 text, not same look) and page-images ZIP are optional checkboxes,
 off by default, generated only when selected. If the searchable
 PDF is missing/failed, the
 page shows an error with a Resume button to regenerate it (finished
 OCR checkpoints are reused) instead of offering a plain PDF.
-Resume of an older job reuses OCR text checkpoints and re-OCRs pages
-only for line boxes if they are missing. Page order
+Existing scanned jobs show **Resume to generate fresh typed PDF**;
+Resume reuses OCR/source checkpoints and regenerates the typed
+PDF with layout/images preserved (an older typed PDF is hidden
+until Resume regenerates it; pages without OCR boxes are typeset
+from their text, counted in the log/report). Page order
 and page breaks are preserved; headings/paragraphs are heuristic;
 unreadable pages are marked honestly, never invented. Review/Search/
 Chat work over the extracted text; edit text in Review and Resume to
@@ -1024,3 +1039,14 @@ the clean title, detected language (e.g. Hindi for Hindi instructions
 + Sanskrit mantras), leaf count and whether Archive full OCR text
 exists as a fallback reference. Raw OCR checkpoints from older
 preprocessing are not reused.
+
+## Handwritten notes → Text PDF (.31)
+
+Text PDF only → **What are you converting?** → Printed book /
+Handwritten notes / Mixed printed + handwritten (default Printed,
+unchanged). Handwritten supports Telugu, English, Sanskrit and
+Hindi (plus Auto per page); script is preserved (Telugu/Latin/
+Devanagari), no translation. Vision OCR gemma4:26b is primary,
+Surya cross-checks, Tesseract is tie-break only; uncertain words
+are marked `[unclear: ...]`. Sample first 2–5 pages, check the
+unclear count, then tick Sample approved for the full run.

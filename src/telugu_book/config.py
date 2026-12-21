@@ -25,6 +25,7 @@ DEFAULT_OCR_LANGS = {
 
 # Scanned PDF -> Text PDF page: OCR language choices (label -> the
 # Tesseract language pack string).  Telugu is the default.
+SCANNED_SOURCE_KINDS = ("printed", "handwritten", "mixed")
 SCANNED_OCR_LANGUAGES = {
     "auto": "tel+hin+eng",
     "telugu": "tel",
@@ -33,14 +34,14 @@ SCANNED_OCR_LANGUAGES = {
     "sanskrit": "san+hin",
     "telugu-english": "tel+eng",
 }
-# Selectable scanned-conversion outputs.  "searchable" (same look,
-# smaller) is always generated and is the one primary download; the
-# rest are opt-in.  Plain-text PDF is deliberately NOT a default: it
+# Selectable scanned-conversion outputs.  "typed_pdf" (fresh typed
+# clean pages) is the primary download; "searchable" (original
+# scanned look, smaller) is always generated as secondary.  Plain-text PDF is deliberately NOT a default: it
 # reflows the text and loses the original look.
-SCANNED_OUTPUTS = ("searchable", "txt", "docx", "epub", "plain_pdf",
+SCANNED_OUTPUTS = ("searchable", "typed_pdf", "txt", "docx", "epub", "plain_pdf",
                    "page_images", "markdown", "html", "audio",
                    "chapters")
-DEFAULT_SCANNED_OUTPUTS = ("searchable", "txt")
+DEFAULT_SCANNED_OUTPUTS = ("searchable", "typed_pdf", "txt")
 
 
 def normalize_scanned_outputs(value) -> tuple[str, ...]:
@@ -177,6 +178,10 @@ class Config:
     # OCR language for the scanned conversion page (see
     # SCANNED_OCR_LANGUAGES); drives ocr_langs in telugu-text mode.
     scanned_ocr_language: str = "telugu"
+    # printed (default, unchanged) | handwritten notes | mixed
+    # printed+handwritten.  Drives OCR engine weights/prompts and
+    # the OCR checkpoint fingerprint.
+    scanned_source_kind: str = "printed"
     # Outputs to generate for a scanned conversion; searchable is
     # always included (see normalize_scanned_outputs).
     scanned_outputs: tuple[str, ...] = DEFAULT_SCANNED_OUTPUTS
@@ -192,6 +197,19 @@ class Config:
     scanned_preserve_tables: bool = False
     scanned_rename_by_title: bool = False
     scanned_bookmarks: bool = True
+    # Sample-first OCR quality gate for scanned conversions: OCR a
+    # 5-page sample with several variants (language/PSM/preprocessing/
+    # DPI), score garbage, apply the best, and stop a long run whose
+    # sample is garbage unless correction/vision is on or the user
+    # explicitly allows it.  .16 typed 481 pages of raw garbage with
+    # no warning; this gate exists so that cannot happen silently.
+    scanned_sample_gate: bool = True
+    scanned_allow_garbage: bool = False
+    scanned_sample_approved: bool = False
+    # Tesseract page-segmentation mode for scanned conversion.
+    # Measured on Sarat's old Telugu print: raw PSM 3/4 beat the old
+    # preprocessed PSM 6; the sample gate can still override per book.
+    scanned_ocr_psm: int = 3
 
     ocr: bool = True
     # Ignore a digital text layer and OCR the rendered page instead.
@@ -265,6 +283,7 @@ class Config:
     # Multimodal local model used to transcribe page images instead of
     # Tesseract (vision OCR). None = Tesseract.
     vision_model: str | None = None
+    surya_ocr: bool = False
     # Different local model for draft-review-revise cross-check.
     review_model: str | None = None
     show_devanagari: bool = True
@@ -395,6 +414,11 @@ class Config:
             raise ValueError(
                 "Scanned OCR language must be one of: "
                 + ", ".join(SCANNED_OCR_LANGUAGES))
+        self.scanned_source_kind = (
+            self.scanned_source_kind or "printed").strip().lower()
+        if self.scanned_source_kind not in SCANNED_SOURCE_KINDS:
+            raise ValueError(
+                "Scanned source kind must be printed, handwritten or mixed")
         self.scanned_outputs = normalize_scanned_outputs(
             self.scanned_outputs)
         self.scanned_cleanup = (
@@ -465,6 +489,8 @@ class Config:
             raise ValueError("--image-frequency must be scene, chapter or verse")
         if self.llm_backend not in {"ollama", "llamacpp"}:
             raise ValueError("--llm-backend must be ollama or llamacpp")
+        if self.scanned_ocr_psm not in {3, 4, 6}:
+            raise ValueError("Scanned OCR PSM must be 3, 4 or 6")
         if not 150 <= self.dpi <= 600:
             raise ValueError("DPI must be between 150 and 600; use 300")
         if not 1 <= self.image_every <= 100:

@@ -26,7 +26,7 @@ class UiTests(unittest.TestCase):
         page = section("view-scanned", "view-jobs")
         for text in ("scan-hero", "scannedDropzone", "Drop your scanned",
                       "scannedFileInfo", "scannedOcrLanguage",
-                      "Telugu (default)", "Telugu + English",
+                      "Telugu (Telugu script, default)", "Telugu + English",
                       "scannedCorrection", "quality-card",
                       "Balanced (recommended)", "outSearchable",
                       "outTxt", "outDocx", "outEpub", "outPlainPdf",
@@ -52,7 +52,7 @@ class UiTests(unittest.TestCase):
 class OptionTests(unittest.TestCase):
     def test_normalize_outputs_always_searchable(self):
         self.assertEqual(normalize_scanned_outputs(None),
-                         ("searchable", "txt"))
+                         ("searchable", "typed_pdf", "txt"))
         self.assertEqual(normalize_scanned_outputs("docx,epub"),
                          ("searchable", "docx", "epub"))
         self.assertEqual(normalize_scanned_outputs(["plain_pdf"]),
@@ -75,7 +75,7 @@ class OptionTests(unittest.TestCase):
     def test_web_options_defaults_and_selection(self):
         options = _options_from({"conversion_mode": "telugu-text"})
         self.assertEqual(options["scanned_outputs"],
-                         ["searchable", "txt"])
+                         ["searchable", "typed_pdf", "txt"])
         self.assertEqual(options["scanned_ocr_language"], "telugu")
         self.assertEqual(options["ocr_langs"], "tel")
         options = _options_from({
@@ -107,7 +107,7 @@ class OptionTests(unittest.TestCase):
             job["report"] = {"build": "2026-12-08.9-scanned-ui-outputs"}
             labels = [d["label"] for d in manager.public(job)["downloads"]]
             self.assertEqual(labels[0],
-                             "Download searchable PDF (same look, smaller)")
+                             "Download searchable PDF (original scanned look, smaller)")
             self.assertNotIn("Plain text (TXT)", labels)  # not selected
             self.assertTrue(any("Word document" in x for x in labels))
             self.assertTrue(any("Plain-text PDF (optional" in x
@@ -124,7 +124,7 @@ def run_scanned(tmp, outputs=None, language="telugu", ocr_text=PAGE):
                     conversion_mode="telugu-text", pages="1-2",
                     ocr_correction=False, output_name="scan-text",
                     scanned_ocr_language=language,
-                    scanned_outputs=outputs or ("searchable", "txt"))
+                    scanned_outputs=outputs or ("searchable", "typed_pdf", "txt"))
     seen_langs = []
 
     def fake_ocr(image, langs, psm=None):
@@ -149,7 +149,7 @@ def run_scanned(tmp, outputs=None, language="telugu", ocr_text=PAGE):
                           side_effect=lambda img, split, pre: [img]),
         mock.patch.object(pipeline, "ocr_image", side_effect=fake_ocr),
         mock.patch.object(pipeline, "ocr_image_lines",
-                          side_effect=lambda img, langs: []),
+                          side_effect=lambda img, langs, **kw: []),
         mock.patch.object(pipeline, "build_searchable_pdf",
                           side_effect=fake_searchable),
         mock.patch.object(pipeline, "convert_docx_to_pdf",
@@ -177,7 +177,7 @@ class PipelineOutputTests(unittest.TestCase):
                          "scan-text-page-images.zip", "scan-text.pdf"):
                 self.assertFalse((out / name).exists(), name)
             self.assertEqual(report["scanned_outputs"],
-                             ["searchable", "txt"])
+                             ["searchable", "typed_pdf", "txt"])
             self.assertTrue(report["preview_text"])
             self.assertEqual(len(report["page_status"]), 2)
             self.assertTrue(all(x == "tel" for x in langs))
