@@ -29,7 +29,7 @@ AUTHOR = [
 
 class CoverFrontLinesV22(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(TYPED_RENDERER_VERSION, 24)
+        self.assertEqual(TYPED_RENDERER_VERSION, 25)
         self.assertEqual(VOTING_VERSION, 11)
 
     def test_cover_not_truncated(self):
@@ -81,7 +81,7 @@ class CoverFrontLinesV22(unittest.TestCase):
                     "report": {"typed_pdf_build":
                                {"renderer_version": v}}}
         self.assertTrue(JobManager._typed_is_stale(job(22)))
-        self.assertFalse(JobManager._typed_is_stale(job(24)))
+        self.assertFalse(JobManager._typed_is_stale(job(25)))
 
     def test_handwritten_untouched(self):
         text = "గ్రంథకర్తృణా [unclear: word]"

@@ -13,8 +13,8 @@ LONG = "శ్రద్ధా శాస్త్ర " + "కల్పిత వ�
 
 class FrontMatterV11Tests(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
-        self.assertEqual(TYPED_RENDERER_VERSION, 24)
+        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(TYPED_RENDERER_VERSION, 25)
 
     @unittest.skipIf(fitz is None, "PyMuPDF unavailable")
     def test_publication_no_dotted_and_long_front_kept(self):

@@ -36,8 +36,8 @@ EXACT = (
 
 class ContentsNumberSplitV18(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
-        self.assertEqual(TYPED_RENDERER_VERSION, 24)
+        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(TYPED_RENDERER_VERSION, 25)
 
     def test_exact_merged_sample_splits_per_number(self):
         entries = split_contents_entries(repair_telugu_ocr(EXACT))

@@ -1,4 +1,4 @@
-"""Fresh typed PDF via DOCX -> LibreOffice (renderer v24).
+"""Fresh typed PDF via DOCX -> LibreOffice (renderer v25).
 
 Why not PyMuPDF insert_text (v1-v7): it places glyphs codepoint by
 codepoint with NO OpenType shaping, so every Telugu conjunct broke

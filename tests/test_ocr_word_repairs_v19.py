@@ -33,7 +33,7 @@ GOOD = ["స్మార్తాపర","సముపేతా","వంగల",
 
 class WordRepairsV19(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(TYPED_RENDERER_VERSION, 24)
+        self.assertEqual(TYPED_RENDERER_VERSION, 25)
         self.assertEqual(VOTING_VERSION, 11)
     def test_sample_errors_repaired(self):
         out = repair_telugu_ocr(SAMPLE)

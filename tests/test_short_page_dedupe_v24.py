@@ -21,7 +21,7 @@ DEDICATION = (
 
 class ShortPageDedupeV24(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
+        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
 
     def test_short_dedication_keeps_clean_only(self):
         out, removed = dedupe_whole_page_versions(DEDICATION)
@@ -72,14 +72,14 @@ class ShortPageDedupeV24(unittest.TestCase):
         self.assertEqual(
             repair_telugu_ocr(text, "handwritten"), text)
 
-    def test_stale_below_v24_hidden(self):
+    def test_stale_below_v25_hidden(self):
         from telugu_book.web import JobManager
         def job(v):
             return {"options": {"conversion_mode": "telugu-text"},
                     "report": {"typed_pdf_build":
                                {"renderer_version": v}}}
-        self.assertTrue(JobManager._typed_is_stale(job(23)))
-        self.assertFalse(JobManager._typed_is_stale(job(24)))
+        self.assertTrue(JobManager._typed_is_stale(job(24)))
+        self.assertFalse(JobManager._typed_is_stale(job(25)))
 
 
 if __name__ == "__main__":

@@ -9,8 +9,8 @@ from telugu_book.telugu_text import TYPED_RENDERER_VERSION
 
 class VotingTests(unittest.TestCase):
     def test_build_renderer(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.41-short-page-dedupe")
-        self.assertEqual(TYPED_RENDERER_VERSION, 24)
+        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(TYPED_RENDERER_VERSION, 25)
     def test_vote_majority_and_dictionary(self):
         r = vote_engine_texts({
             "surya": "శ్రీ యజుర్వేదీయ స్మృతిః ప్రయోగ చంద్రికా\nసంపన్నగర్ గుంటూరు-4",
@@ -154,7 +154,7 @@ class WeightedSuryaV28Tests(unittest.TestCase):
                        "weighted vote page"):
             self.assertIn(marker, pipe)
         web = (root / "src/telugu_book/web.py").read_text()
-        self.assertIn('renderer_version") or 0) < 24', web)
+        self.assertIn('renderer_version") or 0) < 25', web)
 
 
 if __name__ == "__main__":

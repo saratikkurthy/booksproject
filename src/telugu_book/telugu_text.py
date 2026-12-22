@@ -476,6 +476,10 @@ def build_searchable_overlay(input_pdf: Path,
 # layout and every image; v1/v2 kept scan positions so literally
 # that they still looked scanned.
 
+# v25 (.42): never blank a readable page -- chart/table body
+# pages keep best OCR, marker only truly garbage/empty; log
+# unclear count/pages.  Resume reuses checkpoints (render fix),
+# re-OCRs only pages whose checkpoint itself is unreadable.
 # v24 (.41): short-page dedupe + split-word joins + heading line.
 # v23 (.40): whole-page duplicate-version dedupe at render
 # (garbage reading + cleaner reading of same page -> best single
@@ -491,7 +495,7 @@ def build_searchable_overlay(input_pdf: Path,
 # Force rebuild whenever page text splits into >=6 numbered
 # entries, and split again in typed_docx as a last defence.
 # Stale <19 hidden.
-TYPED_RENDERER_VERSION = 24
+TYPED_RENDERER_VERSION = 25
 
 _COVER_PUBLICATION_RE = re.compile(
     r"(సర్వస్వామ్య|సంకలితమ్|copyright|all rights|ఫోన్|phone|"
@@ -566,7 +570,69 @@ def _unclear_marker(page_no):
             "level": 1, "col": 0, "size": 12}
 
 
-def _is_readable_line(line: str) -> bool:
+def _script_letters(text: str) -> int:
+    return len(re.findall(r"[\u0c00-\u0c7f\u0900-\u097fA-Za-z]",
+                          text or ""))
+
+
+def _is_truly_garbage(text: str) -> bool:
+    """Renderer v25 (.42): marker only for truly garbage/empty.
+
+    Jathaka full book: 89/165 body pages blanked with [OCR unclear]
+    although the checkpoint OCR was readable -- astrology
+    chart/table pages carry many numbers, single-letter cells and
+    grid symbols, so garbage_token_ratio > 0.45 (block) and > 0.6
+    (every line) discarded the whole page.  A page with substantial
+    real script letters is readable however many chart numbers it
+    contains; only near-empty or foreign-glyph junk is garbage.
+    """
+    stripped = (text or "").strip()
+    if not stripped or stripped == UNREADABLE_PAGE \
+            or "OCR unclear" in stripped:
+        return True
+    script = _script_letters(stripped)
+    if script < 20:
+        return True
+    foreign = len(re.findall(
+        r"[\u0370-\u03ff\u0400-\u04ff\u3040-\u30ff"
+        r"\u4e00-\u9fff\ue000-\uf8ff\ufffd]", stripped))
+    return foreign > script
+
+
+def _best_ocr_chunks(text: str) -> list[str]:
+    """Best-OCR fallback chunks for a readable chart/table page.
+
+    Keeps lines with real script or table numbers, drops pure
+    junk-glyph tokens, never returns [] for a non-garbage page.
+    """
+    if _is_truly_garbage(text):
+        return []
+    chunks = []
+    for raw in (text or "").splitlines() or [text or ""]:
+        line = raw.strip()
+        if not line:
+            continue
+        pieces = (_split_long_typed_line(line)
+                  if len(line) > 120 else [line])
+        for piece in pieces:
+            tokens = [t for t in piece.split()
+                      if _script_letters(t) or any(
+                          ch.isdigit() for ch in t)]
+            kept = " ".join(tokens).strip()
+            if kept and (_script_letters(kept) >= 2
+                         or sum(ch.isdigit() for ch in kept) >= 3):
+                chunks.append(kept)
+    if not chunks:  # one merged blob: keep it whole, cleaned
+        tokens = [t for t in (text or "").split()
+                  if _script_letters(t)
+                  or any(ch.isdigit() for ch in t)]
+        blob = " ".join(tokens).strip()
+        if blob:
+            chunks = _split_long_typed_line(blob) or [blob]
+    return chunks
+
+
+def _is_readable_line(line: str, strict: bool = False) -> bool:
     """A line worth typing: real script letters, not mostly junk.
 
     Renderer v13: readable lines are always kept; the unclear
@@ -587,7 +653,13 @@ def _is_readable_line(line: str) -> bool:
         "hindi" if re.search(r"[\u0900-\u097f]", stripped)
         else "english")
     quality = source_text_quality(stripped, lang)
-    return quality["garbage_token_ratio"] <= 0.6
+    if strict:  # front matter (.39 cover): old threshold
+        return quality["garbage_token_ratio"] <= 0.6
+    # v25: chart/table body lines (numbers + short cells) are
+    # readable with substantial script even at high garbage ratio.
+    return (quality["garbage_token_ratio"] <= 0.6
+            or (script >= 10
+                and quality["garbage_token_ratio"] <= 0.9))
 
 
 def _split_long_typed_line(line: str, max_chars: int = 84) -> list[str]:
@@ -1697,7 +1769,7 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                     # the marker sweep below adds a marker only if
                     # no readable line survives on the page.
                     for chunk in _split_long_typed_line(line):
-                        if _is_readable_line(chunk):
+                        if _is_readable_line(chunk, strict=True):
                             front.append({
                                 "kind": "verse", "text": chunk.strip(),
                                 "level": 1, "col": 0, "size": 12,
@@ -1734,7 +1806,7 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                         continue
                     if len(line) > 170:
                         for chunk in _split_long_typed_line(line):
-                            if _is_readable_line(chunk):
+                            if _is_readable_line(chunk, strict=True):
                                 front.append({
                                     "kind": "verse", "text": chunk.strip(),
                                     "level": 1, "col": 0,
@@ -2001,6 +2073,8 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     garbage_blocks = 0
     readable_lines_kept = 0
     unclear_markers = 0
+    unclear_pages = []
+    best_ocr_kept_pages = []
     for page in prepared:
         new_blocks = []
         for block in page["blocks"]:
@@ -2019,6 +2093,13 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                 continue
             garbage_blocks += 1
             chunks = _readable_chunks(text_b)
+            if not chunks:
+                # v25: readable chart/table page -- keep best OCR
+                # instead of blanking it with a marker (.42).
+                chunks = _best_ocr_chunks(text_b)
+                if chunks and page["page_no"] not in \
+                        best_ocr_kept_pages:
+                    best_ocr_kept_pages.append(page["page_no"])
             if chunks:
                 readable_lines_kept += len(chunks)
                 for chunk in chunks:
@@ -2030,6 +2111,19 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                     new_blocks.append(kept)
             else:
                 new_blocks.append(_unclear_marker(page["page_no"]))
+        if not any(_block_has_readable(b) for b in new_blocks):
+            # v25 last defence: blocks suppressed inside a table/
+            # chart crop, or an unreadable-kind block, must not
+            # blank a page whose checkpoint OCR is readable.
+            fallback = _best_ocr_chunks(page.get("text") or "")
+            if fallback:
+                readable_lines_kept += len(fallback)
+                if page["page_no"] not in best_ocr_kept_pages:
+                    best_ocr_kept_pages.append(page["page_no"])
+                new_blocks = [
+                    {"kind": "verse" if len(c) <= 90 else "paragraph",
+                     "text": c, "level": 1, "col": 0, "size": 12}
+                    for c in fallback]
         if any(_block_has_readable(b) for b in new_blocks):
             new_blocks = [
                 b for b in new_blocks
@@ -2048,7 +2142,17 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             new_blocks = [_unclear_marker(page["page_no"])]
         unclear_markers += sum(
             1 for b in new_blocks if b.get("kind") == "unreadable")
+        if any(b.get("kind") == "unreadable" for b in new_blocks):
+            unclear_pages.append(page["page_no"])
         page["blocks"] = new_blocks
+    if log:
+        log(f"OCR unclear: {unclear_markers} marker(s) on page(s) "
+            f"{unclear_pages[:40]}"
+            + (f" (+{len(unclear_pages) - 40} more)"
+               if len(unclear_pages) > 40 else "")
+            + f"; best OCR kept on {len(best_ocr_kept_pages)} "
+              f"readable chart/table page(s) "
+              f"{best_ocr_kept_pages[:40]}")
     # --- Layout v8: DOCX-first benchmark typeset -----------------
     # v1-v7 drew text with PyMuPDF insert_text, which does NO
     # OpenType shaping: every Telugu conjunct broke apart and the
@@ -2065,11 +2169,13 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     stats = {"bytes": rendered["bytes"],
              "pages": rendered["pages"],
              "renderer_version": TYPED_RENDERER_VERSION,
-             "layout": "benchmark-a4-serif-docx-v24",
+             "layout": "benchmark-a4-serif-docx-v25",
              "shaping": "libreoffice-docx",
              "garbage_blocks_marked": garbage_blocks,
              "readable_lines_kept": readable_lines_kept,
              "unclear_markers": unclear_markers,
+             "unclear_pages": unclear_pages,
+             "best_ocr_kept_pages": best_ocr_kept_pages,
              "dedupe_removed": dedupe_removed,
              "images_preserved": total_images,
              "tables_preserved": total_tables,
