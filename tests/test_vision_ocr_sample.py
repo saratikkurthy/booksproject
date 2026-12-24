@@ -129,7 +129,7 @@ class VisionPipelineSampleTests(unittest.TestCase):
             self.assertFalse(report["ocr_correction"])
             self.assertEqual(report["correction_calls"], 0)
             self.assertEqual(
-                report["typed_pdf_build"]["renderer_version"], 17)
+                report["typed_pdf_build"]["renderer_version"], 20)
             typed = Path(report["typed_pdf"])
             self.assertTrue(typed.is_file())
             with fitz.open(typed) as doc:

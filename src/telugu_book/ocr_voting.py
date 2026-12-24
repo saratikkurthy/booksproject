@@ -29,7 +29,7 @@ import re
 # 3 (.29): expanded ritual dictionary, contents heading split,
 # second constrained pass on low-confidence words.  In the
 # scanned-OCR fingerprint, so Resume re-OCRs .28 sample pages.
-VOTING_VERSION = 6  # .34 contents per-line split + front/publication lines
+VOTING_VERSION = 11  # .41 short-page dedupe + split-word joins
 ENGINE_WEIGHTS = {"surya": 3.0, "vision": 2.0, "tesseract": 0.5}
 # .31 handwritten: Vision reads handwriting best, Surya cross-checks,
 # Tesseract (printed-text OCR) is tie-break only.  Mixed: equal top.
@@ -142,7 +142,6 @@ WORD_REPAIRS = {
     "ము": "వెల", "బ్రా": "బ్రాడీపేట", "డ్‌పేట": "బ్రాడీపేట",
     "డ్పేట": "బ్రాడీపేట", "శృంగిగడవల": "లక్ష్మీగణపతి",
     "స్వీ": "ఆర్ట్", "భ్రంటర్": "ప్రింటర్స్",
-    "ప్రా": "ప్రాయశ్చిత్త", "యశ్చిత్త": "ప్రాయశ్చిత్త",
     "యుక్తిత్త": "ప్రాయశ్చిత్త", "పురుషస్య్య": "పురుషస్య",
     "మృత్యుసస్య": "మృతస్య", "విధహా": "విధవా",
     "సూతకా": "సూతికా", "మృత్యుకానిన": "మృత్తికాస్నాన",
@@ -183,6 +182,20 @@ PHRASE_REPAIRS = {
     "దుష్ట తిధిమరణదోష": "దుష్టతిధిమరణదోష",
     "ద్విపాత్రిపాన్న క్షత్ర": "ద్విపాత్రిహాన్నక్షత్ర",
     "ప్రేతస్యోపరి స్రువాదిపాత్ర": "ప్రేతస్యోపరి స్రువాదిపాత్ర",
+    # .36 remaining .35-sample errors
+    "పూర్వాల శ్రమే": "పూర్వాశ్రమే", "తురీయాల శ్రమే": "తురీయాశ్రమే",
+    "కేశవభట్టా ల ర్యాణాం": "కేశవభట్టాచార్యాణాం",
+    "కేశవభట్టా చార్యాణాం": "కేశవభట్టాచార్యాణాం",
+    "కేశవభట్టాచార్యాణాం ల ర్యాణాం": "కేశవభట్టాచార్యాణాం",
+    "కేశవభట్టాచార్యాణాం చార్యాణాం": "కేశవభట్టాచార్యాణాం",
+    "ప్రా త్య స్థా నము": "ప్రాప్తి స్థానము",
+    "ప్రా రంభ": "ప్రారంభః", "ప్రా చ్యాంగగోదానమే": "ప్రాచ్యాంగగోదానమ్",
+    "షణ్ణి మిత్త": "షణ్ణిమిత్త", "నిత్యకర్ష": "నిత్యకర్మ",
+    "స్మార్తా పర": "స్మార్తాపర", "స్నార్తా ల": "స్మార్తాపర",
+    "గ్రంథకర్తు ణా": "గ్రంథకర్తృణా", "గ్రంథకర్తృణా ణా": "గ్రంథకర్తృణా",
+    "శివానందతీర్థస్వామిభిశ్చ నందతీర్థస్వామిభిశ్చ": "శివానందతీర్థస్వామిభిశ్చ",
+    "శ్రా వణ": "శ్రావణ", "ట్రా డీపేట": "బ్రాడీపేట",
+    "స్రు వాదిపాత్రక్షేపణమ్": "స్రువాదిపాత్రక్షేపణమ్",
 }
 WORD_REPAIRS.update({
     "ప్రాయశిత్ర": "ప్రాయశ్చిత్త", "ప్రాయశిత్రమే": "ప్రాయశ్చిత్తమ్",
@@ -207,6 +220,18 @@ WORD_REPAIRS.update({
     "ప్రేతన్యేపల": "ప్రేతస్యోపరి", "కర్నూఖాననం": "కర్నూఖననం",
     "నిత్యకర్ష,": "నిత్యకర్మ", "శిలాప్రతిష్ఠా": "శిలాప్రతిష్ఠాపనమే",
     "వంగలరాయుకృష్ణలామ్రి": "వంగల రామకృష్ణశాస్త్రి",
+    # .36 remaining .35-sample word errors
+    "తురీయాల": "తురీయాశ్రమే", "సమువీతా": "సముపేతా",
+    "వంగర": "వంగల", "పూజాకల్మాద్యపూర్వ": "పూజాకల్పాద్యపూర్వ",
+    "పూజాకల్మా": "పూజాకల్పా", "గ్రంథకర్తు": "గ్రంథకర్తృణా",
+    "ప్రాయశిత్రహోమమే": "ప్రాయశ్చిత్తహోమమ్",
+    "ప్రాయశిత్రహోమా:": "ప్రాయశ్చిత్తహోమాః",
+    "సర్వప్రాయశిత్రమే": "సర్వప్రాయశ్చిత్తమ్",
+    "ద్విపాత్రిహాన్న": "ద్విపాత్రిహాన్నక్షత్ర",
+    "వానిోదకం": "వాసోదకం", "పునర్దహనమే": "పునర్దహనమ్",
+    "ప్రేతవిచ్ఛిన్నాసనమ్": "ప్రేతవిచ్ఛిన్నౌపాసనమ్",
+    "కర్నూఖాననం": "కర్నూఖననం", "సంగాహనము": "సంగ్రహణమ్",
+    "గోదానమే": "గోదానమ్",
     # .34 variants from .33 sample pages 3-4
     "స్వార్థా": "స్మార్తాపర", "ధర్మకాన్త": "ధర్మశాస్త్ర",
     "శతాంబ": "శతాధిక", "యాజ్ఞక": "యాజ్ఞిక",
@@ -249,12 +274,88 @@ def expected_word_hits(text: str) -> int:
 # .32: garbage tokens seen in .30 sample (థ్‌శ్రీ, 'ఈ/, leading _,
 # £/[/?._ fragments, replacement chars) and merged front lines.
 _GARBAGE_SUBS = [
+    # .38: .37 visual audit — most pdftotext splits are already
+    # joined visually; real remaining: double colon, స ధర్మశాస్త్ర
+    # spacing, and split checkpoint forms that must stay joined.
+    (r"ప్రాప్తి\s+స్థానము:{2,}", "ప్రాప్తి స్థానము:"),
+    (r"స్థానము:{2,}", "స్థానము:"),
+    (r"\(సధర్మశాస్త్ర([,.])", r"(స ధర్మశాస్త్ర\1"),
+    (r"(?<!\S)సధర్మశాస్త్ర(?=[,.\s]|$)", "స ధర్మశాస్త్ర"),
+    (r"శ్రా\s+వణ", "శ్రావణ"),
+    (r"బ్రా\s+డీపేట", "బ్రాడీపేట"),
+    (r"షణ్ణి\s+మిత్త", "షణ్ణిమిత్త"),
+    (r"శిలాప్రతిష్ఠా\s+పనమ్", "శిలాప్రతిష్ఠాపనమ్"),
+    (r"శిలాప్రతిష్ఠా\s+పనమే", "శిలాప్రతిష్ఠాపనమ్"),
+    (r"దుష్ట\s+గ్రహ", "దుష్టగ్రహ"),
+    (r"ప్రా\s+యశ్చిత్త", "ప్రాయశ్చిత్త"),
+    (r"ప్రా\s+రంభ", "ప్రారంభ"),
+    (r"ప్రా\s+చ్యాంగ", "ప్రాచ్యాంగ"),
+    (r"ప్రా\s+ప్తి\s+స్థా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
+    (r"ప్రాప్తి\s+స్థా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
+    # .37: JOINED-wrong variants in .36 checkpoints.  The split
+    # forms below never matched these (pdftotext re-splits them,
+    # hiding it): స్నార్తాల, కేశవభట్టాల ర్యాణాం, ప్రాత్య, గ్రంథకర్తుణా.
+    (r"స్నార్తాల(?=\s|$)", "స్మార్తాపర"),
+    (r"స్మార్తాల(?=\s|$)", "స్మార్తాపర"),
+    (r"స్నార్తాపర(?=\s|$)", "స్మార్తాపర"),
+    (r"కేశవభట్టాల\s+ర్యాణాం", "కేశవభట్టాచార్యాణాం"),
+    (r"కేశవభట్టాలర్యాణాం", "కేశవభట్టాచార్యాణాం"),
+    (r"ప్రాత్య\s+స్థానము[.:]*", "ప్రాప్తి స్థానము:"),
+    (r"ప్రాత్యస్థానము[.:]*", "ప్రాప్తి స్థానము:"),
+    (r"గ్రంథకర్తుణా", "గ్రంథకర్తృణా"),
+    (r"ప్రాచ్యాంగగోదానమే", "ప్రాచ్యాంగగోదానమ్"),
+    (r"శిలాప్రతిష్ఠాపనమే", "శిలాప్రతిష్ఠాపనమ్"),
+    (r"ట్రాడీపేట", "బ్రాడీపేట"),
+    (r"దుష్ట\s+గ్రహ", "దుష్టగ్రహ"),
+    # generic: join split ప్రా compounds wherever they occur
+    (r"ప్రా\s+(?=యశ్చిత్త|యశిత్ర|రంభ|చ్యాంగ|ప్తి\s)", "ప్రా"),
+    (r"ప్రారంభ:(?=\s|$|[\d.])", "ప్రారంభః"),
+    (r"ప్రాచ్యాంగగోదానమే", "ప్రాచ్యాంగగోదానమ్"),
+    (r"ప్రాప్తి\s+న్ధా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
+    (r"ప్రాప్తి\s+స్థా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
+    # .36: general split-word / variant repairs (.35 sample).
+    # Order matters: specific phrases before generic substrings.
+    (r"స్నార్తా\s+ల(?=\s|$)", "స్మార్తాపర"),
+    (r"స్మార్తా\s+పర(?=\s|$)", "స్మార్తాపర"),
+    (r"పూర్వాల\s+శ్రమే", "పూర్వాశ్రమే"),
+    (r"తురీయాల\s+శ్రమే", "తురీయాశ్రమే"),
+    (r"కేశవభట్టా(?:చార్యాణాం)?\s+(?:ల\s+ర్యాణాం|చార్యాణాం)", "కేశవభట్టాచార్యాణాం"),
+    (r"ప్రా\s+త్య\s+స్థా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
+    (r"ప్రా\s+రంభ:?", "ప్రారంభః"),
+    (r"ప్రా\s+చ్యాంగగోదానమే", "ప్రాచ్యాంగగోదానమ్"),
+    (r"షణ్ణి\s+మిత్త", "షణ్ణిమిత్త"),
+    (r"ద్విపాత్రిహాన్న(?!క్షత్ర)", "ద్విపాత్రిహాన్నక్షత్ర"),
+    (r"గ్రంథకర్తు\s+ణా", "గ్రంథకర్తృణా"),
+    (r"గ్రంథకర్తృణా\s+ణా(?=\s|$)", "గ్రంథకర్తృణా"),
+    (r"శివానందతీర్థస్వామిభిశ్చ\s+నందతీర్థస్వామిభిశ్చ", "శివానందతీర్థస్వామిభిశ్చ"),
+    (r"\(స\s+ధర్మశాస్త్ర\.", "(స ధర్మశాస్త్ర,"),
+    (r"శ్రా\s+వణ", "శ్రావణ"), (r"శ్రావణ\s+శ్రావణ", "శ్రావణ"),
+    (r"ట్రా\s+డీపేట", "బ్రాడీపేట"),
+    (r"స్రు\s+వాదిపాత్ర", "స్రువాదిపాత్ర"),
+    (r"కర్నూఖాననం\s+కర్తా\s+ది\s+సంగాహనము", "కర్నూఖననం కర్మది సంగ్రహణమ్"),
+    (r"శిలాప్రతిష్ఠా\s+పనమే", "శిలాప్రతిష్ఠాపనమ్"),
+    (r"వానిోదకం", "వాసోదకం"),
+    (r"తిలోదక,(?=\s)", "తిలోదకం,"),
+    # ప్రాయశిత్ర* family, split or joined, any suffix
+    (r"ప్రా\s+యశిత్ర", "ప్రాయశ్చిత్త"),
+    (r"యశిత్ర", "యశ్చిత్త"),
+    (r"ప్రాయశ్చిత్తమే(?=\s|$|[\d.॥])", "ప్రాయశ్చిత్తమ్"),
+    (r"ప్రాయశ్చిత్తవిధి:(?=\s|$|[\d.])", "ప్రాయశ్చిత్తవిధిః"),
+    (r"ప్రాయశ్చిత్తహోమమే(?=\s|$|[\d.])", "ప్రాయశ్చిత్తహోమమ్"),
+    (r"ప్రాయశ్చిత్తహోమా:(?=\s|$|[\d.])", "ప్రాయశ్చిత్తహోమాః"),
+    (r"సర్వప్రాయశ్చిత్త\s+విధి:(?=\s|$|[\d.])", "సర్వప్రాయశ్చిత్త విధిః"),
+    (r"పునర్దహనమే", "పునర్దహనమ్"),
+    (r"ప్రాయశ్చిత్త హోమా:(?=\s|$|[\d.])", "ప్రాయశ్చిత్తహోమాః"),
+    (r"సంకల్ప:(?=\s|$|[\d.])", "సంకల్పః"),
+    (r"నిత్యవిధి:(?=\s|$|[\d.])", "నిత్యవిధిః"),
+    (r"ప్రయోగ:(?=\s*॥)", "ప్రయోగః"),
+    (r"\(స\s+ధర్మశాస్త్ర,", "(స ధర్మశాస్త్ర,"),
     (r"థ్\s+శ్రీ", "శ్రీ"), (r"థ్?శ్రీ", "శ్రీ"),
     (r"పురాణా\s+వి(?=\s|$)", "పురాణాది"),
     (r"శివాంగ్రమే\s+నందతీర్థస్వామిభిశ్చ", "శివానందతీర్థస్వామిభిశ్చ"),
     (r"తురీయా_\s+శ్రమే", "తురీయాశ్రమే"),
-    (r"ప్రా\s+ప్తి\s+న్ధా\s+నము\.?", "ప్రాప్తి స్థానము:"),
-    (r"ప్రా\s+ప్తి\s+స్థా\s+నము\.?", "ప్రాప్తి స్థానము:"),
+    (r"ప్రా\s+ప్తి\s+న్ధా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
+    (r"ప్రా\s+ప్తి\s+స్థా\s+నము[.:]*", "ప్రాప్తి స్థానము:"),
     (r"ప్రాప్తి\s+స్థానము\.(?=\s|$)", "ప్రాప్తి స్థానము:"),
     (r"^\s*;\s*", ""), (r"\s+;\s+", " "),
     (r"ఈరూ\.", "వెల: రూ."), (r"^స\s+(?=లక్ష్మీగణపతి)", "ముద్రణ: "),
@@ -377,6 +478,63 @@ def split_front_matter_lines(text: str) -> list[str]:
     return [l for l in joined if l]
 
 
+# .41: generic split-Telugu-word joins (Jathaka body: శ్లో కములు,
+# శ్ లోకములు, వ్రా సి, యో గములు, దైవజ్ఞు డు...).  Safe rules only:
+# fragment ending in virama, next token starting with a dependent
+# vowel sign, or a known stem+suffix pair.  Real short words
+# (నా, ఈ, మొదట) are never joined.
+_SPLIT_STEMS = {
+    "శ్లో": ("కము",), "యో": ("గవిషయము", "గములు", "గావఖండము",
+                            "గభాగము", "గవిషయమున"),
+    "వ్రా": ("సి", "సియు", "సిన", "యుటకు", "సితిని"),
+    "గ్రా": ("హ్యము",), "మా": ("త్రమే",),
+    "జన్మకా": ("లశుభ",), "ఆయుర్దా": ("యఖండము", "యము"),
+    "ఖం": ("డము",), "చం": ("ద్రకి",), "విష": ("యమున", "యమును"),
+    "భాగ": ("ములోని",), "దైవజ్ఞు": ("డు",),
+    "ఎన": ("ుబది",), "జదువ": ("ని",), "సామాన్య": ("ముగా",),
+    "క్లిష్ట": ("ములుగ",), "ఉత్కృ": ("ష్టతను",),
+    "ప్రశం": ("సా",), "వ్యాఖ్యా": ("నము", "నములు", "నములను"),
+    "అభిప్రా": ("యమును", "యములు"), "ఉదాహ": ("రణముల",),
+    "విడదీసితి": ("ని",), "వివరింపబడి": ("నవి",),
+    "గ్రంథక": ("రత్యగు", "ర్తయగు"), "గ్రంథప్రా": ("శస్త్యమునకు",),
+    "బలా": ("బ",), "ఆర": ("ుశ్లో",), "యం": ("దలి",),
+}
+_DEPENDENT_START = tuple("ాిీుూృెేైొోౌంః్")
+
+
+def join_split_telugu_words(line: str) -> str:
+    toks = (line or "").split(" ")
+    out: list[str] = []
+    for tok in toks:
+        if out and tok:
+            prev = out[-1]
+            core_prev = prev.strip(_PUNCT)
+            core_tok = tok.strip(_PUNCT)
+            join = False
+            if core_prev.endswith("్") and not core_prev.endswith(
+                    ("ట్", "డ్")) and re.search(
+                    r"[\u0c00-\u0c7f\u0900-\u097f]", core_tok):
+                join = True  # శ్ లోకములు, ముప్ పది, శాస్త్ రములో
+            elif core_tok[:1] in _DEPENDENT_START and core_prev:
+                join = True  # క్రి ంద, యం దలి, విమర్శి ంచి
+            elif core_prev.endswith(("ఖం", "చం")) and core_tok.startswith(
+                    ("డము", "ద్రకి")):
+                join = True  # మిశ్రఫలఖం డము, జాతకచం ద్రకి
+            elif core_prev in _SPLIT_STEMS and any(
+                    core_tok.startswith(suf)
+                    for suf in _SPLIT_STEMS[core_prev]):
+                join = True
+            if join:
+                out[-1] = prev + tok
+                continue
+        out.append(tok)
+    return " ".join(out)
+
+
+_HEADING_LINE_RE = re.compile(
+    r"^(పీఠిక|అంకితము|విషయసూచిక)\s+(?=\S)")
+
+
 def repair_dictionary_words(text: str) -> tuple[str, list[dict]]:
     """Whole-token dictionary repairs; returns (text, corrections)."""
     corrections = []
@@ -399,72 +557,101 @@ def repair_dictionary_words(text: str) -> tuple[str, list[dict]]:
                                     "source": "dictionary"})
                 return tok.replace(core, fixed, 1)
             return tok
-        out_lines.append(_TOKEN_RE.sub(repl, line))
+        line = join_split_telugu_words(_TOKEN_RE.sub(repl, line))
+        # .41: heading on its own line (పీఠిక సంస్కృత... merged).
+        line = _HEADING_LINE_RE.sub(r"\1\n", line, count=1)
+        out_lines.extend(line.splitlines())
     return "\n".join(out_lines), corrections
 
 
 def split_contents_entries(text: str) -> list[str]:
-    """Split merged contents lines into one entry per printed page
-    number.  Handles 'entry 16 entry 17', roman-numeral page prefix
-    glued to the first entry ('iii entry...'), and entry/number on
-    separate lines."""
+    """Split merged contents into one entry per printed page number.
+
+    .35: number-driven, not line-driven.  The .34 sample still
+    merged entries 16-48 into one paragraph because the real
+    checkpoint paragraph did not end in a digit (trailing entry
+    without its number / punctuation), so the old per-line regex
+    (rest must end in a number) never fired and the renderer's
+    pending logic accumulated everything into one contents block.
+    Now: join the body, then cut after every plausible printed
+    page number (1-999, mostly increasing, preceded by real title
+    text), wherever it occurs -- mid-line, mid-paragraph, with
+    dotted leaders, trailing punctuation, or Telugu digits.
+    Handles heading merged with first entry, roman front-matter
+    prefix, and entry/number on separate lines."""
     entries: list[str] = []
-    pending = ""
+    body_parts: list[str] = []
     for raw in (text or "").splitlines():
-        line = re.sub(r"[.·…]{3,}", " ", raw or "").strip()
+        line = re.sub(r"[.\u00b7\u2026]{3,}", " ", raw or "").strip()
         line = line.translate(_DIGITS)
         if not line:
             continue
-        # .29: heading merged with first entry on one line.
         hm = re.match(r"^(విషయసూచిక|విషయ\s*సూచిక|contents|index)"
                       r"\s*[:.-]?\s+(.+)$", line, flags=re.I)
-        if hm and re.search(r"\d{1,4}\s*$", hm.group(2)):
+        if hm and re.search(r"\d", hm.group(2)):
             entries.append("విషయసూచిక" if "విషయ" in hm.group(1)
                            else hm.group(1))
             line = hm.group(2).strip()
-        # .32 merged contents entries without a number between:
-        # "... (పూర్వవత) దుష్టగ్రహ... 44", "...హోమా: ధనిష్ఠా...45",
-        # "...హోమాః దుష్టతిధి...48" -> separate entries.
-        for _head in ("దుష్టగ్రహవార", "ధనిష్ఠా పంచకమరణ", "దుష్టతిధి వారనక్షత్ర"):
-            _idx = line.find(_head, 10)
-            if _idx > 10 and not re.search(r"\d\s*$", line[:_idx].strip()):
-                _first, line = line[:_idx].strip(" -"), line[_idx:].strip()
-                if _first:
-                    entries.append(f"{pending} {_first}".strip()); pending = ""
         if re.fullmatch(r"(విషయసూచిక|విషయ\s*సూచిక|contents|index)",
                         line, flags=re.I):
-            if pending:
-                entries.append(pending); pending = ""
-            entries.append(line)  # heading on its own line (.34)
+            entries.append(line)
             continue
         if re.fullmatch(r"(?:i{1,3}|iv|v|vi{1,3})", line, flags=re.I):
-            continue  # standalone printed front-matter page number
-        # Roman front-matter numeral glued to first entry.
+            continue
         line = re.sub(r"^(?:i{1,3}|iv|v|vi{1,3})\s+(?=\S)",
                       "", line, flags=re.I)
-        # Split merged entries: ... <num> <next entry> <num> ...
-        parts = []
-        rest = line
-        while True:
-            m = re.match(r"^(.+?\s\d{1,4})\s+(\S.*\d{1,4})\s*$", rest)
-            if not m or len(rest) < 25:
-                break
-            parts.append(m.group(1).strip())
-            rest = m.group(2).strip()
-        parts.append(rest)
-        for part in parts:
-            if re.fullmatch(r"\d{1,4}", part) and pending:
-                entries.append(f"{pending} {part}")
-                pending = ""
-            elif re.search(r"\d{1,4}\s*$", part):
-                entries.append(f"{pending} {part}".strip())
-                pending = ""
-            else:
-                pending = f"{pending} {part}".strip()
-    if pending:
-        entries.append(pending)
+        # Merged entries without a number between (.32).
+        for _head in ("దుష్టగ్రహవార", "ధనిష్ఠా పంచకమరణ",
+                      "దుష్టతిధి వారనక్షత్ర"):
+            _idx = line.find(_head, 10)
+            if _idx > 10 and not re.search(r"\d\s*$",
+                                           line[:_idx].strip()):
+                body_parts.append(line[:_idx].strip(" -"))
+                line = line[_idx:].strip()
+        body_parts.append(line)
+    body = re.sub(r"\s+", " ", " ".join(body_parts)).strip()
+    if not body:
+        return entries
+    # Candidate printed page numbers: standalone 1-3 digits (not
+    # part of a year/phone/decimal), optional trailing punctuation.
+    cands = [(m.start(), m.end(), int(m.group(1)))
+             for m in re.finditer(
+                 r"(?<![\d./-])(\d{1,3})(?![\d/-])[.)]?(?=\s|$)",
+                 body)]
+    # Accept a candidate only with real title text since the last
+    # cut and a plausible (mostly increasing) page sequence; this
+    # keeps leading item numbers ("2. ...") and title-internal
+    # numbers from splitting an entry.
+    cuts: list[tuple[int, int, int]] = []
+    last_end, prev_num = 0, None
+    for i, (start, end, num) in enumerate(cands):
+        title = body[last_end:start].strip(" .-")
+        if len(title) < 4 or not re.search(r"[^\d\s]", title):
+            continue
+        if prev_num is not None and num < prev_num:
+            continue
+        # A lone decreasing/restarting number with no larger
+        # number after it is title text, not a page number.
+        cuts.append((start, end, num))
+        last_end, prev_num = end, num
+    if len(cuts) < 2:
+        # Not a merged contents block: keep original line entries.
+        for part in body_parts:
+            if part.strip():
+                entries.append(part.strip())
+        return entries
+    pos = 0
+    for _start, end, _num in cuts:
+        entry = body[pos:end].strip(" .-")
+        # Normalise trailing punctuation after the page number.
+        entry = re.sub(r"(\d)[.)]$", r"\1", entry)
+        if entry:
+            entries.append(entry)
+        pos = end
+    tail = body[pos:].strip(" .-")
+    if tail:
+        entries.append(tail)
     return entries
-
 
 def _norm(line: str) -> str:
     return re.sub(r"[^\w\u0c00-\u0c7f\u0900-\u097f]", "",
@@ -715,6 +902,15 @@ def vote_engine_texts(engine_texts: dict[str, str],
     weights = weights_for(source_kind)
     engines = {k: (v or "").strip() for k, v in engine_texts.items()
                if (v or "").strip()}
+    if source_kind == "printed":
+        # .40: an engine may return two readings of the same page
+        # back to back (garbage glyphs, then cleaner).  Collapse
+        # each engine to its best single version before voting so
+        # the duplicate never enters the voted text.  Handwritten
+        # untouched (refrains/repeated lines are legitimate).
+        from .vision_ocr import dedupe_whole_page_versions
+        engines = {k: dedupe_whole_page_versions(v)[0]
+                   for k, v in engines.items()}
     if not engines:
         return {"text": "", "corrections": [], "confidence": 0.0,
                 "engines": [], "ignored_engines": [],

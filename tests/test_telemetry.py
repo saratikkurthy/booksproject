@@ -323,7 +323,7 @@ class LLMEventTests(unittest.TestCase):
 
 class WebUITests(unittest.TestCase):
     def test_build_marker_and_settings_panel(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.34-contents-front-lines")
+        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
         self.assertIn("Token telemetry", INDEX_HTML)
         self.assertIn('data-settings-tab="telemetry"', INDEX_HTML)
         self.assertIn('id="telemetrySummary"', INDEX_HTML)

@@ -3,7 +3,7 @@ from telugu_book import APP_BUILD
 from telugu_book.prose_text import (choose_cleaner_ocr, clean_ocr_fragments,
  repair_mantra_ocr, repair_unclear_markers, ocr_candidate_score)
 class T(unittest.TestCase):
- def test_build(self): self.assertEqual(APP_BUILD,"2026-12-20.34-contents-front-lines")
+ def test_build(self): self.assertEqual(APP_BUILD,"2026-12-20.42-never-blank-readable")
  def test_archive_wins_local_fragments(self):
   local="नीचे लिखा मन्त्र पढ़कर आचमन करे।\nटी\nो\nBie CI 57 ## सूर्यश्च मा मन्युश्च रक्षन्ताम्॥"
   arch="नीचे लिखा मन्त्र पढ़कर आचमन करे। सूर्यश्च मा मन्युश्च मन्युपतयश्च पापेभ्यो रक्षन्ताम्॥"

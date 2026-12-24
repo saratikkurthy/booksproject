@@ -6,8 +6,8 @@ from telugu_book.ocr_voting import (VOTING_VERSION, repair_dictionary_words,
     validate_constrained_edits, vote_engine_texts)
 class T(unittest.TestCase):
  def test_build(self):
-  self.assertEqual(APP_BUILD,"2026-12-20.34-contents-front-lines")
-  self.assertEqual(TYPED_RENDERER_VERSION,17); self.assertEqual(VOTING_VERSION,6)
+  self.assertEqual(APP_BUILD,"2026-12-20.42-never-blank-readable")
+  self.assertEqual(TYPED_RENDERER_VERSION,25); self.assertEqual(VOTING_VERSION,11)
  def test_dictionary(self):
   out,_=repair_dictionary_words("సర్వప్రా యశిత్ర విధి గల్లణీ శ్రీసువర్ణలా కారదాగురుభ్యో")
   self.assertIn("సర్వప్రాయశ్చిత్త",out); self.assertIn("గర్భిణీ",out)

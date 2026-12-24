@@ -2035,6 +2035,16 @@ def _run_telugu_text(config, checkpoint, log, llm) -> dict:
             cached = None  # .30: no checkpoint reuse for sample pages
         if cached is not None and voting and _matched_fp != source_fp:
             cached = None  # legacy single-engine text not reused
+        if cached is not None and (
+                cached.strip() in (UNREADABLE, UNREADABLE_PAGE)
+                or script_letter_count_lang(cached) < 3):
+            # .42: checkpoint itself unreadable (89 blank Jathaka
+            # pages) -- re-OCR only this page on Resume; every
+            # readable checkpoint is reused, render fix applies.
+            log(f"page {i}/{len(pages)} (PDF page {page_no}): "
+                "stored OCR unreadable; re-OCR this page only "
+                "(other checkpoints reused)")
+            cached = None
         if cached is not None and not (
                 config.retry_failed and checkpoint.is_failed(name)):
             from .vision_ocr import dedupe_page_text_with_count
