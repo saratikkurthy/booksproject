@@ -9,8 +9,8 @@ from telugu_book.telugu_text import TYPED_RENDERER_VERSION
 
 class VotingTests(unittest.TestCase):
     def test_build_renderer(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
-        self.assertEqual(TYPED_RENDERER_VERSION, 25)
+        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(TYPED_RENDERER_VERSION, 27)
     def test_vote_majority_and_dictionary(self):
         r = vote_engine_texts({
             "surya": "శ్రీ యజుర్వేదీయ స్మృతిః ప్రయోగ చంద్రికా\nసంపన్నగర్ గుంటూరు-4",
@@ -67,7 +67,7 @@ class WeightedSuryaV28Tests(unittest.TestCase):
         self.assertEqual(ENGINE_WEIGHTS,
                          {"surya": 3.0, "vision": 2.0,
                           "tesseract": 0.5})
-        self.assertEqual(VOTING_VERSION, 11)
+        self.assertEqual(VOTING_VERSION, 12)
     def test_tesseract_never_overrides_surya(self):
         base = "శ్రీ యజుర్వేదీయ స్మార్తాపర ప్రయోగ చంద్రికా గ్రంథము"
         # Tesseract alone, even with a dictionary word, loses.
@@ -154,7 +154,7 @@ class WeightedSuryaV28Tests(unittest.TestCase):
                        "weighted vote page"):
             self.assertIn(marker, pipe)
         web = (root / "src/telugu_book/web.py").read_text()
-        self.assertIn('renderer_version") or 0) < 25', web)
+        self.assertIn('renderer_version") or 0) < 27', web)
 
 
 if __name__ == "__main__":

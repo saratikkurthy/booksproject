@@ -34,8 +34,8 @@ GOOD = ["స్మార్తాపర", "గ్రంథకర్తృణా"
 
 class JoinedRepairsV20(unittest.TestCase):
     def test_versions(self):
-        self.assertEqual(TYPED_RENDERER_VERSION, 25)
-        self.assertEqual(VOTING_VERSION, 11)
+        self.assertEqual(TYPED_RENDERER_VERSION, 27)
+        self.assertEqual(VOTING_VERSION, 12)
     def test_split_and_joined_forms_repaired(self):
         for sample in (SPLIT, JOINED):
             out = repair_telugu_ocr(sample)

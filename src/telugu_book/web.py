@@ -1159,7 +1159,17 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         # handler auto-selects a body sample and records the
         # reason).  It must never silently mean pages 1-5 here:
         # that kept sampling cover/front matter (Sandhya).
-    if options["sample"] and options["output_name"] == "telugu-book":
+    if (existing is None and options["sample"]
+            and options["output_name"] == "telugu-book"):
+        # Creation only (.47): output_name is immutable for an
+        # existing job (IMMUTABLE_JOB_OPTIONS, shown read-only in
+        # Resume settings) because the checkpoint dir and every
+        # download name derive from it.  Renaming on a Sample
+        # Resume of a full-book job (Chandrika: telugu-book ->
+        # telugu-book-sample) orphaned its .checkpoint-telugu-book
+        # checkpoints, and the rename never reverted, so the
+        # following full Resume ran in the sample checkpoint dir
+        # and wrote the full book under a "-sample" name.
         options["output_name"] = "telugu-book-sample"
     if options["force_ocr"] and not options["ocr"]:
         raise ValueError(
@@ -1689,6 +1699,9 @@ class JobManager:
     @staticmethod
     def _typed_is_stale(job: dict) -> bool:
         """True when an on-disk fresh typed PDF predates renderer
+        v27 (.44 exact page count: per-page fit, dense-page-only shrink, running-title strip, density; v26 (.43 completeness guard restores missing lines on
+        fragment body pages + script-title running header for
+        filename-slug job titles, render-only checkpoint reuse;
         v25 (.42 never blank readable chart/table pages, best OCR kept, marker only truly garbage, unclear logged, Resume reuses checkpoints/re-OCRs only unreadable pages; v24 (.41 short-page dedupe/split-word joins/heading line, v23 (.40 whole-page duplicate-version dedupe, v22 (.39 cover front lines not truncated, v21 (.38 visual-split/double-colon repairs, v20 (.37 joined-variant OCR repairs on all printed text, .36 OCR word repairs, .35 contents number-driven split, .34 contents/front lines, .33 converting menu, .32 front/contents cleanup, .31 handwritten, .30 dictionary/2nd-pass, weighted Surya voting, contents/front Surya-only,
         no unclear marker when readable lines exist).  Hide until
         Resume regenerates; voting jobs re-OCR sample pages via
@@ -1698,7 +1711,7 @@ class JobManager:
             return False
         stats = (job.get("report") or {}).get("typed_pdf_build") or {}
         try:
-            return int(stats.get("renderer_version") or 0) < 25
+            return int(stats.get("renderer_version") or 0) < 27
         except (TypeError, ValueError):
             return True
 
@@ -8849,10 +8862,10 @@ window.selectJob=async id=>{selected=id;const known=(jobs||[]).find(j=>j.id===id
 renderJob(d.job);renderLog(d.events);renderChat(d.chat);loadVerses();loadImages();loadAudio();loadNotes();connectEvents(id);loadJobs()};
 function isScannedJob(j){return !!j&&(j.options||{}).conversion_mode==='telugu-text'}
 function sizeCompareText(j){const fs=j.file_sizes||{};const primary=fs.searchable_scan_pdf_bytes;if(!fs.input_pdf_bytes||primary==null)return '';const pct=fs.size_reduction_percent;if(pct==null)return `Searchable PDF (original scanned look) ${fmtSize(primary)} — sample/partial pages, so no % against the full scanned PDF`;const change=pct>0?`${pct}% smaller`:pct<0?`${Math.abs(pct)}% larger`:'same size';const base=fs.is_partial&&fs.comparison_input_bytes?`Scanned share for ${fs.processed_pages}/${fs.total_pages} pages ~${fmtSize(fs.comparison_input_bytes)}`:`Scanned PDF ${fmtSize(fs.input_pdf_bytes)}`;return `${base} → Searchable PDF (original scanned look) ${fmtSize(primary)} (${change})`}
-window.resumeScannedJob=async id=>{selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating the searchable PDF; finished OCR is reused');await selectJob(id);showView('scanned')};
-window.resumeTypedPdf=async id=>{selected=id;const job=jobs.find(x=>x.id===id);const cur=((job&&job.options&&job.options.scanned_outputs)||'searchable,txt');const list=Array.isArray(cur)?cur:String(cur).split(',');if(!list.includes('typed_pdf'))list.push('typed_pdf');const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options:{scanned_outputs:list}})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating fresh typed PDF (renderer v25); checkpoints reused, only unreadable pages re-OCR');await selectJob(id);showView('scanned')};
+window.resumeScannedJob=async id=>{const options=(id===selected)?collectOptions('more'):{};if(options.pages&&!confirm(`Resume with Pages ${options.pages}${options.sample?' (Sample mode ON)':''}? Cancel = check Pages/Sample in Resume settings first.`))return;selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating the searchable PDF; finished OCR is reused');moreModelJob=null;await selectJob(id);showView('scanned')};
+window.resumeTypedPdf=async id=>{const job=jobs.find(x=>x.id===id);const cur=((job&&job.options&&job.options.scanned_outputs)||'searchable,txt');const list=Array.isArray(cur)?cur:String(cur).split(',');if(!list.includes('typed_pdf'))list.push('typed_pdf');const options=(id===selected)?collectOptions('more'):{};options.scanned_outputs=list;if(options.pages&&!confirm(`Resume fresh typed PDF with Pages ${options.pages}${options.sample?' (Sample mode ON)':''}? Cancel = check Pages/Sample in Resume settings first.`))return;selected=id;const r=await fetch(`/api/jobs/${id}/resume`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({options})});let d={};try{d=await r.json()}catch(e){}if(!r.ok){alert(d.error||'Resume failed');return}toast('Resumed — regenerating fresh typed PDF (renderer v27); checkpoints reused except voting-fingerprint re-OCR');moreModelJob=null;await selectJob(id);showView('scanned')};
 function scannedDownloadHtml(j){const searchable=(j.downloads||[]).find(d=>/-searchable-scan\.pdf$/i.test(d.name));const typed=(j.downloads||[]).find(d=>/-fresh-typed\.pdf$/i.test(d.name));const others=(j.downloads||[]).filter(d=>d!==searchable&&d!==typed);const running=['running','queued','downloading'].includes(j.status);
-const typedHtml=typed?`<a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(typed.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download fresh typed PDF<br><small>Clean typed pages — original layout + preserved images · no scanned dots/lines · same pages · clickable index · ${esc(typed.name)}</small></span><span class="dlsize">${fmtSize(typed.size)}</span></a>`:(running?'':`<div class="download-error"><b>${(j.file_sizes||{}).typed_stale?'Old fresh typed PDF hidden — renderer v25 never blanks a readable page: chart/table body pages keep their best OCR text, [OCR unclear] only on truly garbage/empty pages, and still removes duplicate OCR versions, joins split Telugu words and keeps cover/front/contents clean. Resume regenerates it reusing checkpoints (only pages whose stored OCR is unreadable are re-OCRd).':'Fresh typed PDF not generated yet.'}</b> Resume this job to create the clean typed PDF; finished checkpoints are reused except OCR whose voting fingerprint changed.<br><button type="button" onclick="resumeTypedPdf('${j.id}')">Resume to generate fresh typed PDF</button></div>`);
+const typedHtml=typed?`<a class="primary-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(typed.name)}"><span class="dlicon" aria-hidden="true">↓</span><span>Download fresh typed PDF<br><small>Clean typed pages — original layout + preserved images · no scanned dots/lines · same pages · clickable index · ${esc(typed.name)}</small></span><span class="dlsize">${fmtSize(typed.size)}</span></a>`:(running?'':`<div class="download-error"><b>${(j.file_sizes||{}).typed_stale?'Old fresh typed PDF hidden — renderer v27 restores missing lines on fragment pages (rendered much less than checkpoint OCR), uses the script title in the running header when the job title is a filename slug, never blanks a readable page: chart/table body pages keep their best OCR text, [OCR unclear] only on truly garbage/empty pages, and still removes duplicate OCR versions, joins split Telugu words and keeps cover/front/contents clean. Resume regenerates it reusing checkpoints (only pages whose stored OCR is unreadable are re-OCRd).':'Fresh typed PDF not generated yet.'}</b> Resume this job to create the clean typed PDF; finished checkpoints are reused except OCR whose voting fingerprint changed.<br><button type="button" onclick="resumeTypedPdf('${j.id}')">Resume to generate fresh typed PDF</button></div>`);
 const searchableHtml=searchable?`<div><a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(searchable.name)}">↓ Download searchable PDF (original scanned look, smaller) (${fmtSize(searchable.size)})</a>${sizeCompareText(j)?`<br><small class="muted">${esc(sizeCompareText(j))} — this one keeps the scan image look; text is selectable/copyable</small>`:''}</div>`:((j.file_sizes||{}).searchable_stale&&!running?`<div class="download-error"><b>Old searchable PDF hidden.</b> It was built before the smaller same-look fix. <button type="button" onclick="resumeScannedJob('${j.id}')">Resume to regenerate searchable PDF</button></div>`:'');
 const othersHtml=others.length?'<div>'+others.map(d=>`<a class="small-download" href="/api/jobs/${j.id}/download/${encodeURIComponent(d.name)}">↓ ${esc(d.label)} (${fmtSize(d.size)})</a>`).join(' · ')+'</div>':'';
 if(running&&!typed&&!searchable)return `<div class="scanned-download"><span class="muted">Converting… the fresh typed PDF will appear here when ready.</span>${othersHtml}</div>`;

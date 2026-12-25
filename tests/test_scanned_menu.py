@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedMenuTests(unittest.TestCase):
     def test_build_marker_bumped(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_separate_sidebar_and_mobile_menu(self):

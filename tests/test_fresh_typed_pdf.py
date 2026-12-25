@@ -12,7 +12,7 @@ from telugu_book.telugu_text import (
 @unittest.skipIf(fitz is None,"PyMuPDF unavailable")
 class FreshTypedPdfTests(unittest.TestCase):
     def test_build_and_defaults(self):
-        self.assertEqual(APP_BUILD,"2026-12-20.42-never-blank-readable")
+        self.assertEqual(APP_BUILD,"2026-12-25.47-sample-output-name")
         self.assertIn("typed_pdf",DEFAULT_SCANNED_OUTPUTS)
         self.assertIn("typed_pdf",normalize_scanned_outputs("searchable,typed_pdf"))
     def make_source(self,tmp):
@@ -433,7 +433,7 @@ class BenchmarkCoverV6Tests(unittest.TestCase):
         self.assertEqual(clean_book_title("శ్రీ_యజుర్వేదీయ_స్తార్తాను_అపర_ప్రయోగ_చంద్రిక_Enhanced_1"),
                          "శ్రీ యజుర్వేదీయ స్మార్తాపర ప్రయోగ చంద్రిక")
         self.assertIn("ప్రాయశ్చిత్త", repair_telugu_ocr("మృతస్మ పురుషస ప్రాయశ్లైత్తవిథిః"))
-        self.assertEqual(TYPED_RENDERER_VERSION, 25)
+        self.assertEqual(TYPED_RENDERER_VERSION, 27)
     def test_correction_default_and_sample_approved_ui(self):
         from telugu_book.web import INDEX_HTML
         # .19: vision on, text correction off by default.
@@ -444,7 +444,7 @@ class BenchmarkCoverV6Tests(unittest.TestCase):
 
 class ShapedTypedV8Tests(unittest.TestCase):
     def test_renderer_v8_docx_shaping(self):
-        self.assertEqual(TYPED_RENDERER_VERSION, 25)
+        self.assertEqual(TYPED_RENDERER_VERSION, 27)
     def test_strip_dedupe_and_surya_note(self):
         from telugu_book.vision_ocr import (
             _dedupe_strip, surya_available, SURYA_DOWNLOAD_NOTE)

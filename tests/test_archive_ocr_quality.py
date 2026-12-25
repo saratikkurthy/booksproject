@@ -11,7 +11,7 @@ from telugu_book.web import _options_from
 
 class ArchiveOcrQualityTests(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
     def test_om_only_in_mantra_context(self):
         self.assertIn("ॐ पृथ्वि", normalize_om_misreads("३% पृथ्वि त्वया धृता लोका॥"))
         self.assertIn("3% छूट", normalize_om_misreads("मूल्य पर 3% छूट है"))
