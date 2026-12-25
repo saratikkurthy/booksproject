@@ -29,7 +29,7 @@ import re
 # 3 (.29): expanded ritual dictionary, contents heading split,
 # second constrained pass on low-confidence words.  In the
 # scanned-OCR fingerprint, so Resume re-OCRs .28 sample pages.
-VOTING_VERSION = 11  # .41 short-page dedupe + split-word joins
+VOTING_VERSION = 12  # .44 body token alignment/insertion/penalty
 ENGINE_WEIGHTS = {"surya": 3.0, "vision": 2.0, "tesseract": 0.5}
 # .31 handwritten: Vision reads handwriting best, Surya cross-checks,
 # Tesseract (printed-text OCR) is tie-break only.  Mixed: equal top.
@@ -59,7 +59,7 @@ def detect_page_language(text, selected="auto"):
     if not counts[best]:
         return "auto"
     return "hindi/sanskrit (Devanagari)" if best == "devanagari" else best
-DICTIONARY_BONUS = 1.0
+DICTIONARY_BONUS = 1.25
 CONSTRAINED_CORRECTION_MODEL = "gemma4:31b"
 
 # Expected printed words (benchmark/front-matter/contents vocabulary).
@@ -166,6 +166,12 @@ WORD_REPAIRS = {
 }
 
 PHRASE_REPAIRS = {
+    "అ స్మై": "అస్మై", "ప్రా -తి": "ప్రా.తి",
+    "ప్రా -తి.": "ప్రా.తి.", "ప్రా .తి": "ప్రా.తి",
+    "అన్నైబ్రా హ్మణాయ": "అస్మై బ్రాహ్మణాయ",
+    "అస్మైబ్రా హ్మణాయ": "అస్మై బ్రాహ్మణాయ",
+    "తుభ్యమహం సంప్రదదేనమమ": "తుభ్యమహం సంప్రదదే నమమ",
+    "సంప్రదదేనమమ": "సంప్రదదే నమమ",
     "స్మార్తా పర": "స్మార్తాపర", "స్నార్తా ల": "స్మార్తాపర",
     "స్వార్థా పరవ్రియోగ": "స్మార్తాపర ప్రయోగ",
     "దుష్ట తిధి": "దుష్టతిధి", "షణ్ణి మిత్త": "షణ్ణిమిత్త",
@@ -772,6 +778,132 @@ def page_ocr_mode(engine_texts: dict[str, str],
     return "weighted"
 
 
+def _malformed_penalty(token: str) -> float:
+    """Penalty for OCR-shaped tokens (.44): replacement/Latin junk
+    inside script text, dependent sign at token start, virama +
+    vowel sign, doubled signs, hyphen fragments.  A clean Vision
+    token can then beat a malformed Surya token; clean tokens are
+    never penalised, so Surya-vs-Vision clean disagreement still
+    follows engine weights."""
+    core = _strip_token(token or "")
+    if not core:
+        return 0.5
+    penalty = 0.0
+    if re.search(r"[\ufffd£_\[\]{}|\\]", core):
+        penalty += 1.5
+    if re.search(r"[\u0c00-\u0c7f\u0900-\u097f]", core) \
+            and re.search(r"[A-Za-z]", core):
+        penalty += 1.2  # e.g. standalone x in Telugu mantra text
+    if core[:1] in _DEPENDENT_START:
+        penalty += 1.0
+    if re.search(r"్[ాిీుూృెేైొోౌ]", core):
+        penalty += 1.0
+    if re.search(r"([ాిీుూృెేైొోౌంః])\1", core):
+        penalty += 0.8
+    if core.endswith("-") and len(core) <= 4:
+        penalty += 0.8  # ప్రా- fragment
+    if core.lower() == "x":
+        penalty += 1.2  # junk placeholder in mantra OCR
+    if core in ("క్లో", "శ్లీ", "త్రీ"):
+        penalty += 0.8  # known శ్లో/శ్రీ misreadings
+    return penalty
+
+
+def _aligned_token_vote(cands, weights, bonus):
+    """Vote aligned tokens when token counts differ (.44).
+
+    Old code picked the whole line, so Surya (weight 3) won every
+    line where Vision split/joined one word, typing all its other
+    word errors.  Align each candidate's tokens to the base
+    candidate's tokens (difflib on normalised tokens), vote per
+    base position with weights + dictionary bonus - malformed
+    penalty, and insert a non-base token only when two engines
+    agree on it or it is a dictionary word (a dropped word
+    restored, never a lone-engine invention)."""
+    W = weights
+    base_name, base_text = cands[0]
+    base_tokens = _tokens(base_text)
+    if not base_tokens:
+        return None
+    # aligned[engine][base_pos] = token; insertions[pos] = [(engine, tok)]
+    aligned = {base_name: {i: t for i, t in enumerate(base_tokens)}}
+    insertions = {}
+    for name, text in cands[1:]:
+        toks = _tokens(text)
+        sm = difflib.SequenceMatcher(
+            None, [_norm(t) for t in base_tokens],
+            [_norm(t) for t in toks], autojunk=False)
+        mapping = {}
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag in ("equal", "replace"):
+                for k in range(min(i2 - i1, j2 - j1)):
+                    mapping[i1 + k] = toks[j1 + k]
+                # Extra candidate tokens in a replace block are
+                # possible dropped words after base position i2-1.
+                for extra in toks[j1 + min(i2 - i1, j2 - j1):j2]:
+                    insertions.setdefault(i2, []).append((name, extra))
+            elif tag == "insert":
+                for extra in toks[j1:j2]:
+                    insertions.setdefault(i1, []).append((name, extra))
+        aligned[name] = mapping
+    total_weight = sum(W.get(n, 0.5) for n, _ in cands)
+    voted, confidences, corrections = [], [], []
+    for pos in range(len(base_tokens) + 1):
+        # Insertions before base position pos.
+        ins = insertions.get(pos) or []
+        if ins and pos > 0:
+            by_norm = {}
+            for name, tok in ins:
+                by_norm.setdefault(_norm(tok), []).append((name, tok))
+            for norm, supporters in by_norm.items():
+                tok = supporters[0][1]
+                engines = {n for n, _ in supporters}
+                if (len(engines) >= 2
+                        or _strip_token(tok) in EXPECTED_WORDS) \
+                        and _malformed_penalty(tok) == 0 \
+                        and norm != _norm(voted[-1] if voted else ""):
+                    voted.append(tok)
+                    corrections.append({
+                        "from": "", "to": tok, "source": "vote-insert",
+                        "engines": sorted(engines)})
+        if pos >= len(base_tokens):
+            break
+        scores, supporters = {}, {}
+        for name, _ in cands:
+            tok = aligned.get(name, {}).get(pos)
+            if tok is None:
+                continue
+            scores[tok] = scores.get(tok, 0.0) + W.get(name, 0.5)
+            supporters.setdefault(tok, []).append(name)
+        for option in list(scores):
+            if _strip_token(option) in EXPECTED_WORDS:
+                scores[option] += bonus
+            scores[option] -= _malformed_penalty(option)
+        order = {t: i for i, t in enumerate(
+            [aligned.get(n, {}).get(pos) for n, _ in cands])}
+        winner = max(scores, key=lambda opt: (
+            scores[opt],
+            max(W.get(n, 0.5) for n in supporters[opt]),
+            -order.get(opt, 9)))
+        confidences.append(min(1.0, max(0.0, scores[winner])
+                               / max(total_weight, 0.5)))
+        if winner != base_tokens[pos]:
+            corrections.append({
+                "from": base_tokens[pos], "to": winner,
+                "source": "vote", "votes": round(scores[winner], 2),
+                "engines": supporters[winner]})
+        # Junk base token (x) aligned onto the previous real word
+        # must not duplicate it.
+        if voted and _malformed_penalty(base_tokens[pos]) > 0 \
+                and difflib.SequenceMatcher(
+                    None, _norm(winner), _norm(voted[-1])).ratio() >= 0.75:
+            continue
+        voted.append(winner)
+    confidence = (sum(confidences) / len(confidences)
+                  if confidences else 0.0)
+    return " ".join(voted), confidence, corrections
+
+
 def _vote_line(candidates: list[tuple[str, str]], weights=None,
                dictionary_bonus=None) -> tuple[str, float, list[dict]]:
     """Weighted token vote across engine readings of one line.
@@ -812,6 +944,8 @@ def _vote_line(candidates: list[tuple[str, str]], weights=None,
             for option in scores:
                 if _strip_token(option) in EXPECTED_WORDS:
                     scores[option] += bonus
+                if bonus:  # printed only; handwriting untouched
+                    scores[option] -= _malformed_penalty(option)
             # Tie-break: strongest supporting engine, then the
             # earliest (highest-priority) candidate's option.
             order = {tokens[pos]: i for i, tokens in
@@ -836,6 +970,11 @@ def _vote_line(candidates: list[tuple[str, str]], weights=None,
         confidence = (sum(confidences) / len(confidences)
                       if confidences else 0.0)
         return " ".join(voted), confidence, corrections
+    # Handwritten (bonus 0): whole-line vote preserves
+    # [unclear: ...] markers exactly; no alignment/penalty.
+    aligned = _aligned_token_vote(cands, W, bonus) if bonus else None
+    if aligned is not None:
+        return aligned
     # Different token counts (e.g. Tesseract splitting
     # ప్రాయశ్చిత్త into ప్రా యశ్చిత్త): pick the whole candidate
     # line by agreeing-engine weight + dictionary score; never
@@ -884,6 +1023,58 @@ def _contents_text(text: str) -> str:
     if len(entries) >= 3:
         return "\n".join(heading + entries)
     return (text or "").strip()
+
+
+def _insert_missing_lines(base_lines, voted_lines, other_lines):
+    """Insert readable lines the base engine dropped (.44).
+
+    Body vote used Surya's lines only, so a line Surya missed
+    (dense small print) never entered the book however clearly
+    Vision read it -- one cause of half-density body pages.
+    Vision lines with no base counterpart are inserted in
+    reading order when they carry real script and are not a
+    fuzzy duplicate of a neighbouring voted line.  Printed only
+    (caller enforces); Tesseract-only lines are never inserted.
+    Returns (lines, inserted_count)."""
+    base_norm = [_norm(l) for l in base_lines]
+    other_norm = [_norm(l) for l in other_lines]
+    sm = difflib.SequenceMatcher(None, base_norm, other_norm,
+                                 autojunk=False)
+    inserts = {}  # voted index -> [lines]
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            extra = other_lines[j1:j2]
+            at = i1
+        elif tag == "replace" and (j2 - j1) > (i2 - i1):
+            extra = other_lines[j1 + (i2 - i1):j2]
+            at = i2
+        else:
+            continue
+        for line in extra:
+            line = line.strip()
+            if _script_letters(line) < 8:
+                continue
+            if _malformed_penalty(line.split()[0]) > 1.0:
+                continue
+            norm = _norm(line)
+            neighbours = voted_lines[max(0, at - 2):at + 2]
+            if any(difflib.SequenceMatcher(
+                    None, norm, _norm(n)).ratio() >= 0.82
+                   for n in neighbours if n.strip()):
+                continue
+            inserts.setdefault(at, []).append(line)
+    if not inserts:
+        return voted_lines, 0
+    out, count = [], 0
+    for i, line in enumerate(voted_lines):
+        for extra in inserts.get(i, []):
+            out.append(extra)
+            count += 1
+        out.append(line)
+    for extra in inserts.get(len(voted_lines), []):
+        out.append(extra)
+        count += 1
+    return out, count
 
 
 def vote_engine_texts(engine_texts: dict[str, str],
@@ -990,6 +1181,16 @@ def vote_engine_texts(engine_texts: dict[str, str],
         confidences.append(confidence)
         for c in line_corrections:
             corrections.append({**c, "page": page_no, "line": i + 1})
+    inserted_lines = 0
+    if not hw and base_name == "surya" and "vision" in engines:
+        out_lines, inserted_lines = _insert_missing_lines(
+            base_lines, out_lines,
+            engines["vision"].splitlines())
+        if inserted_lines:
+            corrections.append({
+                "from": "", "to": f"{inserted_lines} line(s)",
+                "source": "vote-insert-line", "page": page_no,
+                "engines": ["vision"]})
     text = "\n".join(out_lines).strip()
     # Handwriting: no printed-book dictionary repairs (would invent
     # words); uncertain words stay [unclear: ...] from Vision.
@@ -1009,25 +1210,47 @@ def vote_engine_texts(engine_texts: dict[str, str],
         "weights": dict(weights),
         "dictionary": round(dictionary_score(text), 3),
         "expected_hits": expected_word_hits(text),
+        "inserted_lines": inserted_lines,
         "unclear_count": unclear_count(text),
         "detected_language": detect_page_language(text, language),
         "source_kind": source_kind,
     }
 
 
+_CONFUSABLE_RE = re.compile(
+    r"(క్లో|శ్లీ|^త్రీ$|యశిత్ర|సాధ్గు|విష్ట(?!ర)|దతదాన|"
+    r"ఉత్ర్యా|శుక్తు|కరిప్య|పావక్షయ|ప్రా-)")
+
+
 def low_confidence_words(text: str) -> list[dict]:
-    """Tokens likely OCR errors: not expected, junk chars, or
-    known-error shapes.  Used to target the second pass."""
-    out = []
+    """Tokens likely OCR errors, worst first (.44).
+
+    Old list was every token of length >= 5, so the second pass
+    targeted arbitrary long words and missed the actual errors.
+    Malformed shapes and known confusables (శ్లో read as క్లో,
+    శ్రీ as త్రీ, దశ as దత, విష్ణు as విష్ట) come first."""
+    scored = []
     for li, line in enumerate((text or "").splitlines(), 1):
         for tok in _tokens(line):
             core = _strip_token(tok)
             if not core or core.isdigit() or core in EXPECTED_WORDS:
                 continue
-            if (re.search(r"[\ufffd£_\[\]]", core)
-                    or len(core) >= 5
-                    or core in WORD_REPAIRS):
-                out.append({"line": li, "word": core})
+            score = _malformed_penalty(core)
+            if _CONFUSABLE_RE.search(core):
+                score += 2.0
+            if core in WORD_REPAIRS:
+                score += 1.5
+            if re.search(r"[\ufffd£_\[\]]", core):
+                score += 1.5
+            if score > 0:
+                scored.append((-score, li, core))
+    scored.sort()
+    seen, out = set(), []
+    for _score, li, core in scored:
+        if (li, core) in seen:
+            continue
+        seen.add((li, core))
+        out.append({"line": li, "word": core})
     return out
 
 
@@ -1050,6 +1273,12 @@ def constrained_correction_prompt(text: str, page_no=None,
         "keep names, numbers and page numbers unchanged unless the "
         "printed word is certain.\n"
         "- Never add words, never delete words, never change meaning.\n"
+        "- A split word may be joined: 'from' may be 2-3 tokens "
+        "(e.g. 'ప్రా యశిత్ర') with 'to' the single printed word.\n"
+        "- Common Telugu-lipi Sanskrit misreadings: శ్రీ as త్రీ, "
+        "శ్లో as క్లో/శ్లీ, విష్ణు as విష్ట, దశ as దత, శుక్ర as శుక్తు, "
+        "ఉత్క్రాంతి as ఉత్ర్యాంతి, సాద్గుణ్య as సాధ్గుణ్య, "
+        "అస్మై as అస్టై/అన్నై, కరిష్యే as కరిప్యే.\n"
         "- If unsure, omit the correction. Empty list [] is valid.\n\n"
         + numbered)
     return system, prompt
@@ -1085,10 +1314,13 @@ def validate_constrained_edits(text: str, edits, expected_only=False,
             reason = "source token not on line"
         elif re.search(r"\d", src) or re.search(r"\d", dst):
             reason = "numbers are never corrected"
-        elif len(_tokens(dst)) != 1 or len(_tokens(src)) != 1:
+        elif len(_tokens(dst)) > 2 or len(_tokens(src)) > 3:
             reason = "not a single-token edit"
-        elif difflib.SequenceMatcher(None, src, dst).ratio() < 0.45 \
-                and dst not in EXPECTED_WORDS:
+        elif len(_tokens(src)) > 1 and confidence < 0.8:
+            reason = "split-word join needs higher confidence"
+        elif difflib.SequenceMatcher(
+                None, src.replace(" ", ""), dst.replace(" ", "")
+                ).ratio() < 0.45 and dst not in EXPECTED_WORDS:
             reason = "edit too large / not a known word"
         elif abs(len(dst) - len(src)) > max(4, len(src)):
             reason = "length change too large"
@@ -1182,6 +1414,30 @@ def benchmark_word_score(texts: dict[int, str]) -> dict:
     }
 
 WORD_REPAIRS.update({
+    # .44 body misreadings (generic ritual Sanskrit in Telugu lipi)
+    "దతదానాని": "దశదానాని", "దతదాన": "దశదాన",
+    "దతదానాః": "దశదానాః", "ఉత్తాన్నిసంక్షికాం": "ఉత్క్రాంతిసంజ్ఞికాం",
+    "ఉత్తాన్ని": "ఉత్క్రాంతి", "ఉత్ర్యాన్తి": "ఉత్క్రాంతి",
+    "ఉత్ర్యాంతి": "ఉత్క్రాంతి", "ఉత్ర్యాన్తిసంజ్ఞికామ్": "ఉత్క్రాంతిసంజ్ఞికామ్",
+    "ఉత్ర్యాంతిసంజ్ఞికాం": "ఉత్క్రాంతిసంజ్ఞికాం",
+    "త్రీ": "శ్రీ", "శ్లీ": "శ్లో", "క్లో": "శ్లో",
+    "మహావిష్ట": "మహావిష్ణు", "మహావిష్టస్వరూపాయ": "మహావిష్ణుస్వరూపాయ",
+    "విష్టస్వరూపాయ": "విష్ణుస్వరూపాయ", "విష్ట": "విష్ణు",
+    "సాధ్గుణ్యార్థం": "సాద్గుణ్యార్థం", "సాధ్గుణ్యం": "సాద్గుణ్యం",
+    "సాధ్గుణ్య": "సాద్గుణ్య", "దానసాధ్గుణ్యార్థం": "దానసాద్గుణ్యార్థం",
+    "శుక్తు": "శుక్రు", "శుక్తుడు": "శుక్రుడు",
+    "శుక్తునకు": "శుక్రునకు", "శుక్తునితో": "శుక్రునితో",
+    "కరిప్యే": "కరిష్యే", "అస్టై": "అస్మై", "అన్నై": "అస్మై",
+    "ప్రయచ్చమే": "ప్రయచ్ఛమే", "యధాతక్తి": "యథాశక్తి",
+    "గుదానిచ": "గుడానిచ", "రౌవ్యం": "రౌప్యం",
+    "అమీవోగస్థాః": "అమీవోగంధాః", "సుగస్థాః": "సుగంధాః",
+    "సన్వ్యక్షతాః": "సన్త్వక్షతాః", "సకలాలాధనై": "సకలారాధనై",
+    "స్వ్యర్చనమస్తు": "స్వర్చనమస్తు", "తయ్యాదానం": "శయ్యాదానం",
+    "దానీదానం": "దాసీదానం", "వగ్రదానం": "వస్త్రదానం",
+    "పావక్షయార్థం": "పాపక్షయార్థం", "పాషక్షయార్థం": "పాపక్షయార్థం",
+    "ప్రాణోత్ర్యమణ": "ప్రాణోత్క్రమణ",
+    "ప్రాణోత్రముణ": "ప్రాణోత్క్రమణ", "సిధ్యర్థం": "సిద్ధ్యర్థం",
+    "నిధ్యర్థం": "సిద్ధ్యర్థం", "కాంశ్యపాత్ర": "కాంస్యపాత్ర",
     "థ్‌శ్రీ": "శ్రీ", "'ఈ/": "", "_": "", "శ్రీయజర్చేలీయ": "శ్రీ యజుర్వేదీయ",
     "సాల.": "స్మార్తాపర", "ఏర": "", "పురాణా౨_.": "పురాణాది",
     "సమోక్షాదక్ష": "సమీక్షాదక్ష", "శతా.": "శతాధిక", "నేకస్మార్త": "నేకస్మార్త",
@@ -1212,5 +1468,21 @@ WORD_REPAIRS.update({
     "ప్రేతహస్తసంమూర్ణనమే": "ప్రేతహస్తసంమార్జనమ్",
     "ద్విపాత్రిపాన్న": "ద్విపాత్రిహాన్న", "పాయశిత్ర": "ప్రాయశ్చిత్త",
     "ప్రేతస్యోపరి": "ప్రేతస్యోపరి", "స్రువాదిపాత్రనిక్షేపణమే": "స్రువాదిపాత్రక్షేపణమ్",
+})
+EXPECTED_WORDS.update({
+    # .44 generic ritual/Sanskrit body vocabulary
+    "శ్లో", "గోవింద", "గోవిందగోవింద", "ప్రేతస్య", "ప్రేతాయాః",
+    "మాతుః", "పితుః", "దశదానాని", "దశదానం", "గోదానం", "భూదానం",
+    "హిరణ్యదానం", "తిలదానం", "ఆజ్యదానం", "ధాన్యదానం", "వస్త్రదానం",
+    "అస్మై", "బ్రాహ్మణాయ", "తుభ్యమహం", "సంప్రదదే", "నమమ",
+    "సదక్షిణా", "సదక్షిణాతాంబూలం", "తాంబూలం", "విష్ణు", "మహావిష్ణు",
+    "మహావిష్ణుస్వరూపాయ", "విష్ణుస్వరూపాయ", "ప్రేత్యర్థం", "కరిష్యే",
+    "సాద్గుణ్యార్థం", "సాద్గుణ్యం", "ఉత్క్రాంతి", "ఉత్క్రాంతిసంజ్ఞికాం",
+    "శుక్రుడు", "శుక్రునకు", "శుక్రచంద్రులకు", "పాపక్షయార్థం",
+    "సకలపాపక్షయార్థం", "జన్మప్రభృతి", "మరణకాలపర్యంతం",
+    "సుఖేన", "ప్రాణోత్క్రమణ", "ప్రాణోత్క్రమణసిద్ధ్యర్థం", "యథాశక్తి",
+    "ప్రయచ్ఛమే", "శాంతిం", "అక్షతాః", "సుగంధాః", "యథాభాగతః",
+    "సంకల్పం", "సంకల్పః", "ఆచమనం", "ప్రాణాయామం", "అభివాదయే",
+    "గోత్రః", "నామధేయోహం", "ప్రతిగ్రహీత్రే", "దాస్యమానమిమాం",
 })
 EXPECTED_WORDS.update({"ప్రాయశ్చిత్తమ్","ప్రాయశ్చిత్తవిధిః","శతాధికనేకస్మార్త","ద్విపాత్రిహాన్నక్షత్ర","స్రువాదిపాత్రక్షేపణమ్"})

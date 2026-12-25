@@ -328,7 +328,11 @@ def dedupe_whole_page_versions(text: str) -> tuple[str, int]:
         return "\n".join(x for x in out if x)
     first, second = half(0, k), half(k, len(tokens))
     g_first, g_second = _garbage_count(first), _garbage_count(second)
-    if max(g_first, g_second) < 4 and cont < 0.62:
+    # .44: repetitive mantra/chart halves share vocabulary
+    # (containment ~0.7) and were halved; a true clean+clean
+    # duplicate is near-identical (>0.85).
+    if max(g_first, g_second) < 4 and cont < (
+            0.62 if total < 400 else 0.85):
         return text, 0  # no garbage signature, not clearly duplicated
     keep, drop = ((second, first)
                   if _version_quality(second) >= _version_quality(first)

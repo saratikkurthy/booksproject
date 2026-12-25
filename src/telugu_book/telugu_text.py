@@ -476,6 +476,24 @@ def build_searchable_overlay(input_pdf: Path,
 # layout and every image; v1/v2 kept scan positions so literally
 # that they still looked scanned.
 
+# v27 (.44): exact page count + running-title strip + density.
+# Chandrika full book rendered 482pp for 481 source, body at
+# half density, title repeated in body on ~100 pages: one
+# overflowing page shrank EVERY page globally (scale .58) and
+# the mismatch was silently accepted; header-drop needed OCR
+# boxes, so text-fallback pages kept the printed running title
+# merged into the first paragraph/heading.  Per-page fit in
+# typed_docx, fuzzy running-title strip here.  Voting v12
+# re-OCRs voting jobs on Resume (body OCR improvement).
+# v26 (.43): completeness guard -- a body page rendering much
+# less than its checkpoint OCR (fragment pages where some lines
+# survived but chart/table lines were garbage-gated or suppressed
+# inside a table crop) gets its missing best-OCR lines restored
+# in order, deduped against rendered lines; front matter strict,
+# handwritten untouched; running header uses the script title
+# from cover/front matter when the job title is a filename slug.
+# Render-only: Resume reuses checkpoints, no re-OCR, voting
+# fingerprint unchanged.  Stale <26 hidden.
 # v25 (.42): never blank a readable page -- chart/table body
 # pages keep best OCR, marker only truly garbage/empty; log
 # unclear count/pages.  Resume reuses checkpoints (render fix),
@@ -495,7 +513,7 @@ def build_searchable_overlay(input_pdf: Path,
 # Force rebuild whenever page text splits into >=6 numbered
 # entries, and split again in typed_docx as a last defence.
 # Stale <19 hidden.
-TYPED_RENDERER_VERSION = 25
+TYPED_RENDERER_VERSION = 27
 
 _COVER_PUBLICATION_RE = re.compile(
     r"(సర్వస్వామ్య|సంకలితమ్|copyright|all rights|ఫోన్|phone|"
@@ -719,6 +737,180 @@ def _block_has_readable(block: dict) -> bool:
     return bool(_readable_chunks(text_b))
 
 
+def _completeness_count(text: str) -> int:
+    """Script letters + digits: chart cells/numbers are content."""
+    return _script_letters(text) + len(
+        re.findall(r"\d", text or ""))
+
+
+def _norm_for_dedupe(text: str) -> str:
+    return "".join(
+        ch.lower() for ch in (text or "")
+        if ch.isalnum()
+        or "\u0c00" <= ch <= "\u0c7f"
+        or "\u0900" <= ch <= "\u097f")
+
+
+def _block_text(block: dict) -> str:
+    return block.get("text") or "\n".join(block.get("lines") or [])
+
+
+# Completeness guard thresholds (renderer v26, .43).  A body page
+# whose rendered script+digit count is under ~55% of its deduped
+# checkpoint OCR, with a real absolute shortfall, is a fragment
+# page (Jathaka pp.15/44/65/92... rendered 2-4 lines, rest blank,
+# while normal body pages are 900-1700 chars).  The absolute
+# floors keep genuinely short pages (chapter ends, captions)
+# untouched: their checkpoint is short too, so the ratio holds.
+# .44: Sarat -- every page only few content.  Audit vs the Muse
+# benchmark: median body chars/page was 96% of benchmark (text
+# mostly present, rendered tiny/merged), but worst pages were
+# 8-48% (truly truncated) and the old 55% guard let pages missing
+# up to 45% of checkpoint text pass.  Restore below 85%.
+_COMPLETENESS_RATIO = 0.85
+_COMPLETENESS_MIN_CHECKPOINT = 120
+_COMPLETENESS_MIN_MISSING = 40
+
+
+def _completeness_restore(blocks, checkpoint_text, page_no,
+                          is_contents=False,
+                          source_kind="printed",
+                          page_height=842.0,
+                          exclude_texts=()):
+    """Restore missing best-OCR lines on a fragment body page.
+
+    Returns (blocks, restored_line_count, rendered_count,
+    checkpoint_count).  Render-only (.43): the checkpoint text is
+    the already-stored OCR (deduped here so a duplicate-version
+    page cannot restore its garbage twin); no re-OCR, no voting
+    fingerprint change.  Front matter (pages 1-4, contents) keeps
+    strict behaviour -- Chandrika cover/contents must not regain
+    gated junk -- and handwritten/mixed is untouched.  Restored
+    lines keep checkpoint order, junk-glyph tokens are stripped
+    by _best_ocr_chunks (numbers/chart cells kept), and any line
+    already rendered (exact, substring of a merged paragraph, or
+    near-identical token set) is skipped so nothing doubles.
+    """
+    rendered_text = "\n".join(
+        _block_text(b) for b in blocks
+        if b.get("kind") != "unreadable"
+        and "OCR unclear" not in _block_text(b))
+    rendered_count = _completeness_count(rendered_text)
+    if source_kind in ("handwritten", "mixed") \
+            or is_contents or int(page_no or 0) <= 4:
+        return blocks, 0, rendered_count, rendered_count
+    checkpoint = checkpoint_text or ""
+    try:
+        # Whole-page duplicate-version dedupe only (.40 garbage
+        # twin + cleaner twin): full line dedupe fuzzy-removes
+        # legitimately similar chart lines (one per lagna), which
+        # is exactly the content this guard must restore.
+        from .vision_ocr import dedupe_whole_page_versions
+        _deduped, _removed = dedupe_whole_page_versions(
+            checkpoint)
+        # .44: repetitive mantra/chart pages look like duplicate
+        # versions to the deduper and were halved.  Only accept
+        # the collapse when the dropped half carried garbage
+        # glyphs (true .40 duplicate) or little was removed.
+        if _removed and _completeness_count(_deduped) \
+                < 0.75 * _completeness_count(checkpoint) \
+                and not re.search(
+                    r"[\ue000-\uf8ff\ufffd\u0370-\u04ff]",
+                    checkpoint):
+            pass  # keep full checkpoint, no truncation
+        else:
+            checkpoint = _deduped
+    except Exception:
+        pass
+    checkpoint_count = _completeness_count(checkpoint)
+    if checkpoint_count < _COMPLETENESS_MIN_CHECKPOINT \
+            or rendered_count >= checkpoint_count \
+            * _COMPLETENESS_RATIO \
+            or checkpoint_count - rendered_count \
+            < _COMPLETENESS_MIN_MISSING:
+        return blocks, 0, rendered_count, checkpoint_count
+    if _is_truly_garbage(checkpoint):
+        return blocks, 0, rendered_count, checkpoint_count
+    rendered_norm = _norm_for_dedupe(rendered_text)
+    rendered_tokens = {
+        _norm_for_dedupe(tok)
+        for tok in rendered_text.split() if _norm_for_dedupe(tok)}
+    excluded_norms = {
+        _norm_for_dedupe(t) for t in exclude_texts if t}
+    excluded_norms.discard("")
+    checkpoint_norm = _norm_for_dedupe(checkpoint)
+    # Existing blocks keep their relative order; each restored
+    # line is inserted before the first existing block that sits
+    # after it in the checkpoint (reading order preserved).
+    def _position(text, start=0):
+        norm = _norm_for_dedupe(text)
+        for probe in (norm[:60], norm[:30]):
+            if len(probe) >= 8:
+                found = checkpoint_norm.find(probe, start)
+                if found >= 0:
+                    return found
+        return None
+
+    existing_positions = []
+    for block in blocks:
+        pos = _position(_block_text(block))
+        if pos is None and block.get("bbox"):
+            frac = (block["bbox"].get("y") or 0) \
+                / max(1.0, page_height)
+            pos = int(frac * max(1, len(checkpoint_norm)))
+        existing_positions.append(pos)
+    restored = []  # (checkpoint_pos, block)
+    search_from = 0
+    for chunk in _best_ocr_chunks(checkpoint):
+        piece = chunk.strip()
+        if _completeness_count(piece) < 3:
+            continue
+        norm = _norm_for_dedupe(piece)
+        if not norm or norm in excluded_norms \
+                or norm == str(page_no):
+            continue
+        if norm in rendered_norm:
+            continue  # already typed (maybe inside a paragraph)
+        tokens = [_norm_for_dedupe(t) for t in piece.split()
+                  if _norm_for_dedupe(t)]
+        if len(tokens) >= 4 and sum(
+                t in rendered_tokens for t in tokens) \
+                >= 0.97 * len(tokens):
+            continue  # split/merged variant of rendered text
+        pos = _position(piece, search_from)
+        if pos is None:
+            pos = _position(piece) or len(checkpoint_norm)
+        else:
+            search_from = pos + max(1, len(norm) // 2)
+        frac = pos / max(1, len(checkpoint_norm))
+        restored.append((pos, {
+            "kind": "verse" if len(piece) <= 90
+                    else "paragraph",
+            "text": piece, "level": 1, "col": 0, "size": 12,
+            "bbox": {"x": 48.0,
+                     "y": round(frac * page_height, 1),
+                     "w": 499.0, "h": 18.0,
+                     "first_x": 48.0, "line_h": 18.0}}))
+        # Mark restored text rendered so the same line cannot
+        # restore twice; token set stays original-only so a
+        # later similar chart line (next lagna) is not skipped
+        # for sharing vocabulary with a restored line.
+        rendered_norm += norm
+    if not restored:
+        return blocks, 0, rendered_count, checkpoint_count
+    out = list(blocks)
+    positions = list(existing_positions)
+    for pos, block in restored:
+        insert_at = len(out)
+        for i, existing_pos in enumerate(positions):
+            if existing_pos is not None and existing_pos > pos:
+                insert_at = i
+                break
+        out.insert(insert_at, block)
+        positions.insert(insert_at, pos)
+    return out, len(restored), rendered_count, checkpoint_count
+
+
 def clean_book_title(title):
     t=repair_telugu_ocr((title or "").replace("_"," "))
     t=re.sub(r"\b(Enhanced|enhanced|scan|scanned|copy|final|typed|text|pdf)\b\s*\d*"," ",t,flags=re.I)
@@ -726,6 +918,275 @@ def clean_book_title(title):
     t=t.replace("స్మార్తాపర అపర","స్మార్తాపర")
     t=re.sub(r"\s{2,}"," ",t).strip(" -—")
     return t
+# Generic front-matter headings that are never the book title.
+_FRONT_HEADINGS = {
+    "అంకితము", "పీఠిక", "విషయసూచిక", "విషయ సూచిక", "ముందుమాట",
+    "ప్రస్తావన", "ఉపోద్ఘాతం", "రచయిత", "గ్రంథకర్త", "ప్రచురణ",
+    "contents", "index", "preface", "dedication", "introduction",
+    "सूची", "विषयसूची", "भूमिका", "समर्पण",
+}
+_TITLE_LABEL_RE = re.compile(
+    r"(రచయిత|గ్రంథకర్త|ప్రచురణ|ముద్రణ|ఫోన్|వెల|ప్రతులు|"
+    r"సర్వస్వామ్య|copyright|publisher|printer|price|phone)",
+    re.I)
+
+
+def _is_filename_slug(title: str) -> bool:
+    """True for a filename-derived job title, not a real title.
+
+    'Jathaka-Narayaneeyamu-Telugu' / 'my_book_scan' are slugs;
+    'Well-Being in India' (spaces) and any script title are real
+    user-supplied titles and must never be rewritten (.43).
+    """
+    t = (title or "").strip()
+    if not t or " " in t or "\t" in t:
+        return False
+    if _TELUGU_RE.search(t) or re.search(r"[\u0900-\u097f]", t):
+        return False
+    if "-" not in t and "_" not in t:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", t):
+        return False
+    segments = [s for s in re.split(r"[-_]+", t) if s]
+    return len(segments) >= 2 and any(
+        any(ch.isalpha() for ch in s) for s in segments)
+
+
+def _detect_script_title(front_pages) -> str:
+    """Book title in its own script from cover/front matter.
+
+    ``front_pages`` is [{page_no, text}] (or plain texts) for
+    pages 1-4 only -- a body heading must never become the
+    running header.  Early, short, few-word script lines win;
+    invocation, dedication/preface/contents headings, author and
+    publication labels, and prose lines are excluded.
+    """
+    best, best_score = "", None
+    for entry in front_pages or []:
+        if isinstance(entry, dict):
+            page_no = int(entry.get("page_no") or 0)
+            text = entry.get("text") or ""
+        else:
+            page_no, text = 1, str(entry or "")
+        if page_no < 1 or page_no > 4:
+            continue
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        for position, line in enumerate(lines[:15]):
+            line = line.strip(" -–—|·•*#")
+            script = len(re.findall(
+                r"[\u0c00-\u0c7f\u0900-\u097f]", line))
+            words = line.split()
+            if script < 4 or len(line) > 60 or len(words) > 6:
+                continue
+            if line.lower() in _FRONT_HEADINGS \
+                    or _TITLE_LABEL_RE.search(line) \
+                    or _COVER_PUBLICATION_RE.search(line):
+                continue
+            if line.endswith((".", ",", ";")) and len(words) > 3:
+                continue  # prose, not a title
+            if re.search(r"\d{4}|\d+\s*[-/]\s*\d+", line):
+                continue  # date / phone / price line
+            score = 100 - (page_no - 1) * 18 - position * 4
+            score += 12 if len(words) <= 3 else 6
+            if 8 <= len(line) <= 45:
+                score += 8
+            if best_score is None or score > best_score:
+                best, best_score = line, score
+    return best
+
+
+def running_header_title(title, front_pages=(),
+                         source_kind="printed") -> str:
+    """Fresh-typed running-header / metadata title (.43).
+
+    A filename-slug job title ('Jathaka-Narayaneeyamu-Telugu')
+    showed in English on every page while the cover title was
+    జాతకనారాయణీయము.  When the job title is a slug and a script
+    title is detected from cover/front matter, the header uses
+    the script title; with no script title it at least
+    de-slugifies (hyphens/underscores to spaces).  Real titles --
+    script titles (Chandrika) or spaced Latin titles -- and
+    handwritten/mixed jobs keep the existing cleaned title.
+    """
+    cleaned = repair_telugu_ocr(
+        clean_book_title(title), source_kind)
+    if source_kind in ("handwritten", "mixed") \
+            or not _is_filename_slug(title):
+        return cleaned
+    script_title = _detect_script_title(front_pages)
+    if script_title:
+        return repair_telugu_ocr(
+            clean_book_title(script_title), source_kind)
+    return re.sub(r"\s{2,}", " ",
+                  re.sub(r"[-_]+", " ", cleaned)).strip(" -—")
+
+
+
+# --- Running-title strip (renderer v27, .44) ---------------------
+# The printed running head (book title) is OCR'd into the body on
+# text-fallback pages, which have no OCR boxes, so the bbox-based
+# header drop never fired: Chandrika p.51 began "శ్రీ యజుర్వేదీయ
+# స్మార్తా పర ౬ పర ప్రయోగ చంద్రికా యథాభాగతః ..." under a
+# benchmark header already showing the title, and ~100 body pages
+# carried a garbled title variant as first line/heading.  Strip a
+# fuzzy title prefix from the first blocks of body pages only;
+# front matter, contents and handwritten/mixed are untouched, and
+# a title mentioned mid-sentence is never removed.
+
+def _title_tokens(text):
+    return [t for t in re.split(r"[^\w\u0c00-\u0c7f\u0900-\u097f]+",
+                                (text or "").lower()) if t]
+
+
+def _token_fuzzy(a, b):
+    import difflib
+    if a == b:
+        return True
+    if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.55
+
+
+def _strip_title_prefix(text, title):
+    """Remove a (possibly garbled, possibly doubled) running-title
+    prefix from ``text``; return (new_text, stripped_bool)."""
+    title_toks = _title_tokens(title)
+    if not title_toks or not (text or "").strip():
+        return text, False
+    stripped_any = False
+    for _ in range(3):  # p.37 carried the title twice in a row
+        toks = (text or "").split()
+        # Optional leading printed page number before the title.
+        start = 1 if toks and re.fullmatch(
+            r"[\d౦-౯०-९]{1,4}[.)]?", toks[0]) and len(toks) > 3 \
+            else 0
+        cand = [_title_tokens(t)[0] if _title_tokens(t) else ""
+                for t in toks]
+        if len(title_toks) == 1:
+            # Single-word title: only an exact standalone first
+            # token/line is a running head, never a sentence start
+            # that merely begins with the book's name.
+            if start == 0 and cand and cand[0] == title_toks[0] \
+                    and (len(toks) == 1 or "\n" in text.split(
+                        toks[0], 1)[-1][:2]):
+                text = " ".join(toks[1:]).strip(" -–—|")
+                stripped_any = True
+                continue
+            break
+        # Match the concatenated title against a token prefix:
+        # OCR splits/merges title words freely (స్మార్తా పర ౬ పర
+        # for స్మార్తాపర, సెడ్డా ౬వర), so per-token matching
+        # fails; concatenated fuzzy ratio does not.
+        import difflib
+        title_norm = "".join(title_toks)
+        best_k, best_ratio = None, 0.0
+        for k in range(start + 3, min(len(toks),
+                                      start + len(title_toks) + 5) + 1):
+            cand_norm = "".join(cand[start:k])
+            if not (0.78 * len(title_norm) <= len(cand_norm)
+                    <= 1.28 * len(title_norm)):
+                continue
+            ratio = difflib.SequenceMatcher(
+                None, cand_norm, title_norm).ratio()
+            if ratio > best_ratio + 0.03:
+                best_k, best_ratio = k, ratio
+        if best_k is None or best_ratio < 0.78:
+            break
+        last = best_k - 1
+        text = " ".join(toks[last + 1:]).strip(" -–—|")
+        stripped_any = True
+        if not text:
+            break
+    return text, stripped_any
+
+
+def strip_running_title_blocks(prepared, header_title,
+                               clean_title="",
+                               source_kind="printed"):
+    """Strip repeated running title from body-page first blocks.
+
+    Also strips a first line repeated verbatim on many body pages
+    (running head even when the title is unknown).  Returns the
+    number of pages stripped.  Printed only; pages 1-4 and
+    contents pages keep their title lines."""
+    if source_kind in ("handwritten", "mixed"):
+        return 0
+    titles = [t for t in (header_title, clean_title) if t]
+    body = [pg for pg in prepared
+            if int(pg.get("page_no") or 0) > 4
+            and not pg.get("is_contents")]
+    # Repeated first-line detection (generic running head).
+    from collections import Counter
+    first_norms = Counter()
+    for pg in body:
+        blocks = pg.get("blocks") or []
+        if blocks:
+            first = _block_text(blocks[0]).splitlines()
+            if first:
+                norm = _norm_for_dedupe(first[0])
+                if len(norm) >= 8:
+                    first_norms[norm] += 1
+    repeat_threshold = max(5, int(len(body) * 0.08))
+    repeated = {n for n, c in first_norms.items()
+                if c >= repeat_threshold}
+    stripped_pages = 0
+    for pg in body:
+        blocks = pg.get("blocks") or []
+        changed = False
+        # Only the first two blocks can carry the running head.
+        for block in list(blocks[:2]):
+            if block.get("kind") in ("contents", "unreadable"):
+                continue
+            lines = block.get("lines")
+            if lines:
+                new_lines, any_stripped = [], False
+                for li, line in enumerate(lines):
+                    if li == 0:
+                        for title in titles:
+                            line, did = _strip_title_prefix(
+                                line, title)
+                            any_stripped = any_stripped or did
+                            if did:
+                                break
+                        if not any_stripped and _norm_for_dedupe(
+                                line) in repeated:
+                            line, any_stripped = "", True
+                    if line.strip():
+                        new_lines.append(line)
+                if any_stripped:
+                    changed = True
+                    if new_lines:
+                        block["lines"] = new_lines
+                        block["text"] = "\n".join(new_lines)
+                    else:
+                        block["lines"] = []
+                        block["text"] = ""
+                continue
+            text_b = block.get("text") or ""
+            if not text_b.strip():
+                continue
+            first_line, _, rest = text_b.partition("\n")
+            new_first, did = first_line, False
+            for title in titles:
+                new_first, did = _strip_title_prefix(
+                    first_line, title)
+                if did:
+                    break
+            if not did and _norm_for_dedupe(first_line) in repeated \
+                    and len(_title_tokens(first_line)) <= 8:
+                new_first, did = "", True
+            if did:
+                changed = True
+                block["text"] = "\n".join(
+                    x for x in (new_first, rest) if x.strip())
+        if changed:
+            pg["blocks"] = [b for b in blocks
+                            if _block_text(b).strip()
+                            or b.get("kind") == "unreadable"]
+            stripped_pages += 1
+    return stripped_pages
+
+
 def _roman(n):
     vals=[(1000,"m"),(900,"cm"),(500,"d"),(400,"cd"),(100,"c"),(90,"xc"),(50,"l"),(40,"xl"),(10,"x"),(9,"ix"),(5,"v"),(4,"iv"),(1,"i")]
     s=""
@@ -1630,9 +2091,18 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                     "confidence": line.get("confidence")})
         # Edited text that no longer matches OCR boxes: typeset the
         # edited text itself (structure from blank lines/headings).
+        _box_letters = _completeness_count(
+            " ".join(l["text"] for l in clean_lines))
+        _text_letters = _completeness_count(text)
+        # .44: OCR boxes covering only part of the checkpoint
+        # text (unique-word overlap can still pass) truncated
+        # pages to the boxed lines.  Typeset the full checkpoint
+        # text whenever boxes cover <80% of it -- no truncation.
         use_text = bool(text.strip()) and (
             not clean_lines
-            or not _lines_match_text(clean_lines, text))
+            or not _lines_match_text(clean_lines, text)
+            or (_text_letters >= 200
+                and _box_letters < 0.8 * _text_letters))
         if use_text and clean_lines:
             fallback_pages += 1
         elif use_text:
@@ -1963,6 +2433,19 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     # vanished.  All cover OCR text is suppressed unconditionally.
     clean_title = repair_telugu_ocr(
         clean_book_title(title), source_kind)
+    # .43 running header/metadata title: a filename slug becomes
+    # the script title detected from cover/front matter (or is
+    # de-slugified).  Kept separate from clean_title so this
+    # cannot trigger the benchmark-cover replacement below on a
+    # book whose cover already typesets from its own OCR lines.
+    header_title = running_header_title(
+        title,
+        [{"page_no": p["page_no"], "text": p["text"]}
+         for p in prepared if p["page_no"] <= 4],
+        source_kind=source_kind)
+    if log and header_title != clean_title:
+        log(f"Running header title: {header_title} "
+            f"(job title {title!r} is a filename slug)")
     cover_idx = -1
     _cover_large_image = bool(prepared) and any(
         r.get("kind") == "image"
@@ -2052,6 +2535,11 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
         if log:
             log("Cover: benchmark typeset (title from filename/"
                 "page 2, image centered); cover OCR junk suppressed")
+    # v27: strip printed running title from body first blocks
+    # (text-fallback pages have no bbox for the drop below).
+    running_title_stripped = strip_running_title_blocks(
+        prepared, header_title, clean_title,
+        source_kind=source_kind)
     # Drop OCR header lines duplicated by the benchmark header.
     for page in prepared[1:]:
         page["blocks"] = [
@@ -2075,6 +2563,9 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     unclear_markers = 0
     unclear_pages = []
     best_ocr_kept_pages = []
+    completeness_restored_pages = []
+    completeness_restored_lines = 0
+    completeness_details = []
     for page in prepared:
         new_blocks = []
         for block in page["blocks"]:
@@ -2124,6 +2615,30 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
                     {"kind": "verse" if len(c) <= 90 else "paragraph",
                      "text": c, "level": 1, "col": 0, "size": 12}
                     for c in fallback]
+        # v26 completeness guard (.43): .42's fallback only fired
+        # when NO readable block survived, so fragment pages --
+        # some lines kept, chart/table lines garbage-gated or
+        # suppressed inside a table crop -- stayed truncated with
+        # the rest of the page blank.  Restore the missing
+        # best-OCR lines from the checkpoint (render-only, no
+        # re-OCR); front matter/contents strict, handwritten
+        # untouched (enforced inside _completeness_restore).
+        new_blocks, _restored, _rendered_n, _checkpoint_n = \
+            _completeness_restore(
+                new_blocks, page.get("text") or "",
+                page["page_no"],
+                is_contents=page["is_contents"],
+                source_kind=source_kind,
+                page_height=page["height"],
+                exclude_texts=(header_title, clean_title, title))
+        if _restored:
+            completeness_restored_pages.append(page["page_no"])
+            completeness_restored_lines += _restored
+            completeness_details.append({
+                "page_no": page["page_no"],
+                "rendered_letters": _rendered_n,
+                "checkpoint_letters": _checkpoint_n,
+                "restored_lines": _restored})
         if any(_block_has_readable(b) for b in new_blocks):
             new_blocks = [
                 b for b in new_blocks
@@ -2153,6 +2668,63 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             + f"; best OCR kept on {len(best_ocr_kept_pages)} "
               f"readable chart/table page(s) "
               f"{best_ocr_kept_pages[:40]}")
+        log(f"Completeness restored: "
+            f"{len(completeness_restored_pages)} fragment "
+            f"page(s) {completeness_restored_pages[:40]}"
+            + (f" (+{len(completeness_restored_pages) - 40} more)"
+               if len(completeness_restored_pages) > 40 else "")
+            + f"; {completeness_restored_lines} missing line(s) "
+              "restored from checkpoint OCR "
+              "(page: rendered/checkpoint letters, +lines) "
+            + ", ".join(
+                f"{d['page_no']}: {d['rendered_letters']}/"
+                f"{d['checkpoint_letters']}, "
+                f"+{d['restored_lines']}"
+                for d in completeness_details[:40]))
+    # v27 final sweep: completeness-restored lines must not
+    # reintroduce the running title.
+    running_title_stripped += strip_running_title_blocks(
+        prepared, header_title, clean_title,
+        source_kind=source_kind)
+    if log and running_title_stripped:
+        log(f"Running title stripped from body on "
+            f"{running_title_stripped} page(s) "
+            f"(benchmark header already shows it)")
+    # .44 completeness audit: rendered vs checkpoint chars/page.
+    _audit = []
+    for page in prepared:
+        if page["page_no"] <= 4 or page["is_contents"]:
+            continue
+        _chk = _completeness_count(page.get("text") or "")
+        _ren = _completeness_count("\n".join(
+            _block_text(b) for b in page["blocks"]
+            if b.get("kind") != "unreadable"))
+        if _chk >= 120:
+            _audit.append({"page_no": page["page_no"],
+                           "checkpoint_letters": _chk,
+                           "rendered_letters": _ren,
+                           "ratio": round(_ren / _chk, 3)})
+    _ratios = sorted(a["ratio"] for a in _audit)
+    _below = [a for a in _audit if a["ratio"] < 0.85]
+    completeness_audit = {
+        "pages_audited": len(_audit),
+        "median_ratio": (_ratios[len(_ratios) // 2]
+                         if _ratios else None),
+        "pages_below_85pct": [a["page_no"] for a in _below],
+        "worst": sorted(_audit, key=lambda a: a["ratio"])[:20],
+    }
+    if log and _audit:
+        log(f"Completeness audit: median rendered/checkpoint "
+            f"{completeness_audit['median_ratio']:.0%} over "
+            f"{len(_audit)} body page(s); {len(_below)} page(s) "
+            f"below 85% {[a['page_no'] for a in _below[:30]]}"
+            + (f" (+{len(_below) - 30} more)"
+               if len(_below) > 30 else "")
+            + "; worst "
+            + ", ".join(
+                f"{a['page_no']}: {a['rendered_letters']}/"
+                f"{a['checkpoint_letters']} ({a['ratio']:.0%})"
+                for a in completeness_audit["worst"][:10]))
     # --- Layout v8: DOCX-first benchmark typeset -----------------
     # v1-v7 drew text with PyMuPDF insert_text, which does NO
     # OpenType shaping: every Telugu conjunct broke apart and the
@@ -2165,11 +2737,20 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
     rendered = render_typed_pdf(
         prepared, output_path, clean_title, chapters, printed,
         index_of_page_no, contents_idx, cover_idx, log=log,
-        source_kind=source_kind)
+        source_kind=source_kind, header_title=header_title)
     stats = {"bytes": rendered["bytes"],
              "pages": rendered["pages"],
              "renderer_version": TYPED_RENDERER_VERSION,
-             "layout": "benchmark-a4-serif-docx-v25",
+             "layout": "benchmark-a4-serif-docx-v27",
+             "header_title": header_title,
+             "running_title_stripped_pages":
+                 running_title_stripped,
+             "completeness_restored_pages":
+                 completeness_restored_pages,
+             "completeness_restored_lines":
+                 completeness_restored_lines,
+             "completeness_details": completeness_details,
+             "completeness_audit": completeness_audit,
              "shaping": "libreoffice-docx",
              "garbage_blocks_marked": garbage_blocks,
              "readable_lines_kept": readable_lines_kept,
@@ -2186,6 +2767,8 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
              "body_size": 14.0,
              "page_body_sizes": rendered["page_body_sizes"],
              "fit_scale": rendered["fit_scale"],
+             "dense_shrink_scale":
+                 rendered.get("dense_shrink_scale", 1.0),
              "two_column_pages": sum(1 for p in prepared
                                      if p["two_columns"]),
              "index_entries": rendered["index_entries"],
@@ -2202,6 +2785,8 @@ def build_typed_pdf(input_pdf: Path, pages: list[dict],
             f"{garbage_blocks} garbage block(s) cleaned to "
             f"{readable_lines_kept} readable line(s), "
             f"{unclear_markers} unclear marker(s), "
+            f"{len(completeness_restored_pages)} completeness-"
+            f"restored fragment page(s), "
             f"{dedupe_removed} duplicate line(s) removed at render, "
             f"{total_images} image/diagram region(s) + "
             f"{total_tables} table region(s) preserved on "

@@ -21,7 +21,7 @@ DEDICATION = (
 
 class ShortPageDedupeV24(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
 
     def test_short_dedication_keeps_clean_only(self):
         out, removed = dedupe_whole_page_versions(DEDICATION)
@@ -79,7 +79,9 @@ class ShortPageDedupeV24(unittest.TestCase):
                     "report": {"typed_pdf_build":
                                {"renderer_version": v}}}
         self.assertTrue(JobManager._typed_is_stale(job(24)))
-        self.assertFalse(JobManager._typed_is_stale(job(25)))
+        self.assertTrue(JobManager._typed_is_stale(job(25)))
+        self.assertTrue(JobManager._typed_is_stale(job(26)))
+        self.assertFalse(JobManager._typed_is_stale(job(27)))
 
 
 if __name__ == "__main__":

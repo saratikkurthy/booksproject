@@ -35,7 +35,7 @@ CLEAN = (
 
 class WholePageDedupeV23(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
+        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
 
     def test_garbage_then_clean_keeps_clean_only(self):
         out, removed = dedupe_whole_page_versions(
@@ -108,7 +108,9 @@ class WholePageDedupeV23(unittest.TestCase):
                     "report": {"typed_pdf_build":
                                {"renderer_version": v}}}
         self.assertTrue(JobManager._typed_is_stale(job(23)))
-        self.assertFalse(JobManager._typed_is_stale(job(25)))
+        self.assertTrue(JobManager._typed_is_stale(job(25)))
+        self.assertTrue(JobManager._typed_is_stale(job(26)))
+        self.assertFalse(JobManager._typed_is_stale(job(27)))
 
 
 if __name__ == "__main__":

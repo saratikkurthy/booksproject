@@ -18,8 +18,8 @@ DUP_TEXT = """ధర్మశాస్త్ర పురాణాల ది బ
 
 class RenderDedupeTests(unittest.TestCase):
     def test_build_and_versions(self):
-        self.assertEqual(APP_BUILD, "2026-12-20.42-never-blank-readable")
-        self.assertEqual(TYPED_RENDERER_VERSION, 25)
+        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(TYPED_RENDERER_VERSION, 27)
         self.assertEqual(OCR_TEXT_VERSION, 4)
 
     def test_fuzzy_variants_subscript_latin_count(self):
@@ -48,7 +48,7 @@ class RenderDedupeTests(unittest.TestCase):
                        "Duplicate OCR lines removed from stored text"):
             self.assertIn(marker, pipe)
         web = (root/"src/telugu_book/web.py").read_text()
-        self.assertIn('renderer_version") or 0) < 25', web)
+        self.assertIn('renderer_version") or 0) < 27', web)
 
     @unittest.skipIf(fitz is None, "PyMuPDF unavailable")
     def test_render_dedupes_stored_checkpoint_text(self):

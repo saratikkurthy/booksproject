@@ -1,4 +1,4 @@
-"""Fresh typed PDF via DOCX -> LibreOffice (renderer v25).
+"""Fresh typed PDF via DOCX -> LibreOffice (renderer v27).
 
 Why not PyMuPDF insert_text (v1-v7): it places glyphs codepoint by
 codepoint with NO OpenType shaping, so every Telugu conjunct broke
@@ -15,7 +15,8 @@ clickable outline with PyMuPDF.
 
 Same page count is enforced by fit-scaling: each source page's
 blocks are sized to fit one A4 page, and if LibreOffice still
-overflows, the whole document is rebuilt at a smaller scale.
+overflows, only dense pages are rebuilt smaller (v27: never
+a global shrink, never a silently accepted extra page).
 """
 from __future__ import annotations
 
@@ -203,55 +204,109 @@ def _section_setup(section, header_kind, title, restart=None,
 def _est_lines(text, size, width=TEXT_W):
     if not text:
         return 1
-    cpl = max(8.0, width / (size * 0.58))
+    # Conservative chars/line: Telugu conjuncts are wider than
+    # Latin; underestimating lines overflowed dense pages (.44).
+    cpl = max(8.0, width / (size * 0.62))
     lines = 0
     for part in str(text).split("\n"):
         lines += max(1, -(-len(part) // int(cpl)))
     return lines
 
 
-def _page_fit(page, scale):
-    """(body_size, line_spacing) fitting this page on one A4 page."""
-    avail = A4_H - 54 - 42 - 18
-    blocks = page["blocks"]
-    images_h = 0.0
+# Usable height: A4 - top/bottom margins - header rule allowance.
+_AVAIL_H = A4_H - 54 - 42 - 24
+
+
+def _est_height(page, size, spacing, page_scale=1.0):
+    """Estimated typeset height (pt) of one prepared page."""
+    height = 0.0
     for region in page.get("images") or []:
-        w = min(TEXT_W, region.get("w") or 200)
-        h = (region.get("h") or 100) * (w / max(1.0, region.get("w") or 200))
-        images_h += min(h, 260) + 10
-    for size in [BODY_SIZE - 0.5 * i for i in range(0, 13)]:
-        size = round(size * scale, 2)
-        if size < 7.5:
-            break
-        for spacing in (1.5, 1.35, 1.2):
-            height = images_h
-            for block in blocks:
-                kind = block["kind"]
-                if kind == "contents":
-                    height += CONTENTS_SIZE * scale * 1.55
-                elif kind == "heading":
-                    height += _est_lines(block.get("text", ""), 15) \
-                        * 15 * spacing + 8
-                elif kind == "verse":
-                    # Estimate at the block's own size (cover
-                    # front lines shrink with count, .39) so a
-                    # full, untruncated cover is not over-shrunk.
-                    vsize = float(block.get("size") or size)
-                    for line in (block.get("lines")
-                                 or [block.get("text", "")]):
-                        height += _est_lines(line, vsize) \
-                            * vsize * spacing
-                    height += 4
-                else:
-                    height += _est_lines(block.get("text", ""), size) \
-                        * size * spacing + 6
-            if height <= avail:
-                return size, spacing
-    return max(7.5, 8.0 * scale), 1.15
+        w = min(TEXT_W, region.get("w") or 200) * page_scale
+        h = (region.get("h") or 100) * (
+            w / max(1.0, region.get("w") or 200))
+        height += min(h, 260 * page_scale) + 8
+    for block in page["blocks"]:
+        kind = block["kind"]
+        if kind == "contents":
+            csize = CONTENTS_SIZE * page_scale
+            height += _est_lines(block.get("text", ""), csize) \
+                * csize * 1.45 + 2
+        elif kind == "heading":
+            hsize = float(block.get("size") or 15.5) * page_scale
+            height += _est_lines(block.get("text", ""), hsize) \
+                * hsize * 1.35 + 12 * page_scale
+        elif kind == "verse":
+            # Estimate at the block's own size (cover front lines
+            # shrink with count, .39), scaled by this page's fit.
+            vsize = float(block.get("size") or size) * page_scale \
+                if block.get("size") else size
+            for line in (block.get("lines")
+                         or [block.get("text", "")]):
+                height += _est_lines(line, vsize) * vsize * spacing
+            height += 4
+        else:
+            height += _est_lines(block.get("text", ""), size) \
+                * size * spacing + 4
+    return height
+
+
+def _page_fit(page, scale=1.0):
+    """(body_size, line_spacing) fitting THIS page on one A4 page.
+
+    Renderer v27 (.44): fit is per page.  ``scale`` is an extra
+    shrink applied ONLY to dense pages (estimated height over
+    82% of the page) when LibreOffice still overflows -- the old
+    global rebuild shrank every page to 0.58 because one page
+    overflowed, halving body density book-wide, and then silently
+    accepted 482 pages for 481 source.  Sets page["_fit_scale"]
+    (applied to heading/verse/contents/image sizes) and
+    page["_est_fill"].  Normal body pages keep 14pt/1.5 (or grow
+    slightly to fill a sparse-but-substantial page)."""
+    base_height = _est_height(page, BODY_SIZE, 1.5)
+    dense = base_height > _AVAIL_H * 0.72
+    extra = scale if dense else 1.0
+    chars = sum(len(b.get("text") or "")
+                + sum(len(l) for l in b.get("lines") or [])
+                for b in page["blocks"])
+    # Grow sparse substantial body pages toward full density;
+    # genuinely short pages (dedication, chapter end) stay 14pt.
+    candidates = [(15.5, 1.6), (15.0, 1.55), (14.5, 1.5),
+                  (BODY_SIZE, 1.5)]
+    if chars < 700 or page.get("is_contents"):
+        candidates = [(BODY_SIZE, 1.5)]
+    for size, spacing in candidates:
+        if extra < 1.0:
+            break  # overflow retry: dense shrink below, no grow
+        height = _est_height(page, size, spacing)
+        if height <= _AVAIL_H * 0.72 and size > BODY_SIZE:
+            continue  # still sparse: try the larger size first
+        if height <= _AVAIL_H * (0.90 if size > BODY_SIZE else 1.0):
+            page["_fit_scale"] = 1.0
+            page["_est_fill"] = round(height / _AVAIL_H, 3)
+            return size, spacing
+    # Dense page: shrink body size/spacing, then page_scale for
+    # heading/verse/contents/image blocks, until it fits.
+    for size in [BODY_SIZE - 0.5 * i for i in range(0, 15)]:
+        for spacing in (1.5, 1.38, 1.26, 1.15, 1.08):
+            for page_scale in (1.0, 0.92, 0.84, 0.76, 0.68,
+                               0.6, 0.52, 0.45):
+                eff_size = round(size * extra, 2)
+                eff_scale = page_scale * extra
+                height = _est_height(page, eff_size, spacing,
+                                     eff_scale)
+                if height <= _AVAIL_H:
+                    page["_fit_scale"] = round(eff_scale, 3)
+                    page["_est_fill"] = round(
+                        height / _AVAIL_H, 3)
+                    return max(6.5, eff_size), spacing
+    page["_fit_scale"] = round(0.4 * extra, 3)
+    page["_est_fill"] = 1.0
+    return max(6.5, 7.0 * extra), 1.05
 
 
 def _build_docx(prepared, title, body_start, cover_idx, printed,
-                index_of_page_no, scale, docx_path):
+                index_of_page_no, scale, docx_path,
+                header_title=None):
     from docx import Document
     from docx.enum.section import WD_SECTION
     from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, \
@@ -276,7 +331,8 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
     # First section configured for page 0; later section breaks only
     # where the header kind changes (cover -> front -> body).
     first_kind = section_kind(0)
-    _section_setup(doc.sections[0], first_kind, title,
+    _section_setup(doc.sections[0], first_kind,
+                   header_title or title,
                    restart=1 if first_kind == "front" else None,
                    roman=first_kind == "front")
     contents_links = 0
@@ -294,7 +350,8 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                 elif kind == "body":
                     restart = printed.get(page["page_no"],
                                           page["page_no"])
-                _section_setup(section, kind, title, restart=restart,
+                _section_setup(section, kind, header_title or title,
+                               restart=restart,
                                roman=kind == "front")
             else:
                 p = doc.add_paragraph()
@@ -305,6 +362,7 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.line_spacing = 1.0
         size, spacing = _page_fit(page, scale)
+        fit_scale = page.get("_fit_scale", 1.0)
         page_sizes.append(size)
         # Flow items: blocks + images in original vertical order.
         items = []
@@ -326,7 +384,8 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                     _add_bookmark(p, f"pg{page['page_no']}",
                                   bookmark_id)
                     first_para_done = True
-                w = min(TEXT_W, float(item.get("w") or 200))
+                w = min(TEXT_W, float(item.get("w") or 200)) \
+                    * fit_scale
                 if idx == cover_idx:
                     w = min(190.0, max(120.0, w))
                 try:
@@ -351,7 +410,7 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                     _add_bookmark(p, f"pg{page['page_no']}",
                                   bookmark_id)
                     first_para_done = True
-                csize = round(CONTENTS_SIZE * scale, 2)
+                csize = round(CONTENTS_SIZE * fit_scale, 2)
                 if match and match.group(1).strip():
                     label = re.sub(r"[\s.…·-]*\d{1,4}\s*$", "",
                                    _ascii(text)).strip() or text
@@ -370,7 +429,7 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                     _set_run(p.add_run(text), csize)
                 continue
             if kind == "heading":
-                hsize = float(block.get("size") or 15.5) * scale
+                hsize = float(block.get("size") or 15.5) * fit_scale
                 p = _para(doc, WD_ALIGN_PARAGRAPH.CENTER,
                           space_before=6, space_after=6,
                           line_spacing=1.35, outline=1)
@@ -385,7 +444,7 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
                 continue
             if kind == "verse":
                 vsize = float(block.get("size") or size) * (
-                    scale if block.get("size") else 1)
+                    fit_scale if block.get("size") else 1)
                 for line in (block.get("lines") or [text]):
                     line = line.strip()  # no leading-space shift
                     p = _para(doc, WD_ALIGN_PARAGRAPH.CENTER,
@@ -428,8 +487,9 @@ def _build_docx(prepared, title, body_start, cover_idx, printed,
             p = _para(doc, line_spacing=1.0)
             bookmark_id += 1
             _add_bookmark(p, f"pg{page['page_no']}", bookmark_id)
+    _meta_title = header_title or title
     doc.core_properties.title = (
-        f"{title} — Fresh typed edition" if title
+        f"{_meta_title} — Fresh typed edition" if _meta_title
         else "Fresh typed edition")
     doc.save(str(docx_path))
     return contents_links, heading_entries, page_sizes
@@ -507,7 +567,8 @@ def _repair_printed_blocks(prepared, source_kind="printed"):
 
 def render_typed_pdf(prepared, output_path, title, chapters,
                      printed, index_of_page_no, contents_idx,
-                     cover_idx, log=None, source_kind="printed"):
+                     cover_idx, log=None, source_kind="printed",
+                     header_title=None):
     """DOCX -> LibreOffice -> stamped PDF. Returns render stats."""
     from .docx_book import find_libreoffice
     soffice = find_libreoffice()
@@ -525,6 +586,9 @@ def render_typed_pdf(prepared, output_path, title, chapters,
     if source_kind not in ("handwritten", "mixed"):
         from .telugu_text import repair_telugu_ocr
         title = repair_telugu_ocr(title or "", source_kind)
+        if header_title:
+            header_title = repair_telugu_ocr(
+                header_title, source_kind)
         for _ch in chapters or []:
             if _ch.get("title"):
                 _ch["title"] = repair_telugu_ocr(
@@ -537,13 +601,15 @@ def render_typed_pdf(prepared, output_path, title, chapters,
         body_start = 1
     import fitz
     last_error = ""
-    for scale in (1.0, 0.93, 0.86, 0.79, 0.72, 0.65, 0.58):
+    for scale in (1.0, 0.94, 0.88, 0.82, 0.76, 0.70, 0.64,
+                  0.58, 0.52, 0.46, 0.40):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             docx_path = tmp / "typed.docx"
             links, headings, sizes = _build_docx(
                 prepared, title, body_start, cover_idx, printed,
-                index_of_page_no, scale, docx_path)
+                index_of_page_no, scale, docx_path,
+                header_title=header_title)
             proc = subprocess.run(
                 [soffice, "--headless", "--norestore",
                  "--convert-to", "pdf", "--outdir", str(tmp),
@@ -557,12 +623,31 @@ def render_typed_pdf(prepared, output_path, title, chapters,
                     f"failed: {last_error}")
             with fitz.open(pdf_path) as doc:
                 page_count = doc.page_count
-                if page_count != len(prepared) and scale > 0.58:
+                if page_count != len(prepared):
+                    # v27: never silently accept an extra/missing
+                    # page (.44 Chandrika: 482 for 481 at global
+                    # scale 0.58).  Retry shrinking DENSE pages
+                    # only; normal pages keep full density.
+                    if page_count < len(prepared):
+                        # .46: shrinking cannot add pages.  Fail
+                        # at once instead of 11 futile full-book
+                        # LibreOffice conversions, then erroring.
+                        raise RuntimeError(
+                            "Fresh typed PDF came out with fewer "
+                            f"pages ({page_count}) than the source "
+                            f"({len(prepared)}); no mismatched PDF "
+                            "was written. Resume to retry, and "
+                            "send the Live Log if it repeats.")
+                    last_error = (
+                        f"page count {page_count} != source "
+                        f"{len(prepared)} at dense scale {scale}")
                     if log:
                         log(f"Fresh typed layout overflowed to "
                             f"{page_count} pages for "
                             f"{len(prepared)} source pages; "
-                            f"rebuilding smaller (scale {scale})")
+                            f"rebuilding dense pages smaller "
+                            f"(dense scale {scale}, normal pages "
+                            f"unchanged)")
                     continue
                 # Clickable outline: Index, chapters/headings, Pages.
                 toc = [[1, "Index",
@@ -588,8 +673,10 @@ def render_typed_pdf(prepared, output_path, title, chapters,
                                     idx + 1])
                 doc.set_toc(toc)
                 doc.set_metadata({
-                    "title": (f"{title} — Fresh typed edition"
-                              if title else "Fresh typed edition"),
+                    "title": (f"{header_title or title} — Fresh "
+                              "typed edition"
+                              if (header_title or title)
+                              else "Fresh typed edition"),
                     "keywords": "fresh typed PDF, original layout, "
                                 "preserved images, clickable index",
                     "creator": "Telugu Book (local OCR, fresh typed)",
@@ -604,6 +691,15 @@ def render_typed_pdf(prepared, output_path, title, chapters,
                     "heading_entries": len(seen),
                     "index_entries": len(toc),
                     "page_body_sizes": sizes,
-                    "fit_scale": scale,
+                    "fit_scale": min(
+                        (pg.get("_fit_scale", 1.0)
+                         for pg in prepared), default=1.0),
+                    "dense_shrink_scale": scale,
+                    "page_fit_scales": [
+                        pg.get("_fit_scale", 1.0)
+                        for pg in prepared],
                     "page_count_matches": page_count == len(prepared)}
-    raise RuntimeError(f"Fresh typed PDF failed: {last_error}")
+    raise RuntimeError(
+        "Fresh typed PDF page count could not be made to match "
+        f"the source ({last_error}); no mismatched PDF was "
+        "written. Resume to retry.")

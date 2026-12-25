@@ -24,8 +24,8 @@ CHART = "\n".join([
 class NeverBlankReadableV25(unittest.TestCase):
     def test_build(self):
         self.assertEqual(APP_BUILD,
-                         "2026-12-20.42-never-blank-readable")
-        self.assertEqual(TYPED_RENDERER_VERSION, 25)
+                         "2026-12-25.47-sample-output-name")
+        self.assertEqual(TYPED_RENDERER_VERSION, 27)
 
     def test_chart_page_is_readable_best_ocr_kept(self):
         from telugu_book.prose_text import source_text_quality
@@ -86,7 +86,9 @@ class NeverBlankReadableV25(unittest.TestCase):
                     "report": {"typed_pdf_build":
                                {"renderer_version": v}}}
         self.assertTrue(JobManager._typed_is_stale(job(24)))
-        self.assertFalse(JobManager._typed_is_stale(job(25)))
+        self.assertTrue(JobManager._typed_is_stale(job(25)))
+        self.assertTrue(JobManager._typed_is_stale(job(26)))
+        self.assertFalse(JobManager._typed_is_stale(job(27)))
 
 
 if __name__ == "__main__":
