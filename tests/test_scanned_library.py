@@ -5,7 +5,7 @@ from telugu_book.web import INDEX_HTML, JobManager
 
 class ScannedLibraryTests(unittest.TestCase):
     def test_build_and_library_ui(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
         for text in ("Already scanned books", "scannedSearch", "scannedSort",
                      "data-scan-filter=\"ready\"", "data-scan-filter=\"resume\"",
                      "scan-book-card", "aria-pressed", "Select / Open",

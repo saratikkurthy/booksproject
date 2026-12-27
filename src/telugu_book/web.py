@@ -1122,16 +1122,28 @@ def _options_from(fields: dict, existing: dict | None = None) -> dict:
         # scanned Telugu old print; text-only correction is OFF by
         # default because it corrupts bad OCR further (.18 sample).
         # Explicit fields (stored jobs / UI choices) always win.
+        # .48: "explicit" must include the stored job's options,
+        # not only this call's fields -- _config_from_options and
+        # _process renormalise with fields={} + existing=stored,
+        # so checking fields alone erased every stored choice on
+        # every run: constrained correction ON (the scanned UI
+        # default, "keep ticked with Surya + Vision voting") was
+        # silently forced OFF in the pipeline config (and then
+        # saved back as False), while Vision/Surya explicitly
+        # unticked at creation were silently forced back ON.
+        # Defaults below now apply only when neither the caller
+        # nor the stored job ever set the option.
+        _explicit = set(fields) | set(existing or {})
         _hw = options["scanned_source_kind"] in ("handwritten", "mixed")
-        if "vision_model" not in fields and (_hw or
+        if "vision_model" not in _explicit and (_hw or
                 options["scanned_ocr_language"] in (
                     "telugu", "telugu-english", "auto")):
             options["vision_model"] = "gemma4:26b"
-        if "surya_ocr" not in fields and (_hw or
+        if "surya_ocr" not in _explicit and (_hw or
                 options["scanned_ocr_language"] in (
                     "telugu", "telugu-english", "auto")) and surya_available():
             options["surya_ocr"] = True
-        if "ocr_correction" not in fields:
+        if "ocr_correction" not in _explicit:
             options["ocr_correction"] = False
         options["source_language"] = "telugu"
         options["ocr_langs"] = SCANNED_OCR_LANGUAGES[

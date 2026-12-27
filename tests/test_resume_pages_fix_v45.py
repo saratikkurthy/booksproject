@@ -15,7 +15,7 @@ from telugu_book.web import INDEX_HTML
 
 class ResumePagesFixV45(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
 
     def test_card_resume_collects_resume_settings(self):
         self.assertIn(

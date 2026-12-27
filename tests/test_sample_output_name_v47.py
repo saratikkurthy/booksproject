@@ -40,7 +40,7 @@ SAMPLE_PAGES = "1-5,51,133,184,405"
 class SampleOutputNameV47(unittest.TestCase):
     def test_build(self):
         self.assertEqual(
-            APP_BUILD, "2026-12-25.47-sample-output-name")
+            APP_BUILD, "2026-12-25.48-stored-ocr-settings")
 
     def test_sample_resume_keeps_output_name_and_pages(self):
         opts = _options_from(

@@ -14,7 +14,7 @@ CASES = {
 }
 class HandwrittenTests(unittest.TestCase):
  def test_build_and_kinds(self):
-  self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+  self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
   self.assertEqual(SCANNED_SOURCE_KINDS, ("printed","handwritten","mixed"))
   self.assertEqual(Config().scanned_source_kind, "printed")
   with self.assertRaises(ValueError):
