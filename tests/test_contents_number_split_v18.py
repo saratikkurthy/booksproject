@@ -36,7 +36,7 @@ EXACT = (
 
 class ContentsNumberSplitV18(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
 
     def test_exact_merged_sample_splits_per_number(self):

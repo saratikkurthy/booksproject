@@ -175,7 +175,7 @@ class ViewerQueryTests(unittest.TestCase):
 
 class ViewerUiAndRoleTests(unittest.TestCase):
     def test_ui_markers(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
         for marker in ('data-nav="telemetry"', 'id="view-telemetry"',
                        "Telemetry Viewer", 'id="telRange"', 'id="telBook"',
                        'id="telDailyChart"', 'id="telBooksTable"',

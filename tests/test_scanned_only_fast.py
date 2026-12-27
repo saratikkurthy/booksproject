@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedOnlyFastUiTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.47-sample-output-name")
+        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_dashboard_and_new_book_fast_card(self):
