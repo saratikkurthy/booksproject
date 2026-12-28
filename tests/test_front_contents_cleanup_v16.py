@@ -6,7 +6,7 @@ from telugu_book.telugu_text import TYPED_RENDERER_VERSION, repair_telugu_ocr
 
 class FrontContentsCleanup(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.49-windows-support")
+        self.assertEqual(APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
         self.assertEqual(VOTING_VERSION, 12)
     def test_garbage_stripped(self):

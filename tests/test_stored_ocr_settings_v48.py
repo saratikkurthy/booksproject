@@ -42,7 +42,7 @@ SAMPLE_PAGES = "1-5,51,133,184,405"
 class StoredOcrSettingsV48(unittest.TestCase):
     def test_build(self):
         self.assertEqual(
-            APP_BUILD, "2026-12-28.49-windows-support")
+            APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
 
     def test_stored_correction_vision_surya_preserved(self):
         # The _config_from_options / _process renormalisation path.

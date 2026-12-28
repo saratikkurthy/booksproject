@@ -58,7 +58,8 @@ and how each requirement is met.
 
 ## Setup: Mac or Windows (same zip)
 
-- **Windows**: step-by-step in [WINDOWS.md](WINDOWS.md) — double-click `Install-Windows.bat`, then `Start Telugu Book.bat`.
+- **Windows**: step-by-step in [WINDOWS.md](WINDOWS.md) — one command `.\run.bat` (or double-click `run.bat`; do not run `.\run.ps1` directly, Windows blocks it).
+- **OCR-only (Ollama optional)**: Windows `.\run.bat -OcrOnly`, Mac `./run.sh --ocr-only` — skips Ollama install + model downloads; Text PDF only (Tesseract/Surya) works, translation/chat need Ollama later. See WINDOWS.md / MAC.md.
 - **Mac**: step-by-step in [MAC.md](MAC.md) — double-click `Start Telugu Book.command` after one-time setup below.
 
 ## Setup on the M2 Max Mac (64 GB)

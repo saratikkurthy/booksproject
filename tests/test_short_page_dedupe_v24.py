@@ -21,7 +21,7 @@ DEDICATION = (
 
 class ShortPageDedupeV24(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.49-windows-support")
+        self.assertEqual(APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
 
     def test_short_dedication_keeps_clean_only(self):
         out, removed = dedupe_whole_page_versions(DEDICATION)

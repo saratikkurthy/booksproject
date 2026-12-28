@@ -96,7 +96,7 @@ class ResumeTrapTests(unittest.TestCase):
         self.assertIn("confirm_front_matter_sample", src)
         self.assertIn("stale 1-5 replaced", src)
         self.assertEqual(APP_BUILD,
-                         "2026-12-28.49-windows-support")
+                         "2026-12-28.52-ocr-only-no-ollama")
 
 
 if __name__ == "__main__":

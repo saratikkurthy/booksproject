@@ -18,7 +18,7 @@ DUP_TEXT = """ధర్మశాస్త్ర పురాణాల ది బ
 
 class RenderDedupeTests(unittest.TestCase):
     def test_build_and_versions(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.49-windows-support")
+        self.assertEqual(APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
         self.assertEqual(OCR_TEXT_VERSION, 4)
 

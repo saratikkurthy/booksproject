@@ -226,7 +226,7 @@ class TinyResumeRepairTests(unittest.TestCase):
             # Introduction reused, not regenerated.
             self.assertEqual(captured["kwargs"]["introduction"],
                              "పాత పరిచయం.\n\nGenerated with Telugu "
-                             "Book build 2026-12-28.49-windows-support; selected PDF pages 1-1 of 1.")
+                             "Book build 2026-12-28.52-ocr-only-no-ollama; selected PDF pages 1-1 of 1.")
             self.assertFalse(any(
                 "introduction" in prompt.lower()
                 and "Paragraph to translate:" not in prompt

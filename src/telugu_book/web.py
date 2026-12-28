@@ -6900,12 +6900,28 @@ class WebApp:
             server.server_close()
 
 
+def ocr_only_mode() -> bool:
+    """True when launched OCR-only (run.bat -OcrOnly / run.sh
+    --ocr-only / --ocr-only): Ollama was deliberately not
+    installed. Text PDF only must work fully without it."""
+    return os.environ.get("TELUGU_BOOK_OCR_ONLY", "").strip().lower() \
+        in {"1", "true", "yes", "on"}
+
+
 def health(backend: str = "ollama",
            llm_url: str = "http://127.0.0.1:11434",
            model: str = "", source_language: str = "sanskrit",
            ocr_langs: str = "", image_model: str = "",
-           conversion_mode: str = "book") -> dict:
-    """Setup status for the Web UI (the in-browser equivalent of --check)."""
+           conversion_mode: str = "book",
+           ocr_only: bool | None = None) -> dict:
+    """Setup status for the Web UI (the in-browser equivalent of --check).
+
+    Ollama/models/images are optional (.52): OCR/Text PDF only
+    (Tesseract/Surya) works without Ollama; they are needed only
+    for Telugu Book translation, chat, Vision OCR and LLM
+    correction, so their absence never turns setup red."""
+    if ocr_only is None:
+        ocr_only = ocr_only_mode()
     checks = [{"label": "Telugu Book build", "ok": True,
                "detail": APP_BUILD}]
     from .docx_book import find_libreoffice as _find_lo
@@ -6954,16 +6970,27 @@ def health(backend: str = "ollama",
         llm = LocalLLM(backend, model or default_model(), llm_url,
                        timeout=5, retries=1)
         ok, detail = llm.health()
-        checks.append({"label": label, "ok": ok, "detail": detail})
+        if not ok:
+            detail += (" — optional: OCR/Text PDF only works "
+                       "without Ollama; needed for Telugu Book "
+                       "translation, chat, Vision OCR and LLM "
+                       "correction")
+        checks.append({"label": label, "ok": ok, "optional": True,
+                       "detail": detail})
         if backend == "ollama":
             models = available_models(llm_url)
             checks.append({
-                "label": "Installed Ollama models", "ok": bool(models),
-                "detail": ", ".join(models) or "none pulled yet"})
+                "label": "Installed Ollama models",
+                "ok": bool(models), "optional": True,
+                "detail": ", ".join(models) or
+                "none pulled yet — optional for OCR/Text PDF only"})
     except Exception as exc:
-        checks.append({"label": label, "ok": False, "detail": str(exc)})
+        checks.append({"label": label, "ok": False, "optional": True,
+                       "detail": str(exc) +
+                       " — optional for OCR/Text PDF only"})
     ok, detail = image_backend_available(image_model or None)
-    checks.append({"label": "Local images", "ok": ok, "detail": detail})
+    checks.append({"label": "Local images", "ok": ok,
+                   "optional": True, "detail": detail})
     yt = youtube_setup_status()
     checks.append({
         "label": "YouTube fetch (yt-dlp)", "ok": yt["yt_dlp"],
@@ -6990,7 +7017,8 @@ def health(backend: str = "ollama",
     checks.append({"label": "Surya OCR", "ok": surya["ready"], "optional": True,
         "detail": "installed and ready (default for Telugu scanned if ticked)" if surya["ready"] else "not installed — Settings & Access → Setup status → Install Surya OCR (~1.4 GB model)"})
     return {"checks": checks, "youtube": yt, "surya_ocr": surya,
-            "telugu_ocr": tel_ocr, "build": APP_BUILD}
+            "telugu_ocr": tel_ocr, "build": APP_BUILD,
+            "ocr_only": bool(ocr_only)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -7004,7 +7032,13 @@ def main(argv: list[str] | None = None) -> int:
                              "protected; 127.0.0.1 = this Mac only)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=Path("web-data"))
+    parser.add_argument(
+        "--ocr-only", action="store_true",
+        help="OCR/Text PDF only: Ollama optional/not installed "
+             "(run.bat -OcrOnly / run.sh --ocr-only)")
     args = parser.parse_args(argv)
+    if args.ocr_only:
+        os.environ["TELUGU_BOOK_OCR_ONLY"] = "1"
     WebApp(args.data_dir).serve(args.host, args.port)
     return 0
 
@@ -8100,6 +8134,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
     <label class="check"><input id="scannedSurya" type="checkbox"> <b>Surya OCR</b> (weighted voting Surya 3 · Vision 2 · Tesseract 0.5 tie-break only; contents + front matter Surya-only — keep Vision ticked too; sample gate pages 1, 2, 5, 51) <span id="suryaSetupHint" class="muted"></span></label>
     <label class="check"><input id="scannedVision" type="checkbox" checked> <b>Vision OCR</b> (default for Telugu old print — reads the page image in horizontal strips with the model below, gemma4:26b)</label>
     <label class="check"><input id="scannedCorrection" type="checkbox" checked> <b>Constrained correction gemma4:31b</b> (validated word edits only, no invention, never on contents pages — keep ticked with Surya + Vision voting)</label>
+    <p id="scannedOcrOnlyNote" class="helptext" hidden><b>OCR-only (no Ollama models):</b> Vision OCR and Constrained correction were switched <b>off</b> automatically — they need Ollama. Conversion uses Tesseract (plus Surya if installed) and needs no model. For Vision/correction/translation later, install Ollama + models (Windows <code>.\run.bat</code>, Mac <code>./run.sh</code>) and re-tick them. Handwritten notes need Vision OCR or Surya.</p>
     <label class="check"><input id="scannedSampleGate" type="checkbox" checked> <b>OCR sample quality gate</b> — before a long run, test OCR variants on 5 sample pages, use the best, and stop if the sample is garbage</label>
     <label class="check"><input id="scannedAllowGarbage" type="checkbox"> <b>Convert anyway</b> even if the OCR sample is garbage (not recommended)</label>
     <label class="check"><input id="scannedSampleApproved" type="checkbox"> <b>Sample approved</b> — I checked pages 1–5 (cover/contents/body); allow full book</label>
@@ -8726,7 +8761,7 @@ function pickModel(models,prefs,fallbackRank){for(const p of prefs)if(models.inc
 function applyModelPreset(scope,preset){const models=installedModelNames();const help=document.getElementById(scope==='more'?'modelPresetHelpMore':'modelPresetHelpNew');
  const main=document.getElementById(scope==='more'?'moreModel':'model');const corr=document.getElementById(scope==='more'?'moreCorrectionModel':'CorrectionModel');
  if(preset==='custom'){if(help)help.textContent='Custom: choose each model below; guidance text under each selection explains speed/quality.';return}
- if(!models.length){if(help)help.textContent='No Ollama models installed yet. Install/pull a model in Settings & Access → Model manager, then choose a preset.';return}
+ if(!models.length){if(help)help.textContent='No Ollama models installed — OCR/Text PDF only still works without Ollama. For translation, install/pull a model in Settings & Access → Model manager, then choose a preset.';return}
  let mainPick='',corrPick='',note='';
  if(preset==='quality'){mainPick=pickModel(models,['gemma4:31b','qwen3:32b-q4_K_M'],3);corrPick=pickModel(models,['qwen3:32b-q4_K_M','gemma4:31b'],3);note='Quality preset: best local meanings, slowest. A 700-page book with ~4,000 verses can take days.'}
  if(preset==='balanced'){mainPick=pickModel(models,['gemma4:26b','qwen3:30b-a3b-instruct-2507-q4_K_M'],2);corrPick=pickModel(models,['qwen3:32b-q4_K_M'],3);note='Balanced preset: faster MoE translation with quality correction. Sample 12 verses and compare meanings before a full book.'}
@@ -8736,7 +8771,11 @@ function applyModelPreset(scope,preset){const models=installedModelNames();const
  updateModelGuidance()}
 document.addEventListener('change',e=>{if(e.target.matches&&e.target.matches('select[data-model-role]')){updateModelGuidance();const scope=e.target.dataset.scope;const preset=document.querySelector('select[data-model-preset="'+scope+'"]');if(preset&&scope)preset.value='custom'}
  if(e.target.matches&&e.target.matches('select[data-model-preset]'))applyModelPreset(e.target.dataset.modelPreset,e.target.value)});
-let modelDefaultsApplied=false;function populateModels(models,defaultModel){document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M';if(el.id==='scannedCorrectionModel'&&models.includes('gemma4:26b'))cur='gemma4:26b'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true;updateModelGuidance()}
+let modelDefaultsApplied=false;let ocrOnlyMode=false;let ollamaModelsAvailable=null;
+function applyOcrOnlyScannedDefaults(models){ollamaModelsAvailable=!!(models&&models.length);const note=$('scannedOcrOnlyNote');const v=$('scannedVision'),c=$('scannedCorrection');if(!v||!c)return;
+if(!ollamaModelsAvailable){for(const el of [v,c]){if(el.checked&&!el.dataset.touched){el.checked=false;el.dataset.autoOff='1'}}if(note)note.hidden=false;const w=$('scannedCorrectionModelWrap');if(w)w.hidden=true}
+else{for(const el of [v,c]){if(el.dataset.autoOff&&!el.dataset.touched){el.checked=true;delete el.dataset.autoOff}}if(note)note.hidden=true;const w=$('scannedCorrectionModelWrap');if(w)w.hidden=!(v.checked||c.checked)}}
+function populateModels(models,defaultModel){applyOcrOnlyScannedDefaults(models);document.querySelectorAll('select[data-model-role]').forEach(el=>{let cur=el.value;if(!modelDefaultsApplied&&models.length){if(el.id==='model'&&models.includes('gemma4:31b'))cur='gemma4:31b';if(el.id==='CorrectionModel'&&models.includes('qwen3:32b-q4_K_M'))cur='qwen3:32b-q4_K_M';if(el.id==='scannedCorrectionModel'&&models.includes('gemma4:26b'))cur='gemma4:26b'}if(el.id==='model'&&!models.includes(cur))cur=localStorage.getItem('teluguBookModel')||defaultModel||'';const blank=el.dataset.blank?`<option value="">${esc(el.dataset.blank)}</option>`:'';const extra=cur&&!models.includes(cur)?`<option value="${esc(cur)}">${esc(cur)}</option>`:'';el.innerHTML=blank+extra+(models.length?models.map(m=>`<option value="${esc(m)}">${esc(m)}</option>`).join(''):(cur?'':'<option value="">No Ollama models installed</option>'));el.value=cur||''});if(models.length)modelDefaultsApplied=true;updateModelGuidance()}
 async function refreshModels(scope){const o=collectOptions(scope);if(o.llm_backend!=='ollama')return;try{const r=await fetch('/api/models?llm_url='+encodeURIComponent(o.llm_url));const d=await r.json();populateModels(d.models||[],d.default_model)}catch(e){}}
 $('tabLocal').onclick=()=>setMode('local');$('tabUrl').onclick=()=>setMode('url');$('tabWebsite').onclick=()=>setMode('website');$('tabYoutube').onclick=()=>setMode('youtube');$('tabImport').onclick=()=>setMode('import');
 function setMode(m){mode=m;$('localPane').hidden=m!=='local';$('urlPane').hidden=m!=='url';$('websitePane').hidden=m!=='website';$('youtubePane').hidden=m!=='youtube';$('importPane').hidden=m!=='import';
@@ -8819,7 +8858,7 @@ window.openSuryaInstall=openSuryaInstall;
 function renderSuryaInstall(state){const btn=$('installSuryaOcr'),status=$('suryaInstallStatus'),log=$('suryaInstallLog');if(!btn||!status)return;const s=state||{status:'idle',progress:suryaReady?100:0,message:suryaReady?'Surya OCR installed and ready.':'Surya OCR is not installed yet.',log:[]};const p=Math.max(0,Math.min(100,Math.round(s.progress||0)));$('suryaInstallProgress').style.width=p+'%';$('suryaInstallPercent').textContent=p+'%';status.innerHTML=`<span class="${s.status==='succeeded'?'ok':s.status==='failed'?'bad':''}">${esc(s.message||'')}</span>${s.next_step?`<br><b>Next:</b> ${esc(s.next_step)}`:''}`;const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;btn.disabled=!!s.running||suryaReady;btn.textContent=s.running?'Installing Surya OCR…':suryaReady?'Surya OCR installed ✓':'Install Surya OCR';const tb=$('installSuryaOcrTop'),ts=$('suryaTopStatus'),tl=$('suryaTopLog');if(tb){tb.disabled=btn.disabled;tb.textContent=btn.textContent}if(ts)ts.innerHTML=status.innerHTML;const tp=$('suryaTopProgress'),tpc=$('suryaTopPercent');if(tp)tp.style.width=p+'%';if(tpc)tpc.textContent=p+'%';if(tl){tl.hidden=log.hidden;tl.textContent=log.textContent;tl.scrollTop=tl.scrollHeight}if(s.running&&!suryaInstallTimer)suryaInstallTimer=setInterval(pollSuryaInstall,1500);if(!s.running&&suryaInstallTimer){clearInterval(suryaInstallTimer);suryaInstallTimer=null}}
 async function fetchSuryaStatus(refresh){const c=new AbortController();const t=setTimeout(()=>c.abort(),5000);try{const r=await fetch('/api/setup/surya-ocr'+(refresh?'?refresh=1':''),{signal:c.signal});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||('Status check failed ('+r.status+')'));return d}finally{clearTimeout(t)}}
 function renderSuryaStatusError(e){const msg=(e&&e.name==='AbortError')?'Surya status check timed out after 5 seconds.':(e&&e.message||'Could not check Surya OCR status');console.warn('Surya OCR status:',msg);const html='<span class="bad">'+esc(msg)+'</span> <button type="button" onclick="checkSuryaStatus(true)">Retry check</button>';for(const id of ['suryaInstallStatus','suryaTopStatus']){const el=$(id);if(el)el.innerHTML=html}for(const id of ['installSuryaOcr','installSuryaOcrTop']){const b=$(id);if(b&&!suryaReady){b.disabled=false;b.textContent='Install Surya OCR'}}}
-async function checkSuryaStatus(refresh){try{const d=await fetchSuryaStatus(refresh);canInstallSurya=!!d.can_install;const so=d.surya_ocr||{};suryaReady=!!so.ready;console.info('Surya OCR status',so);const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched){sc.checked=true;const v=$('scannedVision');if(v)v.checked=true}const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed';renderSuryaInstall(d.install&&d.install.status!=='idle'?d.install:null);if(!d.install||d.install.status==='idle'){const html=suryaReady?'<span class="ok">Surya OCR installed and ready.</span>':esc(so.detail||'Surya OCR is not installed yet.');for(const id of ['suryaInstallStatus','suryaTopStatus']){const el=$(id);if(el)el.innerHTML=html}}return d}catch(e){renderSuryaStatusError(e);return null}}
+async function checkSuryaStatus(refresh){try{const d=await fetchSuryaStatus(refresh);canInstallSurya=!!d.can_install;const so=d.surya_ocr||{};suryaReady=!!so.ready;console.info('Surya OCR status',so);const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched){sc.checked=true;const v=$('scannedVision');if(v&&ollamaModelsAvailable!==false)v.checked=true}const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed';renderSuryaInstall(d.install&&d.install.status!=='idle'?d.install:null);if(!d.install||d.install.status==='idle'){const html=suryaReady?'<span class="ok">Surya OCR installed and ready.</span>':esc(so.detail||'Surya OCR is not installed yet.');for(const id of ['suryaInstallStatus','suryaTopStatus']){const el=$(id);if(el)el.innerHTML=html}}return d}catch(e){renderSuryaStatusError(e);return null}}
 window.checkSuryaStatus=checkSuryaStatus;
 async function pollSuryaInstall(){const d=await checkSuryaStatus(false);if(!d){if(suryaInstallTimer){clearInterval(suryaInstallTimer);suryaInstallTimer=null}return}if(d.install&&!d.install.running){await checkSuryaStatus(true);toast(d.install.status==='succeeded'?'Surya OCR installed and verified — run scanned sample':'Surya OCR setup needs attention — see install log');health()}}
 async function installSuryaOcr(){if(!confirm('Install Surya OCR on this Mac?\n\nDownloads llama.cpp/surya-ocr and ~1.4 GB model, then verifies. Several minutes; keep Mac awake/online and do not start a book until finished.'))return;const btn=$('installSuryaOcr');btn.disabled=true;btn.textContent='Installing Surya OCR…';try{const r=await fetch('/api/setup/surya-ocr/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(d.install)renderSuryaInstall(d.install);if(!r.ok)throw Error(d.error||'Could not start Surya OCR setup');toast('Installing Surya OCR — watch install log');if(!suryaInstallTimer)suryaInstallTimer=setInterval(pollSuryaInstall,1500)}catch(e){alert(e.message);await checkSuryaStatus(true)}}
@@ -8833,9 +8872,9 @@ renderYoutubeInstall(d.youtube_install);
 const to=d.telugu_ocr||{};canInstallTeluguOcr=!!d.can_install_telugu_ocr;teluguOcrReady=!!(to.tesseract&&to.tel);
 const th=$('teluguOcrSetupHint');if(th){th.hidden=false;th.classList.toggle('ready',teluguOcrReady);th.innerHTML=teluguOcrReady?'✓ Telugu OCR ready: tesseract + Telugu (tel) pack.':`⚠ <b>Telugu OCR is not installed yet:</b> tesseract ${to.tesseract?'✓':'✗'} · Telugu (tel) ${to.tel?'✓':'✗'}.<br>${canInstallTeluguOcr?'Install it in one click, then start/Resume the same job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install Telugu OCR. Family/editor/viewer access cannot install tools.'}${canInstallTeluguOcr?'<br><button type="button" onclick="openTeluguOcrInstall()">Open Settings to install Telugu OCR</button>':''}`}
 renderTeluguOcrInstall(d.telugu_ocr_install);
-const so=d.surya_ocr||{};canInstallSurya=!!d.can_install_surya_ocr;suryaReady=!!so.ready;const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched){sc.checked=true;const v=$('scannedVision');if(v)v.checked=true}const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed; <button type="button" onclick="openSuryaInstall()">Install Surya OCR</button>';renderSuryaInstall(d.surya_install);
-const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
-const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:'✓ Setup looks ready on this Mac.'}
+const so=d.surya_ocr||{};canInstallSurya=!!d.can_install_surya_ocr;suryaReady=!!so.ready;const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched){sc.checked=true;const v=$('scannedVision');if(v&&ollamaModelsAvailable!==false)v.checked=true}const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed; <button type="button" onclick="openSuryaInstall()">Install Surya OCR</button>';renderSuryaInstall(d.surya_install);
+ocrOnlyMode=!!d.ocr_only;const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':ocrOnlyMode?'OCR-only ready · no Ollama':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
+const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:ocrOnlyMode?'✓ OCR-only setup ready — Text PDF only works without Ollama (translation/chat need Ollama + models).':'✓ Setup looks ready on this Mac.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
@@ -8999,9 +9038,9 @@ scannedFile.onchange=()=>{const fs=[...scannedFile.files];scannedFileInfo(fs[0])
 ['dragleave','drop'].forEach(ev=>scannedDz.addEventListener(ev,e=>{e.preventDefault();scannedDz.classList.remove('dragover')}));
 scannedDz.addEventListener('drop',e=>{const files=[...e.dataTransfer.files].filter(f=>/\.pdf$/i.test(f.name)||f.type==='application/pdf');if(!files.length){alert('Please drop PDF file(s).');return}try{const dt=new DataTransfer();files.forEach(f=>dt.items.add(f));scannedFile.files=dt.files}catch(err){}scannedFileInfo(files[0]);if(files.length>1)$('scannedFileInfo').innerHTML+=` · <b>${files.length} PDFs queued in batch</b>`});
 const scannedKind=()=>document.querySelector('input[name=scannedSourceKind]:checked')?.value||'printed';
-document.querySelectorAll('input[name=scannedSourceKind]').forEach(r=>r.onchange=()=>{const k=scannedKind();if(k!=='printed'){$('scannedVision').checked=true;$('scannedSample').checked=true;$('scannedKindHelp').innerHTML='<b>'+(k==='handwritten'?'Handwritten notes':'Mixed printed + handwritten')+':</b> slower; Vision OCR gemma4:26b is primary (keep ticked), Surya cross-checks, Tesseract tie-break only. Choose language below (Telugu / English / Sanskrit / Hindi / Auto per page). Sample first 2–5 pages, check [unclear: …] count, then tick Sample approved for full. Clear handwriting works best; script preserved, no translation.'}else{$('scannedKindHelp').textContent='Printed book: Surya + Vision voting as before.'}});
+document.querySelectorAll('input[name=scannedSourceKind]').forEach(r=>r.onchange=()=>{const k=scannedKind();if(k!=='printed'){if(ollamaModelsAvailable!==false)$('scannedVision').checked=true;$('scannedSample').checked=true;$('scannedKindHelp').innerHTML='<b>'+(k==='handwritten'?'Handwritten notes':'Mixed printed + handwritten')+':</b> slower; Vision OCR gemma4:26b is primary (keep ticked), Surya cross-checks, Tesseract tie-break only. Choose language below (Telugu / English / Sanskrit / Hindi / Auto per page). Sample first 2–5 pages, check [unclear: …] count, then tick Sample approved for full. Clear handwriting works best; script preserved, no translation.'}else{$('scannedKindHelp').textContent='Printed book: Surya + Vision voting as before.'}});
 $('ocrSampleCheckBtn').onclick=async()=>{const f=$('scannedPdfFile').files[0];const box=$('ocrSampleResult');if(!f){box.textContent='Choose a scanned PDF file first, then check the OCR sample.';return}box.textContent='Checking Surya vs Vision vs Tesseract on pages 1, 2, 5, 51 — this can take a few minutes on old print…';const fd=new FormData();fd.append('pdf',f);fd.append('scanned_ocr_language',$('scannedOcrLanguage').value);fd.append('scanned_source_kind',scannedKind());if($('scannedVision').checked)fd.append('vision_model',$('scannedCorrectionModel').value||'gemma4:26b');if($('scannedSurya').checked)fd.append('surya_ocr','1');if($('scannedCorrection').checked)fd.append('correction_model','gemma4:31b');try{const r=await fetch('/api/ocr-sample-check',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw Error(d.error);box.innerHTML=`<b>${esc(d.summary)}</b><br>`+d.variants.map(v=>`${esc(v.label)}: garbage ${Math.round(v.mean_garbage*100)}%${v.seconds_per_page?`, ${v.seconds_per_page}s/page`:''}`).join('<br>')+(d.verdict==='pass'?'':'<br>'+esc(d.remedy))}catch(e){box.textContent='OCR sample check failed: '+e.message}};
-$('scannedCorrection').onchange=$('scannedVision').onchange=()=>{$('scannedCorrectionModelWrap').hidden=!($('scannedCorrection').checked||$('scannedVision').checked)};
+$('scannedCorrection').onchange=$('scannedVision').onchange=e=>{e.target.dataset.touched='1';delete e.target.dataset.autoOff;$('scannedCorrectionModelWrap').hidden=!($('scannedCorrection').checked||$('scannedVision').checked)};
 $('startScanned').onclick=()=>{const files=[...$('scannedPdfFile').files];const file=files[0];const url=$('scannedPdfUrl').value.trim();let pages=$('scannedPages').value.trim();if($('scannedSample').checked&&!pages){pages='1-5';$('scannedPages').value=pages}const err=$('scannedError');err.style.display='none';
 const fail=msg=>{err.textContent=msg;err.style.display='block';err.scrollIntoView({behavior:'smooth',block:'center'})};
 if(file&&url)return fail('Choose a PDF file or paste a PDF link — not both.');
