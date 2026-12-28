@@ -234,8 +234,12 @@ def main(argv: list[str] | None = None) -> int:
     config = config_from_args(args)
     try:
         if args.web:
+            import os
+
             from .web import WebApp
 
+            if args.ocr_only:
+                os.environ["TELUGU_BOOK_OCR_ONLY"] = "1"
             WebApp(args.web_data_dir).serve(args.host, args.port)
             return 0
         config.validate()

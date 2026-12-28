@@ -8,15 +8,38 @@ Unzip, open Terminal in the folder, run:
 ./run.sh
 ```
 
-That auto-installs Homebrew tools, Python venv, the app, Ollama and models, runs checks, and launches the Web UI. Smaller Mac: `./run.sh --balanced`. Skip models: `./run.sh --skip-models`. Manual steps below are the fallback.
+That auto-installs Homebrew tools, Python venv, the app, Ollama and models, runs checks, and launches the Web UI. Manual steps below are the fallback.
+
+### Ollama is optional — OCR-only option
+
+Only converting scanned PDFs to Text PDF? Skip Ollama and all
+model downloads:
+
+```bash
+./run.sh --ocr-only
+```
+
+| Command | Ollama app | Models | What works |
+|---|---|---|---|
+| `./run.sh` | installed | Quality set (~73 GB) | Everything: Text PDF, translation, chat, Vision OCR, correction |
+| `./run.sh --balanced` | installed | only `gemma4:26b` | Everything, smaller models |
+| `./run.sh --skip-models` | installed | none | OCR/Text PDF now; pull models later |
+| **`./run.sh --ocr-only`** | **not installed** | **none** | **OCR/Text PDF only** (Tesseract, + Surya if installed) |
+
+In OCR-only mode Setup status shows Ollama as **optional** (not
+red), and Vision OCR + Constrained correction untick themselves
+with a note. Translation/chat need Ollama: run `./run.sh` without
+`--ocr-only` once later; jobs/checkpoints are kept. Handwritten
+notes need Vision OCR or Surya.
 
 Same zip, same code as Windows (see WINDOWS.md). Everything after
 setup is done in the **Web UI** — no command prompt needed for books.
-Build in this zip: **2026-12-28.49-windows-support** (verify in Step 6).
+Build in this zip: **2026-12-28.52-ocr-only-no-ollama** (verify in Step 6).
 
 ## 0. Prerequisites
 
-- Apple Silicon Mac recommended (M1+); 32 GB+ RAM for Quality models
+- Apple Silicon Mac recommended (M1+); OCR-only (`--ocr-only`)
+  needs no model RAM/disk; Quality models want 32 GB+ RAM
   (64 GB ideal), ~10 GB disk + model downloads (Quality set ≈ 73 GB).
 - Internet only for one-time downloads. After that: fully local/offline.
 
@@ -47,7 +70,7 @@ python3.12 -m venv .venv
 Or the guided script: `bash scripts/setup_mac.sh --pull-model`.
 LibreOffice cask variant if checksum fails: `brew install --cask libreoffice-still`.
 
-## 3. Models (one-time downloads)
+## 3. Models (one-time downloads — skip if OCR-only)
 
 ```bash
 ollama pull gemma4:31b        # Quality generation
@@ -76,7 +99,7 @@ never port-forward).
 
 ## 6. Verify the build
 
-Footer + first Live Log line: **`2026-12-28.49-windows-support`**.
+Footer + first Live Log line: **`2026-12-28.52-ocr-only-no-ollama`**.
 Older = old server running or `src` not copied — quit launcher,
 re-copy everything including `src` (preserve `.venv`/`web-data`),
 relaunch, hard-refresh (Cmd+Shift+R).
@@ -99,7 +122,8 @@ relaunch, hard-refresh (Cmd+Shift+R).
 | `.venv missing` | Run Step 2 in this folder. |
 | Tesseract/`tel` missing | `brew install tesseract tesseract-lang`, or Web UI → Install Telugu OCR. |
 | LibreOffice not found | `brew install --cask libreoffice` (or `libreoffice-still`). |
-| Model missing in dropdown | Ollama running? Model pulled? Only installed models are listed. |
+| Model missing in dropdown | OCR-only? Expected — Text PDF only works without Ollama. Else: Ollama running? Model pulled? Only installed models are listed. |
+| Vision/Correction unticked by themselves | No Ollama models found; conversion uses Tesseract/Surya. Run `./run.sh` without `--ocr-only`, then re-tick. |
 | Slow generation | Quality is slow by design; Balanced/Fast selectable with guidance beside model choice. Workers must match `OLLAMA_NUM_PARALLEL`. |
 | Port 8765 in use | Another launcher window is running (Freefall also uses 8765 — don't run both). |
 | Old build in footer | See Step 6. |

@@ -104,10 +104,19 @@ def run_checks(config: Config) -> list[Check]:
 
     llm = LocalLLM(config.llm_backend, config.llm_model, config.llm_url, timeout=15, retries=1)
     ok, detail = llm.health()
+    # Ollama is optional for OCR/Text PDF only (.52): required only
+    # for translation/chat, Vision OCR, or LLM OCR correction.
+    llm_required = not (
+        getattr(config, "ocr_only", False)
+        or (config.is_telugu_text and not config.ocr_correction
+            and not getattr(config, "vision_model", None)))
+    if not ok and not llm_required:
+        detail += (" (optional: OCR/Text PDF only works without "
+                   "Ollama; needed for Telugu Book translation, "
+                   "chat, Vision OCR and LLM correction)")
     checks.append(Check(
         f"Local LLM ({config.llm_model})", ok, detail,
-        required=not (config.is_telugu_text
-                      and not config.ocr_correction)))
+        required=llm_required))
 
     needed = estimate_model_memory_gb(config.llm_model)
     total = system_memory_gb()

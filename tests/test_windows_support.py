@@ -1,4 +1,4 @@
-"""Windows support (.49): same codebase/zip on Mac + Windows."""
+"""Windows support (.49/.50): same codebase/zip on Mac + Windows."""
 from pathlib import Path
 
 from telugu_book import APP_BUILD
@@ -15,8 +15,8 @@ WIN_ENV = {"ProgramFiles": r"C:\Program Files",
            "WINDIR": r"C:\Windows"}
 
 
-def test_build_stamp_49():
-    assert APP_BUILD == "2026-12-28.49-windows-support"
+def test_build_stamp_52():
+    assert APP_BUILD == "2026-12-28.52-ocr-only-no-ollama"
 
 
 def test_windows_tool_candidates():
@@ -62,7 +62,8 @@ def test_winget_argv_fixed():
 
 
 def test_windows_files_in_zip_root():
-    for name in ("Start Telugu Book.bat", "Install-Windows.bat",
+    for name in ("run.bat", "run.ps1", "Start Telugu Book.bat",
+                 "Install-Windows.bat",
                  "WINDOWS.md", "MAC.md", "Start Telugu Book.command"):
         assert (ROOT / name).is_file(), name
     bat = (ROOT / "Start Telugu Book.bat").read_text()
@@ -73,21 +74,37 @@ def test_windows_files_in_zip_root():
         assert needle in inst, needle
     win = (ROOT / "WINDOWS.md").read_text()
     for needle in ("Prerequisites", "Install-Windows.bat", "ollama pull",
-                   "Start Telugu Book.bat", "2026-12-28.49",
+                   "Start Telugu Book.bat", "2026-12-28.52",
                    "Sample first", "Troubleshooting"):
         assert needle in win, needle
     mac = (ROOT / "MAC.md").read_text()
     for needle in ("brew install", "Start Telugu Book.command",
-                   "2026-12-28.49", "Troubleshooting"):
+                   "2026-12-28.52", "Troubleshooting"):
         assert needle in mac, needle
 
 
 def test_one_command_bootstrap():
     ps1 = (ROOT / "run.ps1").read_text()
-    for needle in ("winget", "ollama", "pull", "--check", "8765", "venv"):
+    for needle in ("winget", "ollama", "pull", "--check", "8765", "venv",
+                   "PYLAUNCHER_ALLOW_INSTALL", "Python.Python.3.12",
+                   "No suitable Python runtime",
+                   r".venv\Scripts\python.exe", "exit 1"):
         assert needle in ps1, needle
+    # Verified runtime, not just a py launcher with nothing installed,
+    # and failures stop instead of cascading into pip/launch errors.
+    assert "sys.version_info" in ps1 and "Test-Path $venvPython" in ps1
+    assert '$ErrorActionPreference = "Stop"' in ps1
     sh = (ROOT / "run.sh").read_text()
     for needle in ("brew install", "ollama pull", "--check", "8765", "venv"):
         assert needle in sh, needle
-    assert ".\\run.ps1" in (ROOT / "WINDOWS.md").read_text()
+    win = (ROOT / "WINDOWS.md").read_text()
+    # One command is run.bat: .\run.ps1 alone is blocked by Windows'
+    # default execution policy (Sarat, 2026-12-28).
+    assert ".\\run.bat" in win
+    assert "running scripts is disabled" in win
+    bat = (ROOT / "run.bat").read_text()
+    assert "-ExecutionPolicy Bypass" in bat
+    assert '-File "%~dp0run.ps1" %*' in bat
+    assert "Set-ExecutionPolicy" not in bat.replace(
+        "do not run Set-ExecutionPolicy", "")
     assert "./run.sh" in (ROOT / "MAC.md").read_text()

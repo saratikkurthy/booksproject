@@ -1,34 +1,139 @@
-# Telugu Book - ONE command on Windows:  .\run.ps1
-# Auto-installs everything missing (Python, app, Tesseract, LibreOffice,
-# Ollama, models), runs checks, then launches the Web UI.
-# Options: .\run.ps1 -SkipModels   (deps+launch only, no model downloads)
-#          .\run.ps1 -Balanced     (only gemma4:26b, for smaller PCs)
-param([switch]$SkipModels, [switch]$Balanced)
-$ErrorActionPreference = "Continue"
+# Telugu Book - ONE command on Windows:  .\run.bat
+# (run.bat starts this script; .\run.ps1 alone is blocked by
+# Windows' default execution policy - do not change that policy.)
+# Auto-installs everything missing (Python 3.12, app, Tesseract,
+# LibreOffice, Ollama, models), runs checks, then launches Web UI.
+# Options: .\run.bat -OcrOnly      (OCR/Text PDF only: skips Ollama
+#                                    install AND model downloads)
+#          .\run.bat -SkipModels   (installs Ollama, no model downloads)
+#          .\run.bat -Balanced     (only gemma4:26b, for smaller PCs)
+# Stops at the first real failure instead of cascading errors.
+param([switch]$SkipModels, [switch]$Balanced, [switch]$OcrOnly)
+$ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 Write-Host "=== Telugu Book (Windows) one-command setup + launch ==="
-
-# 1. Python
-$py = $null
-if (Get-Command py -ErrorAction SilentlyContinue) { $py = @("py","-3.12") }
-elseif (Get-Command python -ErrorAction SilentlyContinue) { $py = @("python") }
-if (-not $py) {
-  Write-Host "Installing Python 3.12 (winget)..."
-  winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
-  Write-Host "Python installed. Close this window and run .\run.ps1 again (PATH refresh)."
-  exit 0
+if ($OcrOnly) {
+  # OCR/Text PDF only: no Ollama install, no model downloads.
+  # The Web UI reads this flag and shows Ollama as optional;
+  # Vision OCR + LLM correction auto-untick when no models exist.
+  $SkipModels = $true
+  $env:TELUGU_BOOK_OCR_ONLY = "1"
+  Write-Host "OCR-only mode: skipping Ollama install and model downloads."
+  Write-Host "Text PDF only (Tesseract/Surya) works; Telugu Book translation/chat need Ollama later (run .\run.bat without -OcrOnly)."
 }
 
-# 2. venv + app packages
-if (-not (Test-Path ".venv\Scripts\python.exe")) {
+# Let the Python launcher auto-install a missing 3.12 runtime where
+# supported (newer launchers); winget below is the main path.
+$env:PYLAUNCHER_ALLOW_INSTALL = "1"
+
+function Fail($Message) {
+  Write-Host ""
+  Write-Host "ERROR: $Message"
+  Write-Host "Fix the above, then run .\run.bat again. See WINDOWS.md."
+  exit 1
+}
+
+function Refresh-Path {
+  $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
+  $user = [Environment]::GetEnvironmentVariable("Path", "User")
+  $env:Path = "$machine;$user"
+}
+
+# Return the real python.exe path if this candidate runs Python >= 3.10,
+# else $null. Catches: py launcher with no runtime installed
+# ("No suitable Python runtime found"), Microsoft Store stub, old Python.
+function Test-Python($Exe, $PreArgs) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    if ($Exe -match "\\") {
+      if (-not (Test-Path $Exe)) { return $null }
+    } elseif (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) {
+      return $null
+    }
+    $out = & $Exe @PreArgs -c "import sys; print(sys.executable); print('%d.%d' % sys.version_info[:2])" 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $out -or $out.Count -lt 2) { return $null }
+    $exePath = ([string]$out[0]).Trim()
+    $ver = ([string]$out[1]).Trim()
+    if (-not (Test-Path $exePath)) { return $null }
+    $parts = $ver.Split(".")
+    if ([int]$parts[0] -lt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -lt 10)) {
+      Write-Host "Ignoring $Exe (Python $ver, need >= 3.10)."
+      return $null
+    }
+    Write-Host "Using Python $ver at $exePath"
+    return $exePath
+  } catch {
+    return $null
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
+function Find-Python {
+  foreach ($cand in @(@("py", @("-3.12")), @("py", @("-3")),
+                      @("python", @()), @("python3", @()))) {
+    $found = Test-Python $cand[0] $cand[1]
+    if ($found) { return $found }
+  }
+  foreach ($base in @("$env:LOCALAPPDATA\Programs\Python",
+                      "$env:ProgramFiles", "${env:ProgramFiles(x86)}")) {
+    if (-not $base) { continue }
+    foreach ($ver in @("Python312", "Python311", "Python310")) {
+      $found = Test-Python "$base\$ver\python.exe" @()
+      if ($found) { return $found }
+    }
+  }
+  return $null
+}
+
+# 1. Python 3.12 (auto-install if missing / no suitable runtime)
+$pythonExe = Find-Python
+if (-not $pythonExe) {
+  Write-Host "No suitable Python runtime found. Installing Python 3.12..."
+  if (Get-Command winget -ErrorAction SilentlyContinue) {
+    winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "winget Python install returned exit code $LASTEXITCODE."
+    }
+    Refresh-Path
+    $pythonExe = Find-Python
+  }
+  if (-not $pythonExe -and (Get-Command py -ErrorAction SilentlyContinue)) {
+    # Launcher auto-install attempt (PYLAUNCHER_ALLOW_INSTALL=1 above).
+    $pythonExe = Test-Python "py" @("-3.12")
+  }
+  if (-not $pythonExe) {
+    Fail "Python 3.12 could not be installed automatically. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then run .\run.bat again."
+  }
+}
+
+# 2. venv + app packages (verify .venv\Scripts\python.exe really exists)
+$venvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if ((Test-Path ".venv") -and -not (Test-Path $venvPython)) {
+  Write-Host "Removing incomplete .venv (no Scripts\python.exe)..."
+  Remove-Item -Recurse -Force ".venv"
+}
+if (-not (Test-Path $venvPython)) {
   Write-Host "Creating .venv..."
-  & $py[0] $py[1..($py.Length-1)] -m venv .venv
+  & $pythonExe -m venv .venv
+  if ($LASTEXITCODE -ne 0) { Fail "venv creation failed (exit $LASTEXITCODE)." }
+  if (-not (Test-Path $venvPython)) {
+    Fail ".venv was not created ($venvPython missing). Check disk space/antivirus, then run .\run.bat again."
+  }
 }
-& ".venv\Scripts\python.exe" -m pip install -q --upgrade pip
-& ".venv\Scripts\python.exe" -m pip install -q -r requirements.txt opencv-python-headless
-& ".venv\Scripts\python.exe" -m pip install -q -e .
+foreach ($step in @(
+    @("-m", "pip", "install", "-q", "--upgrade", "pip"),
+    @("-m", "pip", "install", "-q", "-r", "requirements.txt", "opencv-python-headless"),
+    @("-m", "pip", "install", "-q", "-e", "."))) {
+  & $venvPython @step
+  if ($LASTEXITCODE -ne 0) {
+    Fail "Package install failed: python $($step -join ' ') (exit $LASTEXITCODE). Check internet, then run .\run.bat again."
+  }
+}
 
-# 3. System tools (winget, skip if present)
+# 3. System tools (winget, skip if present; failures are reported by
+#    the setup check in step 5, they do not cascade here)
 if (Get-Command winget -ErrorAction SilentlyContinue) {
   if (-not (Test-Path "$env:ProgramFiles\Tesseract-OCR\tesseract.exe")) {
     Write-Host "Installing Tesseract OCR (tick Telugu/Sanskrit/Hindi if asked)..."
@@ -38,13 +143,15 @@ if (Get-Command winget -ErrorAction SilentlyContinue) {
     Write-Host "Installing LibreOffice..."
     winget install --id TheDocumentFoundation.LibreOffice -e --accept-package-agreements --accept-source-agreements
   }
-  if (-not (Get-Command ollama -ErrorAction SilentlyContinue) -and
+  if (-not $OcrOnly -and
+      -not (Get-Command ollama -ErrorAction SilentlyContinue) -and
       -not (Test-Path "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe")) {
     Write-Host "Installing Ollama..."
     winget install --id Ollama.Ollama -e --accept-package-agreements --accept-source-agreements
   }
+  Refresh-Path
 } else {
-  Write-Host "winget missing: install App Installer from Microsoft Store, then re-run .\run.ps1 (see WINDOWS.md)."
+  Write-Host "winget missing: install App Installer from Microsoft Store, then re-run .\run.bat (see WINDOWS.md)."
 }
 
 # 4. Ollama + models (skip already-pulled)
@@ -52,24 +159,41 @@ $ollama = (Get-Command ollama -ErrorAction SilentlyContinue).Source
 if (-not $ollama -and (Test-Path "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe")) {
   $ollama = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"
 }
-if ($ollama -and -not $SkipModels) {
+if ($ollama -and -not $SkipModels -and -not $OcrOnly) {
   $env:OLLAMA_NUM_PARALLEL = "4"
   Start-Process $ollama -ArgumentList "serve" -WindowStyle Hidden -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 3
   $models = if ($Balanced) { @("gemma4:26b") }
             else { @("gemma4:31b","gemma4:26b","qwen3:32b-q4_K_M","qwen3:30b-a3b-instruct-2507-q4_K_M") }
+  $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
   $have = & $ollama list 2>$null | Out-String
+  $ErrorActionPreference = $prev
   foreach ($m in $models) {
     if ($have -notmatch [regex]::Escape($m.Split(":")[0])) {
       Write-Host "Downloading model $m (one-time, large)..."
       & $ollama pull $m
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "Model $m download failed (exit $LASTEXITCODE); continuing - pull it later from the Web UI setup check."
+      }
     } else { Write-Host "Model $m already present." }
   }
 }
 
 # 5. Checks, then launch Web UI
 Write-Host "Running setup checks..."
-& ".venv\Scripts\python.exe" -m telugu_book.cli --check
+if ($OcrOnly) {
+  & $venvPython -m telugu_book.cli --check --ocr-only --telugu-text --no-ocr-correction --no-images
+} else {
+  & $venvPython -m telugu_book.cli --check
+}
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Setup check reported problems above; launching anyway so you can fix them in Settings & Access."
+}
 Write-Host "Launching Web UI at http://127.0.0.1:8765 (leave this window open)"
 Start-Job { Start-Sleep 2; Start-Process "http://127.0.0.1:8765" } | Out-Null
-& ".venv\Scripts\python.exe" -m telugu_book.web --host 0.0.0.0 --port 8765
+if ($OcrOnly) {
+  & $venvPython -m telugu_book.web --host 0.0.0.0 --port 8765 --ocr-only
+} else {
+  & $venvPython -m telugu_book.web --host 0.0.0.0 --port 8765
+}
+exit $LASTEXITCODE

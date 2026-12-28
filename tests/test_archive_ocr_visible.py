@@ -6,7 +6,7 @@ from telugu_book.web import INDEX_HTML, is_archive_source
 
 class ArchiveOcrVisibleTests(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.49-windows-support")
+        self.assertEqual(APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_one_click_button_next_to_resume(self):
