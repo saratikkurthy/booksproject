@@ -65,10 +65,12 @@ _PIPER_MODEL_ENVS = ("TELUGU_BOOK_PIPER_MODEL", "PIPER_MODEL",
                      "TELUGU_BOOK_TTS_MODEL")
 _PIPER_MODEL_DIR_ENVS = ("TELUGU_BOOK_PIPER_MODEL_DIR", "PIPER_MODEL_DIR")
 _PIPER_BIN_DIRS = ("~/.local/bin/piper", "/opt/homebrew/bin/piper",
-                   "/usr/local/bin/piper")
+                   "/usr/local/bin/piper", "~/AppData/Local/piper/piper.exe",
+                   "C:/Program Files/piper/piper.exe")
 _PIPER_MODEL_DIRS = ("~/.local/share/piper",
                      "~/Library/Application Support/piper",
-                     "~/.local/share/piper-voices")
+                     "~/.local/share/piper-voices",
+                     "~/AppData/Local/piper", "~/AppData/Roaming/piper")
 
 _SETUP_HINT = (
     "Local Telugu narration needs one of: (1) macOS `say` with a Telugu "

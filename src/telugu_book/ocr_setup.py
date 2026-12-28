@@ -1,7 +1,7 @@
 """One-click Telugu OCR (Tesseract + tel pack) setup for the Web UI.
 
 Same narrow pattern as youtube_setup: localhost/admin only (enforced
-by web.py), fixed Homebrew argv, no browser-supplied values, timeout,
+by web.py), fixed Homebrew (Mac) / winget (Windows) argv, no browser-supplied values, timeout,
 sanitised log, verified afterwards (``tesseract --list-langs`` must
 include ``tel``) so Resume works without recreating the job.
 """
@@ -104,7 +104,7 @@ class TeluguOcrInstaller:
             self._fail(
                 "Telugu OCR setup failed: " + sanitize_log_line(
                     f"{type(exc).__name__}: {exc}"),
-                "Check the install log, keep the Mac awake/online, "
+                "Check the install log, keep the computer awake/online, "
                 "then click Install Telugu OCR again.")
 
     def _install(self) -> None:
@@ -124,6 +124,35 @@ class TeluguOcrInstaller:
                 next_step="Go to My Books and Resume the Telugu "
                           "scanned-PDF job — do not recreate it.",
                 finished_at=time.time(), setup=initial)
+            return
+        import sys as _sys
+        if _sys.platform.startswith("win"):
+            winget = self._which("winget")
+            if not winget:
+                self._fail("winget was not found on this Windows PC, so Tesseract could not be installed automatically.",
+                    "Install App Installer from Microsoft Store, or run Install-Windows.bat, then click Install Telugu OCR again.", setup=initial)
+                return
+            from .platform_support import WINGET_PACKAGES, winget_argv
+            self._update(step="winget", progress=15, message="Installing Tesseract with winget… Windows may show a prompt; keep the PC awake.")
+            self._log("Installing Tesseract (UB-Mannheim, includes language packs) with winget…")
+            try:
+                code = self._runner(winget_argv(str(winget), WINGET_PACKAGES["tesseract"]), timeout=self._brew_timeout, on_line=self._log)
+            except Exception as exc:
+                self._fail("Installing Telugu OCR with winget failed: "+sanitize_log_line(exc),
+                    "Run Install-Windows.bat, relaunch Start Telugu Book.bat, then click Install Telugu OCR again.", setup=self._status_provider()); return
+            if code != 0:
+                self._fail(f"Installing Telugu OCR failed (winget exited {code}).",
+                    "Check the install log, then click Install Telugu OCR again.", setup=self._status_provider()); return
+            self._update(step="verify", progress=90, message="Verifying Telugu (tel) OCR pack…")
+            status = self._status_provider()
+            if not (status.get("tesseract") and status.get("tel")):
+                self._fail("Tesseract installed but Telugu (tel) pack not found. In Tesseract installer choose Additional language data > Telugu, or see WINDOWS.md.",
+                    "Relaunch Start Telugu Book.bat and click Install Telugu OCR again; if it still fails, send the install log.", setup=status); return
+            message = "Telugu OCR installed and verified: tesseract \u2713 \u00b7 Telugu (tel) \u2713."
+            self._log(message)
+            self._update(status="succeeded", running=False, step="done", progress=100, message=message, error="",
+                next_step="Go to My Books and Resume the Telugu scanned-PDF job — do not recreate it.",
+                finished_at=time.time(), setup=status)
             return
         brew = self._which("brew")
         if not brew:
@@ -145,7 +174,7 @@ class TeluguOcrInstaller:
             step="brew", progress=15,
             message="Installing " + " + ".join(packages)
                     + " with Homebrew… macOS may show a prompt; "
-                      "keep the Mac awake.")
+                      "keep the computer awake.")
         self._log("Installing " + ", ".join(packages)
                   + " with Homebrew…")
         try:
@@ -162,7 +191,7 @@ class TeluguOcrInstaller:
         except OSError as exc:
             self._fail(
                 "Could not start Homebrew: " + sanitize_log_line(exc),
-                "Relaunch Start Telugu Book.command and click "
+                "Relaunch the Start Telugu Book launcher and click "
                 "Install Telugu OCR again.",
                 setup=self._status_provider())
             return

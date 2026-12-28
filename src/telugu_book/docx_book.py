@@ -655,14 +655,8 @@ def build_docx(
 
 
 def find_libreoffice() -> str | None:
-    for candidate in (
-        shutil.which("soffice"),
-        shutil.which("libreoffice"),
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-    ):
-        if candidate and Path(candidate).exists():
-            return candidate
-    return None
+    from .platform_support import find_tool
+    return find_tool("soffice") or find_tool("libreoffice")
 
 
 TELUGU_FONT_FALLBACKS = (
@@ -670,6 +664,8 @@ TELUGU_FONT_FALLBACKS = (
     "Noto Sans Telugu",
     "Kohinoor Telugu",
     "Telugu Sangam MN",
+    "Nirmala UI",  # Windows built-in Indic font
+    "Gautami",  # older Windows Telugu font
 )
 
 
@@ -681,16 +677,14 @@ def _install_bundled_telugu_fonts() -> None:
     in the user Fonts folder (and LibreOffice's own fonts folder) are
     picked up reliably.
     """
-    if sys.platform != "darwin":
-        return
+    from .platform_support import user_font_install_dirs
     bundled = Path(__file__).parent / "fonts"
-    targets = [
-        Path.home() / "Library/Fonts",
-        Path.home() / "Library/Application Support/LibreOffice/4/user/fonts",
-    ]
+    targets = user_font_install_dirs()
+    if not targets:
+        return
     # A variable-font download of the same family can shadow the static
     # files in LibreOffice; disable it (rename, never delete).
-    user_fonts = Path.home() / "Library/Fonts"
+    user_fonts = targets[0]
     if user_fonts.exists():
         for variable in list(user_fonts.glob("NotoSansTelugu*[*]*.ttf")) + list(user_fonts.glob("NotoSerifTelugu*[*]*.ttf")) + list(user_fonts.glob("NotoSerifDevanagari*[*]*.ttf")):
             try:
@@ -719,7 +713,7 @@ def _pdf_has_telugu_font(pdf_path: Path) -> bool:
         data = pdf_path.read_bytes()
     except OSError:
         return False
-    return any(marker in data for marker in (b"Telugu", b"Kohinoor", b"Sangam"))
+    return any(marker in data for marker in (b"Telugu", b"Kohinoor", b"Sangam", b"Nirmala", b"Gautami"))
 
 
 def _docx_with_font(src: Path, dst: Path, old_font: str, new_font: str) -> Path:
@@ -758,7 +752,9 @@ def convert_docx_to_pdf(
     if not soffice:
         raise RuntimeError(
             "LibreOffice not found (needed for correct Telugu shaping in PDF). "
-            "Install it from libreoffice.org or: brew install --cask libreoffice"
+            "Install it from libreoffice.org (Mac: brew install --cask "
+            "libreoffice; Windows: winget install --id "
+            "TheDocumentFoundation.LibreOffice -e, or Install-Windows.bat)"
         )
     _install_bundled_telugu_fonts()
     _run_libreoffice(soffice, docx_path, output_pdf)
@@ -783,7 +779,8 @@ def convert_docx_to_pdf(
         "LibreOffice cannot see any Telugu font "
         f"({', '.join(TELUGU_FONT_FALLBACKS)}), so Telugu glyphs would be "
         "invisible in the PDF. Install a static Noto Sans Telugu font "
-        "(Regular + Bold) in /Library/Fonts, restart LibreOffice, and retry. "
+        "(Regular + Bold) in your user Fonts folder, restart "
+        "LibreOffice, and retry. "
         "The Word document is unaffected."
     )
 

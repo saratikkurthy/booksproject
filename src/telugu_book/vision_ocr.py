@@ -504,23 +504,14 @@ SURYA_DOWNLOAD_NOTE = (
 
 def _find_surya_cli():
     import shutil, sys
-    cand = Path(sys.executable).parent / "surya_ocr"
-    return str(cand) if cand.exists() else shutil.which("surya_ocr")
+    for name in ("surya_ocr", "surya_ocr.exe"):
+        cand = Path(sys.executable).parent / name
+        if cand.exists(): return str(cand)
+    return shutil.which("surya_ocr")
 
 def _find_llama_server():
-    import os, shutil, sys
-    found = shutil.which("llama-server")
-    if found: return found
-    for cand in (Path(sys.executable).parent/"llama-server",
-                 Path("/opt/homebrew/bin/llama-server"),
-                 Path("/usr/local/bin/llama-server"),
-                 Path.home()/".local/bin/llama-server"):
-        try:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(cand)
-        except Exception:
-            continue
-    return None
+    from .platform_support import find_tool
+    return find_tool("llama-server")
 
 _SURYA_STATUS_CACHE = {"at": 0.0, "value": None}
 _SURYA_STATUS_TTL = 30.0
@@ -535,7 +526,8 @@ def _surya_model_cached() -> bool:
     if os.environ.get("HF_HOME"):
         hubs.append(Path(os.environ["HF_HOME"]) / "hub")
     hubs += [Path.home()/".cache/huggingface/hub",
-             Path.home()/"Library/Caches/huggingface/hub"]
+             Path.home()/"Library/Caches/huggingface/hub",
+             Path.home()/"AppData/Local/huggingface/hub"]
     checks = [(hub, "models--datalab-to--surya-ocr-2.5/snapshots/*/*.gguf")
               for hub in hubs]
     checks += [(Path.home()/".cache"/"surya", "*.gguf"),

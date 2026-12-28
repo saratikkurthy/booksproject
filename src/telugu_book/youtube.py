@@ -103,7 +103,7 @@ SETUP_GUIDANCE = (
     "One-time YouTube setup is missing on this Mac. Open Settings & "
     "Access → Setup status and click Install YouTube tools (on this "
     "Mac only). That installs yt-dlp and local Whisper into the "
-    "Telugu Book environment and ffmpeg through Homebrew when "
+    "Telugu Book environment and ffmpeg (Homebrew on Mac, winget on Windows) when "
     "available — no command prompt. When it succeeds, go to My Books "
     "and Resume the same YouTube job; do not recreate it."
 )
@@ -223,35 +223,9 @@ def format_duration(seconds: float | int | None) -> str:
 
 
 def find_tool(name: str, which=shutil.which) -> str | None:
-    """Find a tool on PATH or in fixed Mac/app locations.
-
-    The Web UI may have been launched from Finder before Homebrew
-    installed ffmpeg, so its PATH may not yet include
-    ``/opt/homebrew/bin``.  Checking fixed locations lets the running
-    server verify/use newly installed tools and Resume a failed
-    YouTube job without recreating it.  Injected ``which`` callables
-    are honoured first (tests).
-    """
-    found = which(name)
-    if found:
-        return found
-    candidates: list[Path] = []
-    try:
-        candidates.append(Path(sys.executable).resolve().parent / name)
-    except Exception:
-        pass
-    candidates.extend([
-        Path("/opt/homebrew/bin") / name,
-        Path("/usr/local/bin") / name,
-        Path.home() / ".local" / "bin" / name,
-    ])
-    for candidate in candidates:
-        try:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-        except OSError:
-            continue
-    return None
+    """Find a tool on PATH or fixed Mac/Windows install locations."""
+    from .platform_support import find_tool as _find
+    return _find(name, which)
 
 
 def youtube_setup_status(which=shutil.which, find_spec=None,

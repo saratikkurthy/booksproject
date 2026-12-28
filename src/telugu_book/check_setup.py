@@ -12,7 +12,7 @@ from .config import Config
 from .docx_book import find_libreoffice
 from .images import image_backend_available
 from .llm import LocalLLM, estimate_model_memory_gb, system_memory_gb
-from .pdf_pages import telugu_ocr_status
+from .pdf_pages import find_tesseract, telugu_ocr_status
 from .youtube import youtube_setup_status
 
 
@@ -25,11 +25,8 @@ class Check:
 
 
 def _font_found(needle: str) -> str | None:
-    roots = [
-        Path.home() / "Library/Fonts", Path("/Library/Fonts"),
-        Path("/System/Library/Fonts"), Path("/usr/share/fonts"),
-        Path.home() / ".fonts",
-    ]
+    from .platform_support import font_dirs
+    roots = font_dirs()
     for root in roots:
         if root.exists():
             for path in root.rglob("*"):
@@ -61,10 +58,10 @@ def run_checks(config: Config) -> list[Check]:
                         "installed" if cv2 else "optional: pip install opencv-python-headless",
                         required=False))
 
-    tesseract = shutil.which("tesseract")
+    tesseract = find_tesseract()
     if not tesseract:
         checks.append(Check("Tesseract", False,
-                            "brew install tesseract tesseract-lang"))
+                            __import__("telugu_book.platform_support", fromlist=["install_hint"]).install_hint("tesseract")))
     else:
         try:
             langs = subprocess.check_output(
@@ -78,7 +75,7 @@ def run_checks(config: Config) -> list[Check]:
         checks.append(Check(
             f"Tesseract {config.ocr_langs}", not missing,
             f"{config.ocr_langs} available" if not missing
-            else f"missing {missing}: brew install tesseract-lang",
+            else f"missing {missing}: reinstall Tesseract with language packs (see WINDOWS.md / README)",
         ))
 
     tel_ocr = telugu_ocr_status()
@@ -90,12 +87,12 @@ def run_checks(config: Config) -> list[Check]:
         bool(tel_ocr["tesseract"] and tel_ocr["tel"]),
         "installed (tel)" if tel_ocr["tel"] else
         "missing: Settings & Access -> Setup status -> Install "
-        "Telugu OCR (one click, Homebrew tesseract-lang)",
+        "Telugu OCR (one click)",
         required=tel_needed))
 
     soffice = find_libreoffice()
     checks.append(Check("LibreOffice (DOCX->PDF)", bool(soffice),
-                        soffice or "brew install --cask libreoffice"))
+                        soffice or __import__("telugu_book.platform_support", fromlist=["install_hint"]).install_hint("libreoffice")))
 
     telugu_font = _font_found("Telugu")
     checks.append(Check("Telugu font", bool(telugu_font),
@@ -132,12 +129,12 @@ def run_checks(config: Config) -> list[Check]:
         "YouTube fetch (yt-dlp)", yt["yt_dlp"],
         yt["yt_dlp_detail"] if yt["yt_dlp"] else
         "optional, YouTube books only: Settings & Access -> Setup "
-        "status -> Install YouTube tools (on the Mac)", required=False))
+        "status -> Install YouTube tools", required=False))
     checks.append(Check(
         "YouTube audio decode (ffmpeg)", yt["ffmpeg"],
         yt["ffmpeg_detail"] if yt["ffmpeg"] else
         "optional, YouTube books only: Settings & Access -> Setup "
-        "status -> Install YouTube tools (Homebrew ffmpeg)",
+        "status -> Install YouTube tools (ffmpeg)",
         required=False))
     checks.append(Check(
         "YouTube transcription (local Whisper)", bool(yt["engine"]),

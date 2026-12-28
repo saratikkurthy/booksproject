@@ -5,7 +5,7 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-25.48-stored-ocr-settings"
+APP_BUILD = "2026-12-28.49-windows-support"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
     "(handwritten notes / mixed printed+handwritten Text PDF mode (Vision primary, Surya cross-check, Tesseract tie-break, [unclear: ...] markers, sample-first); Archive OCR visible: one-click Prefer Archive OCR resume, "
@@ -22,7 +22,10 @@ BUILD_LOG_LINE = (
     ".47 Sample Resume never renames output/checkpoints; "
     ".48 stored OCR settings preserved on Resume (constrained "
     "correction/Vision/Surya choices no longer erased); "
-    "card Resume buttons honour Pages/Sample and confirm selection)")
+    "card Resume buttons honour Pages/Sample and confirm selection); "
+    ".49 Windows support: same zip/codebase on macOS+Windows, "
+    "Start Telugu Book.bat + Install-Windows.bat, Windows tool/font "
+    "paths, winget one-click installers, WINDOWS.md)")
 PROMPT_VERSION = "17"  # 17: single-call verse generation, flagged-only review
 # Previous prompt version whose completed correction/generation
 # checkpoints are still reused on Resume (same fields/gates), so

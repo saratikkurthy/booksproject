@@ -357,7 +357,7 @@ class YouTubeToolsInstaller:
                            f"{type(exc).__name__}: {exc}"))
             self._fail(
                 message,
-                "Check the install log above, keep the Mac awake and "
+                "Check the install log above, keep the computer awake and "
                 "connected to the internet, then click Install "
                 "YouTube tools again.")
 
@@ -405,7 +405,7 @@ class YouTubeToolsInstaller:
         except TimeoutError:
             self._fail(
                 "Installing yt-dlp/local Whisper timed out.",
-                "Keep the Mac awake and connected to the internet, "
+                "Keep the computer awake and connected to the internet, "
                 "then click Install YouTube tools again. Finished "
                 "downloads are reused by pip where possible.",
                 setup=self._status_provider())
@@ -414,7 +414,7 @@ class YouTubeToolsInstaller:
             self._fail(
                 "Could not start the Python package installer: "
                 + sanitize_log_line(exc),
-                "Relaunch Start Telugu Book.command and click "
+                "Relaunch the Start Telugu Book launcher and click "
                 "Install YouTube tools again.",
                 setup=self._status_provider())
             return
@@ -430,56 +430,63 @@ class YouTubeToolsInstaller:
         self._log("Python packages installed.")
         self._update(progress=62)
 
-        # 2) ffmpeg through an existing Homebrew, only if missing.
+        # 2) ffmpeg through Homebrew (Mac) / winget (Windows), only if missing.
         status = self._status_provider()
         self._update(setup=status)
         if not status.get("ffmpeg"):
-            brew = self._which("brew")
+            import sys as _sys
+            _win = _sys.platform.startswith("win")
+            brew = self._which("winget" if _win else "brew")
             if not brew:
                 self._fail(
                     "yt-dlp/local Whisper were installed, but ffmpeg "
-                    "is still missing and Homebrew was not found on "
-                    "this Mac, so ffmpeg could not be installed "
+                    "is still missing and " + ("winget" if _win else "Homebrew") + " was not found, "
+                    "so ffmpeg could not be installed "
                     "automatically.",
-                    "Install Homebrew once from https://brew.sh "
-                    "(macOS may ask for your password), relaunch "
-                    "Start Telugu Book.command, then click Install "
-                    "YouTube tools again. No other command-prompt "
-                    "setup is needed.",
+                    ("Install App Installer from Microsoft Store or "
+                     "run Install-Windows.bat, relaunch Start Telugu "
+                     "Book.bat, then click Install YouTube tools again."
+                     if _win else
+                     "Install Homebrew once from https://brew.sh, "
+                     "relaunch Start Telugu Book.command, then click "
+                     "Install YouTube tools again."),
                     setup=status)
                 return
             self._update(
                 step="brew", progress=70,
-                message="Installing ffmpeg with Homebrew… macOS may "
-                        "show a prompt; keep the Mac awake.")
-            self._log("Installing ffmpeg with Homebrew…")
+                message="Installing ffmpeg… the OS may show a prompt; "
+                        "keep the computer awake.")
+            self._log("Installing ffmpeg with " + ("winget" if _win else "Homebrew") + "…")
             try:
+                _argv = ([str(brew), "install", "--id", "Gyan.FFmpeg", "-e",
+                          "--accept-package-agreements",
+                          "--accept-source-agreements", "--silent"]
+                         if _win else [str(brew), "install", "ffmpeg"])
                 brew_code = self._runner(
-                    [str(brew), "install", "ffmpeg"],
+                    _argv,
                     timeout=self._brew_timeout,
                     on_line=self._log)
             except TimeoutError:
                 self._fail(
-                    "Installing ffmpeg with Homebrew timed out.",
-                    "Keep the Mac awake and connected to the "
+                    "Installing ffmpeg timed out.",
+                    "Keep the computer awake and connected to the "
                     "internet, answer any macOS prompt, then click "
                     "Install YouTube tools again.",
                     setup=self._status_provider())
                 return
             except OSError as exc:
                 self._fail(
-                    "Could not start Homebrew to install ffmpeg: "
+                    "Could not start package manager to install ffmpeg: "
                     + sanitize_log_line(exc),
-                    "Relaunch Start Telugu Book.command and click "
+                    "Relaunch the Start Telugu Book launcher and click "
                     "Install YouTube tools again.",
                     setup=self._status_provider())
                 return
             if brew_code != 0:
                 self._fail(
-                    f"Installing ffmpeg with Homebrew failed "
-                    f"(brew exited with code {brew_code}).",
-                    "Check the install log above, answer any macOS "
-                    "prompt, then click Install YouTube tools again.",
+                    f"Installing ffmpeg failed (exited with code {brew_code}).",
+                    "Check the install log above, answer any OS prompt, "
+                    "then click Install YouTube tools again.",
                     setup=self._status_provider())
                 return
             self._log("ffmpeg installed.")

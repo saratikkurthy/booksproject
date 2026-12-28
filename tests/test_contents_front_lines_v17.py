@@ -31,7 +31,7 @@ PUB = (
 
 class ContentsFrontLinesV17(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
+        self.assertEqual(APP_BUILD, "2026-12-28.49-windows-support")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
         self.assertEqual(VOTING_VERSION, 12)
 

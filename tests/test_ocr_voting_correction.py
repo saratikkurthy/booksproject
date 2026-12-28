@@ -9,7 +9,7 @@ from telugu_book.telugu_text import TYPED_RENDERER_VERSION
 
 class VotingTests(unittest.TestCase):
     def test_build_renderer(self):
-        self.assertEqual(APP_BUILD, "2026-12-25.48-stored-ocr-settings")
+        self.assertEqual(APP_BUILD, "2026-12-28.49-windows-support")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
     def test_vote_majority_and_dictionary(self):
         r = vote_engine_texts({

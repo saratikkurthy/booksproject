@@ -6908,13 +6908,10 @@ def health(backend: str = "ollama",
     """Setup status for the Web UI (the in-browser equivalent of --check)."""
     checks = [{"label": "Telugu Book build", "ok": True,
                "detail": APP_BUILD}]
-    for label, command in [("Tesseract", "tesseract"),
-                           ("LibreOffice", "soffice")]:
-        found = shutil.which(command) or (
-            "/Applications/LibreOffice.app/Contents/MacOS/soffice"
-            if command == "soffice" and Path(
-                "/Applications/LibreOffice.app/Contents/MacOS/soffice").exists()
-            else None)
+    from .docx_book import find_libreoffice as _find_lo
+    from .pdf_pages import find_tesseract as _find_tess
+    for label, found in [("Tesseract", _find_tess()),
+                         ("LibreOffice", _find_lo())]:
         checks.append({"label": label, "ok": bool(found),
                        "detail": found or "not found"})
     # OCR language packs needed for the selected source language.
@@ -6924,7 +6921,7 @@ def health(backend: str = "ollama",
             conversion_mode=conversion_mode).ocr_langs
     except Exception:
         wanted = ocr_langs or "san+hin"
-    tesseract = shutil.which("tesseract")
+    tesseract = _find_tess()
     if tesseract:
         try:
             import subprocess
@@ -7954,7 +7951,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <p class="muted">The video <b>audio</b> is fetched with yt-dlp and transcribed <b>locally</b> on this Mac (Whisper), then translated paragraph-wise into Telugu. Chapters come from YouTube chapters when present, otherwise time sections. A playlist becomes one chapter per video (cap in the Advanced section). Private/age-restricted videos cannot be fetched. Only the link you paste is fetched; transcription/translation stay local.</p>
    <label>Transcription model (local Whisper)</label>
    <select id="youtubeTranscriptionModel" data-scope="new" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo">Large v3 Turbo — faster, good for clear speech · ~1.6 GB first download</option><option value="large-v3" selected>Large v3 — recommended for Telugu/Indic, singing &amp; music (slower, best accuracy) · ~3.1 GB first download</option></select>
-   <p class="helptext">Large v3 is recommended for Telugu/Indic speech, singing and music; Turbo is faster for clear speech. First use downloads the selected model once (size in the label), then it runs locally/offline. Keep the Mac awake. When the title or Source language names a language (e.g. Telugu), transcription is forced to that language with a title-based prompt instead of auto-detect. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
+   <p class="helptext">Large v3 is recommended for Telugu/Indic speech, singing and music; Turbo is faster for clear speech. First use downloads the selected model once (size in the label), then it runs locally/offline. Keep the computer awake. When the title or Source language names a language (e.g. Telugu), transcription is forced to that language with a title-based prompt instead of auto-detect. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
    <div id="youtubeSetupHint" class="setupbanner" role="status">Checking YouTube setup (yt-dlp, ffmpeg, local Whisper)…</div></div>
 <div class="stephead"><span class="step">2</span>Language &amp; pages / minutes</div>
 <label>Source language</label><select id="sourceLanguage" data-scope="new" data-option="source_language">
@@ -8017,7 +8014,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <h3>Images</h3>
   <label>Image frequency</label><select id="ImageFrequency" data-scope="new" data-option="image_frequency"><option value="scene" selected>Scene images</option><option value="chapter">One per chapter</option><option value="verse">One per verse/paragraph</option><option value="section">One per section</option></select>
   <label>Scene image about every N verses/paragraphs</label><input id="ImageEvery" data-scope="new" data-option="image_every" type="number" value="12" placeholder="" min="1" max="100">
-  <label>Local image model preset</label><select id="ImageModel" data-scope="new" data-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select><label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="new" type="text" value="" placeholder="owner/model-name"><p class="muted">First use downloads the selected model once; after that it runs locally/offline. Keep the Mac awake during the download and image generation. Sample one cover/scene first before a full book.</p>
+  <label>Local image model preset</label><select id="ImageModel" data-scope="new" data-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select><label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="new" type="text" value="" placeholder="owner/model-name"><p class="muted">First use downloads the selected model once; after that it runs locally/offline. Keep the computer awake during the download and image generation. Sample one cover/scene first before a full book.</p>
   <label>Image size</label><input id="ImageSize" data-scope="new" data-option="image_size" type="number" value="1024" placeholder="" min="256" max="2048">
   <label>Image style</label><textarea id="ImageStyle" data-scope="new" data-option="image_style" rows="4" placeholder="">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
   <h3>Local LLM server</h3>
@@ -8257,7 +8254,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label class="check"><input id="moreImages" data-scope="more" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
   <label>Image frequency</label><select id="moreImageFrequency" data-scope="more" data-option="image_frequency"><option value="scene" selected>Scene images</option><option value="chapter">One per chapter</option><option value="verse">One per verse/paragraph</option><option value="section">One per section</option></select>
   <label>Scene image about every N verses/paragraphs</label><input id="moreImageEvery" data-scope="more" data-option="image_every" type="number" value="12" placeholder="" min="1" max="100">
-  <label>Local image model preset</label><select id="moreImageModel" data-scope="more" data-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select><label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="more" type="text" value="" placeholder="owner/model-name"><p class="muted">First use downloads the selected model once; after that it runs locally/offline. Keep the Mac awake during the download and image generation. Sample one cover/scene first before a full book.</p>
+  <label>Local image model preset</label><select id="moreImageModel" data-scope="more" data-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select><label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="more" type="text" value="" placeholder="owner/model-name"><p class="muted">First use downloads the selected model once; after that it runs locally/offline. Keep the computer awake during the download and image generation. Sample one cover/scene first before a full book.</p>
   <label>Image size</label><input id="moreImageSize" data-scope="more" data-option="image_size" type="number" value="1024" placeholder="" min="256" max="2048">
   <label>Image style</label><textarea id="moreImageStyle" data-scope="more" data-option="image_style" rows="4" placeholder="">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
   <h3>Local LLM server</h3>
@@ -8318,7 +8315,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <p class="muted">Choose an image preset/model, style, frequency and size, then regenerate the cover + scene images. OCR, correction, segmentation and verse/paragraph text checkpoints are reused — <b>no text is regenerated</b> — and Word/PDF are rebuilt. New scene prompts use the Hindu-authenticity instructions for Sanskrit/Telugu scripture. If a new image fails, the previous image and book are kept. Watch progress in <b>Live Log</b>; Stop keeps completed images and clicking Regenerate images again resumes the remaining images.</p>
  <label>Image model preset</label><select id="regenImageModel" data-image-option="image_model"><option value="Tongyi-MAI/Z-Image-Turbo" selected>High quality (recommended) — Z-Image-Turbo · ~33 GB first download · 9 steps</option><option value="black-forest-labs/FLUX.2-klein-4B">Fast quality — FLUX.2-klein-4B · ~24 GB first download · 4 steps</option><option value="Qwen/Qwen-Image-2512">Best detail, very slow — Qwen-Image-2512 · ~58 GB first download · 50 steps · slow on Mac/MPS</option><option value="stabilityai/stable-diffusion-xl-base-1.0">Balanced/current — SDXL base · smaller download · 40 steps</option><option value="__custom__">Custom model ID…</option></select>
  <label>Custom image model ID (only if Custom selected)</label><input data-custom-image-model="regen" type="text" value="" placeholder="owner/model-name">
- <p class="muted">First use downloads the selected model once (sizes in the preset labels); after that it runs locally/offline. Keep the Mac awake/plugged in. Test one cover/scene first if unsure.</p>
+ <p class="muted">First use downloads the selected model once (sizes in the preset labels); after that it runs locally/offline. Keep the computer awake/plugged in. Test one cover/scene first if unsure.</p>
  <label>Image frequency</label><select id="regenImageFrequency" data-image-option="image_frequency"><option value="scene" selected>Scene images</option><option value="chapter">One per chapter</option><option value="verse">One per verse/paragraph</option><option value="section">One per section</option></select>
  <label>Scene image about every N verses/paragraphs</label><input id="regenImageEvery" data-image-option="image_every" type="number" value="12" min="1" max="100">
  <label>Image size</label><input id="regenImageSize" data-image-option="image_size" type="number" value="1024" min="256" max="2048">
@@ -8385,7 +8382,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
 </section>
 <section class="view" id="view-settings" data-view="settings" hidden>
  <div class="card"><h2>Telugu Book build</h2>
-  <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b>, hard-refresh.</p></div>
+  <p class="muted">Build: <b id="appBuild">__APP_BUILD__</b>. The same build line is printed first in Live Log at every job start. If Settings or the log shows an older build, the new zip is not installed or the old server is still running — quit the launcher window, install the zip preserving <b>.venv</b>/<b>web-data</b>, relaunch <b>Start Telugu Book.command</b> (Mac) / <b>Start Telugu Book.bat</b> (Windows), hard-refresh.</p></div>
   <div class="settings-tabs" role="tablist" aria-label="Settings sections">
   <button type="button" class="secondary" data-settings-tab="health" aria-selected="true">Health diagnostics</button>
   <button type="button" class="secondary" data-settings-tab="backup" aria-selected="false">Backup &amp; Restore</button>
@@ -8473,7 +8470,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button>
  <div class="installbox" id="youtubeInstallBox">
   <h3>YouTube tools</h3>
-  <p class="muted" style="margin:0">One click installs <b>yt-dlp</b> and <b>local Whisper</b> into this app’s environment and <b>ffmpeg</b> through Homebrew when available. First install downloads packages and can take several minutes; keep the Mac awake. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same failed YouTube job.</p>
+  <p class="muted" style="margin:0">One click installs <b>yt-dlp</b> and <b>local Whisper</b> into this app’s environment and <b>ffmpeg</b> through Homebrew (Mac) / winget (Windows) when available. First install downloads packages and can take several minutes; keep the computer awake. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same failed YouTube job.</p>
   <div class="installprogress"><div class="bar"><i id="youtubeInstallProgress" style="width:0%"></i></div><span id="youtubeInstallPercent">0%</span></div>
   <div id="youtubeInstallStatus" class="muted" role="status">Checking YouTube tools…</div>
   <button id="installYoutubeTools" style="margin-top:12px" disabled>Install YouTube tools</button>
@@ -8533,7 +8530,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <li>To make bhavam detailed in an already processed book, select the job, open <b>Downloads → Regenerate bhavam</b>, choose model/workers, then <b>Regenerate all bhavam</b> (or one verse in Review). Other fields/images are reused and Word/PDF are rebuilt.</li>
   <li>To redo pictures only, select the processed job, open <b>Downloads → Regenerate images</b>, choose the image preset/style/frequency/size, then <b>Regenerate all images</b> (or cover only / one scene image). Text checkpoints are reused and Word/PDF are rebuilt.</li></ol></div>
  <div class="card"><h2>Monitor from phone or another device</h2>
-  <p class="muted">Open <b>Settings &amp; Access</b> on this Mac. For the same Wi-Fi, share the Same Wi-Fi address. For family in another location, install/sign in to Tailscale on this Mac and each family device, invite family users or share only this Mac in Tailscale admin, then share the Family over internet (Tailscale) address. Keep the Mac awake/plugged in and Start Telugu Book running; family opens the Tailscale URL and enters the access code. Do not port-forward or use Funnel. If the Mac sleeps, the page is unreachable until it wakes.</p></div>
+  <p class="muted">Open <b>Settings &amp; Access</b> on this Mac. For the same Wi-Fi, share the Same Wi-Fi address. For family in another location, install/sign in to Tailscale on this Mac and each family device, invite family users or share only this Mac in Tailscale admin, then share the Family over internet (Tailscale) address. Keep the computer awake/plugged in and Start Telugu Book running; family opens the Tailscale URL and enters the access code. Do not port-forward or use Funnel. If the Mac sleeps, the page is unreachable until it wakes.</p></div>
  <div class="card"><h2>Good to know</h2><p class="muted">Processing is fully local; meanings are machine drafts. Already-processed pages/verses are reused from checkpoints on Resume. Sample a few pages and approve quality before a full book.</p></div>
 </section>
 </main>
@@ -8771,7 +8768,7 @@ async function pollYoutubeInstall(){
 }
 async function installYoutubeTools(){
  if(!canInstallYoutubeTools){alert('Install YouTube tools can only be started on this Mac (localhost).');return}
- if(!confirm('Install YouTube tools on this Mac?\n\nThis downloads yt-dlp/local Whisper packages and installs ffmpeg through Homebrew when available. It can take several minutes; keep the Mac awake and do not start a book until it finishes.'))return;
+ if(!confirm('Install YouTube tools on this Mac?\n\nThis downloads yt-dlp/local Whisper packages and installs ffmpeg through Homebrew when available. It can take several minutes; keep the computer awake and do not start a book until it finishes.'))return;
  const btn=$('installYoutubeTools');btn.disabled=true;btn.textContent='Installing YouTube tools…';
  try{const r=await fetch('/api/setup/youtube/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
   if(d.install)renderYoutubeInstall(d.install);
@@ -8807,7 +8804,7 @@ async function pollTeluguOcrInstall(){
 }
 async function installTeluguOcr(){
  if(!canInstallTeluguOcr){alert('Install Telugu OCR can only be started on this Mac (localhost).');return}
- if(!confirm('Install Telugu OCR on this Mac?\n\nThis installs Tesseract and the Telugu (tel) language pack (tesseract-lang) through Homebrew. It can take several minutes; keep the Mac awake and do not start a book until it finishes.'))return;
+ if(!confirm('Install Telugu OCR on this Mac?\n\nThis installs Tesseract and the Telugu (tel) language pack (tesseract-lang) through Homebrew. It can take several minutes; keep the computer awake and do not start a book until it finishes.'))return;
  const btn=$('installTeluguOcr');btn.disabled=true;btn.textContent='Installing Telugu OCR…';
  try{const r=await fetch('/api/setup/telugu-ocr/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
   if(d.install)renderTeluguOcrInstall(d.install);
@@ -9064,7 +9061,7 @@ $('accessInfo').innerHTML=
 (lan.length?links(lan):'<div>No LAN address found — check Wi-Fi.</div>')+
 `<h3 style="margin:16px 0 6px">Family over internet (Tailscale)</h3>`+
 (ts.length?links(ts)+'<div style="margin-top:6px">Share this private Tailscale address with family after they join Tailscale; they enter the access code below.</div>'
-:'<ol style="margin:6px 0 0 20px;padding:0"><li>Install Tailscale on this Mac and each family device, and sign in.</li><li>Invite family users or share only this Mac in Tailscale admin.</li><li>Keep the Mac awake/plugged in and Start Telugu Book running.</li><li>Reopen this page; family opens the Tailscale URL shown here and enters the access code.</li></ol>')+
+:'<ol style="margin:6px 0 0 20px;padding:0"><li>Install Tailscale on this Mac and each family device, and sign in.</li><li>Invite family users or share only this Mac in Tailscale admin.</li><li>Keep the computer awake/plugged in and Start Telugu Book running.</li><li>Reopen this page; family opens the Tailscale URL shown here and enters the access code.</li></ol>')+
 `<div class="copyrow" style="margin-top:14px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(d.code)}');toast('Access code copied')">Copy code</button></div>`}catch(e){}}
 $('regenCode').onclick=async()=>{if(!confirm('Regenerate access code? Other devices must enter the new code.'))return;
 await fetch('/api/access/regenerate',{method:'POST'});loadAccess()};
