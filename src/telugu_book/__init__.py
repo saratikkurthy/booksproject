@@ -5,7 +5,7 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-28.52-ocr-only-no-ollama"
+APP_BUILD = "2026-12-28.53-windows-surya-auto-install"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
     "(handwritten notes / mixed printed+handwritten Text PDF mode (Vision primary, Surya cross-check, Tesseract tie-break, [unclear: ...] markers, sample-first); Archive OCR visible: one-click Prefer Archive OCR resume, "
@@ -30,6 +30,11 @@ BUILD_LOG_LINE = (
     "ExecutionPolicy Bypass, no system policy change; "
     ".51 Windows Python auto-install: verified runtime >=3.10, "
     "winget Python 3.12, stop on error, .venv python verified; "
+    ".53 Windows Surya one-click auto-install: Install Surya OCR "
+    "auto-downloads official llama.cpp win-cpu zip to "
+    "%LOCALAPPDATA%\\llama.cpp (winget ggml.llamacpp + VC++ "
+    "runtime fallback), then surya-ocr + ~1.4 GB model, no "
+    "manual WINDOWS.md step; "
     ".52 OCR-only optional Ollama: run.bat -OcrOnly / "
     "run.sh --ocr-only skips Ollama install + models, Text PDF "
     "only works with Tesseract/Surya, Vision+Correction auto-off "

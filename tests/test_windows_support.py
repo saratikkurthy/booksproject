@@ -16,7 +16,7 @@ WIN_ENV = {"ProgramFiles": r"C:\Program Files",
 
 
 def test_build_stamp_52():
-    assert APP_BUILD == "2026-12-28.52-ocr-only-no-ollama"
+    assert APP_BUILD == "2026-12-28.53-windows-surya-auto-install"
 
 
 def test_windows_tool_candidates():

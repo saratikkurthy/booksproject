@@ -13,7 +13,7 @@ LONG = "శ్రద్ధా శాస్త్ర " + "కల్పిత వ�
 
 class FrontMatterV11Tests(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
+        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
 
     @unittest.skipIf(fitz is None, "PyMuPDF unavailable")

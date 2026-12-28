@@ -43,7 +43,7 @@ are kept. Handwritten notes need Vision OCR or Surya.
 
 Same zip, same code as Mac. Everything after setup is done in the
 **Web UI** — no command prompt needed for processing books.
-Build in this zip: **2026-12-28.52-ocr-only-no-ollama** (verify in Step 6).
+Build in this zip: **2026-12-28.53-windows-surya-auto-install** (verify in Step 6).
 
 ## 0. Prerequisites
 
@@ -132,7 +132,7 @@ LibreOffice from libreoffice.org, Ollama from ollama.com — then run
 ## 6. Verify the build
 
 Footer of the Web UI and first Live Log line must show
-**`2026-12-28.52-ocr-only-no-ollama`**. If older: old server still running
+**`2026-12-28.53-windows-surya-auto-install`**. If older: old server still running
 or zip copied without `src` — close the launcher window, re-copy
 everything including `src` (preserve `.venv`/`web-data`), relaunch,
 hard-refresh (Ctrl+F5).
@@ -146,11 +146,12 @@ hard-refresh (Ctrl+F5).
   **Install YouTube tools** (installs yt-dlp + faster-whisper into
   `.venv`, ffmpeg via winget). mlx-whisper is Mac-only; Windows uses
   faster-whisper automatically.
-- **Surya OCR** (optional, ~1.4 GB model): download the llama.cpp
-  Windows release from github.com/ggml-org/llama.cpp/releases, unzip so
-  `llama-server.exe` is in `C:\Program Files\llama.cpp\` (or on PATH),
-  relaunch, then Web UI → **Install Surya OCR**. Tesseract/Vision OCR
-  work without Surya.
+- **Surya OCR** (optional, ~1.4 GB model): Web UI → **Install Surya
+  OCR** — one click, nothing manual. It auto-downloads the official
+  llama.cpp Windows build to `%LOCALAPPDATA%\llama.cpp` (winget
+  fallback), installs `surya-ocr`, downloads the model and verifies.
+  Watch progress/log in the same card; if it fails, click it again.
+  Tesseract OCR works without Surya.
 - **Telugu narration (audio)**: Piper for Windows + a Telugu `te_IN`
   `.onnx` voice; set `TELUGU_BOOK_PIPER_BIN` / `TELUGU_BOOK_PIPER_MODEL`
   environment variables. (macOS `say` does not exist on Windows.)

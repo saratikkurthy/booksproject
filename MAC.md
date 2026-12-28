@@ -34,7 +34,7 @@ notes need Vision OCR or Surya.
 
 Same zip, same code as Windows (see WINDOWS.md). Everything after
 setup is done in the **Web UI** — no command prompt needed for books.
-Build in this zip: **2026-12-28.52-ocr-only-no-ollama** (verify in Step 6).
+Build in this zip: **2026-12-28.53-windows-surya-auto-install** (verify in Step 6).
 
 ## 0. Prerequisites
 
@@ -99,7 +99,7 @@ never port-forward).
 
 ## 6. Verify the build
 
-Footer + first Live Log line: **`2026-12-28.52-ocr-only-no-ollama`**.
+Footer + first Live Log line: **`2026-12-28.53-windows-surya-auto-install`**.
 Older = old server running or `src` not copied — quit launcher,
 re-copy everything including `src` (preserve `.venv`/`web-data`),
 relaunch, hard-refresh (Cmd+Shift+R).

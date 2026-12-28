@@ -12,7 +12,7 @@ from telugu_book.telugu_text import (
 @unittest.skipIf(fitz is None,"PyMuPDF unavailable")
 class FreshTypedPdfTests(unittest.TestCase):
     def test_build_and_defaults(self):
-        self.assertEqual(APP_BUILD,"2026-12-28.52-ocr-only-no-ollama")
+        self.assertEqual(APP_BUILD,"2026-12-28.53-windows-surya-auto-install")
         self.assertIn("typed_pdf",DEFAULT_SCANNED_OUTPUTS)
         self.assertIn("typed_pdf",normalize_scanned_outputs("searchable,typed_pdf"))
     def make_source(self,tmp):
