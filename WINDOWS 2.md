@@ -1,0 +1,145 @@
+# Telugu Book on Windows — step by step (from scratch)
+
+## One command (recommended)
+
+Unzip, open PowerShell in the folder, run:
+
+```powershell
+.\run.ps1
+```
+
+That auto-installs Python, the app, Tesseract, LibreOffice, Ollama and models, runs checks, and launches the Web UI. Smaller PC: `.\run.ps1 -Balanced`. Skip model downloads: `.\run.ps1 -SkipModels`. If PowerShell blocks scripts: `powershell -ExecutionPolicy Bypass -File .\run.ps1`. Manual steps below are the fallback.
+
+Same zip, same code as Mac. Everything after setup is done in the
+**Web UI** — no command prompt needed for processing books.
+Build in this zip: **2026-12-28.49-windows-support** (verify in Step 6).
+
+## 0. Prerequisites
+
+- Windows 10 (21H2+) or Windows 11, 64-bit.
+- RAM: 16 GB minimum for small models; **32 GB+ recommended** for the
+  Quality models (31B/32B). A book that fits the Mac's 64 GB may need a
+  smaller model on a 16 GB PC — pick Balanced/Fast in the Web UI there.
+- Disk: ~10 GB for app + tools, plus model downloads (see Models;
+  Quality set ≈ 73 GB, one model ≈ 16–20 GB). SSD strongly recommended.
+- Internet only for one-time downloads. After that: fully local/offline.
+- Optional NVIDIA GPU helps Ollama/images; CPU-only works, slower.
+
+## 1. Unzip
+
+1. Download `telugu-book-local.zip`.
+2. Right-click → **Extract All** → extract to e.g. `C:\BooksProject`
+   (short path, no OneDrive folder — sync can corrupt checkpoints).
+3. Open the extracted `telugu-book-local` folder. You should see
+   `Start Telugu Book.bat`, `Install-Windows.bat`, `src`, `WINDOWS.md`.
+
+> Updating later: stop the server, unzip the new zip, copy **everything
+> inside** `telugu-book-local` (including `src`) over your folder,
+> Replace, **preserving `.venv` and `web-data`**. Then relaunch and
+> verify the new build in the footer (Step 6).
+
+## 2. One-click install
+
+1. Double-click **`Install-Windows.bat`**.
+   - If Windows SmartScreen warns: **More info → Run anyway**
+     (it is a plain text script; open in Notepad to inspect).
+   - It installs Python 3.12 if missing (then asks you to close and
+     re-run it once), creates `.venv`, installs the app, then installs
+     **Tesseract OCR, LibreOffice, Ollama** via `winget`.
+   - Tesseract installer: if asked, tick **Additional language data →
+     Telugu, Sanskrit, Hindi** (needed packs: `tel`, `san`, `hin`).
+   - Safe to re-run; already-installed parts are skipped.
+2. Wait for `=== Setup done ===`, press a key to close.
+
+Manual alternative (if winget is unavailable): install Python 3.12 from
+python.org (tick *Add python.exe to PATH*), Tesseract from
+github.com/UB-Mannheim/tesseract/wiki (tick Telugu/Sanskrit/Hindi),
+LibreOffice from libreoffice.org, Ollama from ollama.com — then run
+`Install-Windows.bat` again for the `.venv` part.
+
+## 3. Models (one-time downloads)
+
+1. Open **Ollama** from the Start menu; leave it running (tray icon).
+2. Open PowerShell (Start → type `powershell`) and pull what you need.
+   Quality set (same as Mac, ~73 GB total):
+   ```powershell
+   ollama pull gemma4:31b
+   ollama pull gemma4:26b
+   ollama pull qwen3:32b-q4_K_M
+   ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M
+   ```
+   Smaller PC (16 GB): pull only `gemma4:26b` and use Balanced/Fast.
+3. Parallel workers: set environment variable `OLLAMA_NUM_PARALLEL=4`
+   (Settings → search *environment variables* → User variables → New),
+   then quit and reopen Ollama. Match it to Workers in the Web UI.
+
+## 4. Launch
+
+1. Double-click **`Start Telugu Book.bat`**. Leave the black window open.
+2. Browser opens `http://127.0.0.1:8765`. If not, open it manually.
+3. Windows Firewall prompt: **Allow access** (Private networks) — needed
+   only for phone/family access on your Wi-Fi/Tailscale; never
+   port-forward. The page shows an access code for other devices.
+
+## 5. First sample (do this before any full book)
+
+1. **Settings & Access → Setup status**: Tesseract, LibreOffice, Ollama
+   and your model must be green. Fix red items first (Troubleshooting).
+2. Home → **Text PDF only** (fast) or **Telugu Book** (translation).
+3. Select a scanned PDF, tick **Sample first**, use body pages
+   (not cover/contents), Process.
+4. Download the result and check: correct Telugu shaping (no broken
+   conjuncts), dense pages, no `[OCR unclear]` on readable pages.
+5. Only then run the full book. Resume reuses checkpoints after Stop.
+
+## 6. Verify the build
+
+Footer of the Web UI and first Live Log line must show
+**`2026-12-28.49-windows-support`**. If older: old server still running
+or zip copied without `src` — close the launcher window, re-copy
+everything including `src` (preserve `.venv`/`web-data`), relaunch,
+hard-refresh (Ctrl+F5).
+
+## Optional extras
+
+- **Local images**: in PowerShell inside the folder:
+  `.venv\Scripts\python -m pip install -r requirements-images.txt`
+  (large; NVIDIA GPU recommended, CPU very slow). Or untick Images.
+- **YouTube books**: Web UI → Settings & Access → Setup status →
+  **Install YouTube tools** (installs yt-dlp + faster-whisper into
+  `.venv`, ffmpeg via winget). mlx-whisper is Mac-only; Windows uses
+  faster-whisper automatically.
+- **Surya OCR** (optional, ~1.4 GB model): download the llama.cpp
+  Windows release from github.com/ggml-org/llama.cpp/releases, unzip so
+  `llama-server.exe` is in `C:\Program Files\llama.cpp\` (or on PATH),
+  relaunch, then Web UI → **Install Surya OCR**. Tesseract/Vision OCR
+  work without Surya.
+- **Telugu narration (audio)**: Piper for Windows + a Telugu `te_IN`
+  `.onnx` voice; set `TELUGU_BOOK_PIPER_BIN` / `TELUGU_BOOK_PIPER_MODEL`
+  environment variables. (macOS `say` does not exist on Windows.)
+- **Fonts**: bundled Noto Telugu/Devanagari fonts are installed
+  automatically for LibreOffice on first PDF conversion
+  (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`). Nirmala UI (built into
+  Windows) is an automatic fallback.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `.venv missing` on launch | Run `Install-Windows.bat` first. |
+| Python installed but not found | Close window, re-run `Install-Windows.bat` (PATH refresh). |
+| Tesseract not found / `tel` missing | Reinstall Tesseract ticking Telugu/Sanskrit/Hindi, or Web UI → Install Telugu OCR. Verify: `& "C:\Program Files\Tesseract-OCR\tesseract.exe" --list-langs` must list `tel san hin`. |
+| LibreOffice not found | Install from libreoffice.org; expected at `C:\Program Files\LibreOffice\program\soffice.exe`. |
+| Ollama model missing in dropdown | Ollama app running? Model pulled (Step 3)? Dropdown lists only installed models. |
+| Very slow / out of memory | Smaller model (Balanced/Fast), Workers 2, close other apps. 31B+32B together need ~40 GB+. |
+| Port 8765 in use | Another Telugu Book window is running — use that one, or close it first. |
+| Telugu boxes/invisible in PDF | Update to this build, relaunch (fonts auto-install), Resume; check Setup status font line. |
+| Long paths / sync errors | Keep project in `C:\BooksProject`, not OneDrive/Desktop synced folders. |
+| Antivirus blocks `.bat` | Inspect in Notepad, allow-list the folder; scripts only run pip/winget + the app. |
+
+## Mac ↔ Windows
+
+Jobs/checkpoints in `web-data` are portable: copy the whole project
+folder (including `web-data`) between Mac and Windows and Resume —
+checkpoints are reused. Do not run the same job on both at once.
+Model files are per-machine (Ollama store), pull them on each machine.

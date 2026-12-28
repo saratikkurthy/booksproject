@@ -56,6 +56,11 @@ filled from the first PDF outline in a second pass
 See [DESIGN.md](DESIGN.md) for fingerprint/resume rules, failure handling,
 and how each requirement is met.
 
+## Setup: Mac or Windows (same zip)
+
+- **Windows**: step-by-step in [WINDOWS.md](WINDOWS.md) — double-click `Install-Windows.bat`, then `Start Telugu Book.bat`.
+- **Mac**: step-by-step in [MAC.md](MAC.md) — double-click `Start Telugu Book.command` after one-time setup below.
+
 ## Setup on the M2 Max Mac (64 GB)
 
 One-time downloads only: Python packages, Tesseract, LibreOffice, model files.

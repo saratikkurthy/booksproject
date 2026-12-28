@@ -349,16 +349,9 @@ def devanagari_count(text: str) -> int:
 
 
 def find_tesseract() -> str | None:
-    """Tesseract executable, including the usual Homebrew locations
-    (the Web UI server may not inherit a shell PATH)."""
-    found = shutil.which("tesseract")
-    if found:
-        return found
-    for candidate in ("/opt/homebrew/bin/tesseract",
-                      "/usr/local/bin/tesseract"):
-        if Path(candidate).exists():
-            return candidate
-    return None
+    """Tesseract executable (PATH, Homebrew, or Windows Program Files)."""
+    from .platform_support import find_tool
+    return find_tool("tesseract")
 
 
 _LANGS_CACHE: dict = {}
@@ -402,8 +395,8 @@ def telugu_ocr_status() -> dict:
         "languages": langs,
         "setup_hint": (
             "Settings & Access -> Setup status -> Install Telugu OCR "
-            "(on this Mac only) installs Tesseract + the Telugu (tel) "
-            "language pack with Homebrew in one click."),
+            "installs Tesseract + the Telugu (tel) language pack in one "
+            "click (Homebrew on Mac, winget on Windows)."),
     }
 
 
@@ -412,7 +405,7 @@ def _tesseract_or_raise(langs: str) -> str:
     if not tesseract:
         raise RuntimeError(
             "tesseract not found. Open Settings & Access -> Setup "
-            "status -> Install Telugu OCR on this Mac (one click), "
+            "status -> Install Telugu OCR (one click), "
             "then Resume.")
     missing = [x for x in langs.split("+")
                if x and x not in tesseract_languages()]
@@ -420,7 +413,7 @@ def _tesseract_or_raise(langs: str) -> str:
         raise RuntimeError(
             f"Tesseract language pack(s) missing: {', '.join(missing)}. "
             "Open Settings & Access -> Setup status -> Install "
-            "Telugu OCR on this Mac (one click installs tesseract-lang, "
+            "Telugu OCR (one click installs the language packs, "
             "which includes tel), then Resume.")
     return tesseract
 

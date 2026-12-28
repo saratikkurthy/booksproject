@@ -1,6 +1,6 @@
 """One-click Surya OCR setup (Web UI, localhost/admin only).
 
-Fixed argv only: Homebrew ``llama.cpp`` if ``llama-server`` is missing,
+Fixed argv only: Homebrew ``llama.cpp`` on Mac (Windows: llama-server.exe per WINDOWS.md) if ``llama-server`` is missing,
 pip ``surya-ocr`` into the running .venv, then a one-page verification
 run which downloads the ~1.4 GB GGUF model on first use.  Sarat
 approved the download 2026-12-20; no command prompt is needed.
@@ -100,7 +100,7 @@ class SuryaOcrInstaller:
         except Exception as exc:
             self._fail("Surya OCR setup failed: " + sanitize_log_line(
                 f"{type(exc).__name__}: {exc}"),
-                "Check the install log, keep the Mac awake/online, then "
+                "Check the install log, keep the computer awake/online, then "
                 "click Install Surya OCR again.")
 
     def _install(self):
@@ -109,13 +109,17 @@ class SuryaOcrInstaller:
                   f" · llama-server {'✓' if st.get('llama_server') else 'missing'}"
                   f" · model {'✓ cached' if st.get('model_cached') else 'not downloaded yet (~1.4 GB)'}.")
         if not st.get("llama_server"):
+            if sys.platform.startswith("win"):
+                return self._fail(
+                    "llama-server.exe was not found on this Windows PC, so Surya OCR cannot run yet.",
+                    "Follow WINDOWS.md 'Surya OCR (optional)': download llama.cpp Windows release, put llama-server.exe in C:\\Program Files\\llama.cpp or on PATH, relaunch Start Telugu Book.bat, then click Install Surya OCR again. Tesseract/Vision OCR work without Surya.", st)
             brew = self._which("brew")
             if not brew:
                 return self._fail(
                     "Homebrew was not found, so llama.cpp could not be installed automatically.",
                     "Install Homebrew once from https://brew.sh, relaunch Start Telugu Book.command, then click Install Surya OCR again.", st)
             self._update(step="brew", progress=15,
-                         message="Installing llama.cpp with Homebrew… keep the Mac awake.")
+                         message="Installing llama.cpp with Homebrew… keep the computer awake.")
             self._log("Installing llama.cpp with Homebrew…")
             code = self._runner([str(brew), "install", "llama.cpp"],
                                 timeout=BREW_TIMEOUT, on_line=self._log)

@@ -24,7 +24,7 @@ CHART = "\n".join([
 class NeverBlankReadableV25(unittest.TestCase):
     def test_build(self):
         self.assertEqual(APP_BUILD,
-                         "2026-12-25.48-stored-ocr-settings")
+                         "2026-12-28.49-windows-support")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
 
     def test_chart_page_is_readable_best_ocr_kept(self):
