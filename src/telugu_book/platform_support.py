@@ -140,6 +140,7 @@ WINGET_PACKAGES = {
     "ffmpeg": "Gyan.FFmpeg",
     "libreoffice": "TheDocumentFoundation.LibreOffice",
     "ollama": "Ollama.Ollama",
+    "llama-server": "ggml.llamacpp",
 }
 
 

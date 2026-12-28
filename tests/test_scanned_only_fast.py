@@ -16,7 +16,7 @@ def section(view_id, next_id):
 
 class ScannedOnlyFastUiTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.52-ocr-only-no-ollama")
+        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
         self.assertIn(APP_BUILD, INDEX_HTML)
 
     def test_dashboard_and_new_book_fast_card(self):
