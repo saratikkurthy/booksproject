@@ -6,7 +6,7 @@ from telugu_book.telugu_text import TYPED_RENDERER_VERSION, repair_telugu_ocr
 
 class FrontContentsCleanup(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+        self.assertEqual(APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
         self.assertEqual(VOTING_VERSION, 12)
     def test_garbage_stripped(self):

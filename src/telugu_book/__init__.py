@@ -5,7 +5,7 @@ __version__ = "0.1.0"
 # Web UI Settings/footer, so an old server still running after a zip
 # install is immediately obvious (Sarat's YouTube Resume ran old code
 # twice with no way to tell). Bump on every delivered fix.
-APP_BUILD = "2026-12-28.53-windows-surya-auto-install"
+APP_BUILD = "2026-12-28.54-windows-surya-model-cache"
 BUILD_LOG_LINE = (
     f"Telugu Book build: {APP_BUILD} "
     "(handwritten notes / mixed printed+handwritten Text PDF mode (Vision primary, Surya cross-check, Tesseract tie-break, [unclear: ...] markers, sample-first); Archive OCR visible: one-click Prefer Archive OCR resume, "

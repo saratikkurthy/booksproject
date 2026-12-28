@@ -488,7 +488,7 @@ def vision_remedy(model: str, detail: str = "") -> str:
     return (
         f"Vision OCR model {model} is unavailable"
         + (f" ({detail})" if detail else "")
-        + ". Remedy: start Ollama on this Mac and make sure the "
+        + ". Remedy: start Ollama on this computer and make sure the "
         f"model is installed (ollama pull {model}), keep Vision OCR "
         "ticked with that model, then run the 5-page sample again. "
         "The sample was stopped instead of typing Tesseract junk; "
@@ -516,27 +516,76 @@ def _find_llama_server():
 _SURYA_STATUS_CACHE = {"at": 0.0, "value": None}
 _SURYA_STATUS_TTL = 30.0
 
-def _surya_model_cached() -> bool:
-    """Known paths only, shallow globs — never rglob the HF cache
-    (huge/symlinked caches made 'Checking Surya OCR…' hang)."""
+SURYA_GGUF_REPO = "datalab-to/surya-ocr-2.5-gguf"
+SURYA_MODEL_FILES = ("surya-2.5.gguf", "surya-2.5-mmproj.gguf")
+
+def _surya_hub_dirs():
+    """HF hub cache dirs on Mac/Windows (env first, then defaults).
+
+    Windows huggingface_hub defaults to %USERPROFILE%\\.cache\\
+    huggingface\\hub; some installs use %LOCALAPPDATA%\\huggingface.
+    """
     import os
     hubs = []
     for env in ("HUGGINGFACE_HUB_CACHE", "HF_HUB_CACHE"):
         if os.environ.get(env): hubs.append(Path(os.environ[env]))
     if os.environ.get("HF_HOME"):
         hubs.append(Path(os.environ["HF_HOME"]) / "hub")
-    hubs += [Path.home()/".cache/huggingface/hub",
-             Path.home()/"Library/Caches/huggingface/hub",
-             Path.home()/"AppData/Local/huggingface/hub"]
-    checks = [(hub, "models--datalab-to--surya-ocr-2.5/snapshots/*/*.gguf")
-              for hub in hubs]
-    checks += [(Path.home()/".cache"/"surya", "*.gguf"),
-               (Path.home()/".cache"/"surya", "*/*.gguf")]
+    if os.environ.get("XDG_CACHE_HOME"):
+        hubs.append(Path(os.environ["XDG_CACHE_HOME"]) / "huggingface/hub")
+    homes = [Path.home()]
+    for env in ("USERPROFILE", "HOME"):
+        if os.environ.get(env): homes.append(Path(os.environ[env]))
+    for home in homes:
+        hubs += [home/".cache/huggingface/hub",
+                 home/"Library/Caches/huggingface/hub",
+                 home/"AppData/Local/huggingface/hub"]
+    if os.environ.get("LOCALAPPDATA"):
+        local = Path(os.environ["LOCALAPPDATA"])
+        hubs += [local/"huggingface/hub", local/"huggingface"]
+    seen, out = set(), []
+    for h in hubs:
+        if str(h) not in seen:
+            seen.add(str(h)); out.append(h)
+    return out
+
+def _surya_model_cached() -> bool:
+    """Known paths only, shallow globs — never rglob the HF cache
+    (huge/symlinked caches made 'Checking Surya OCR…' hang).
+
+    .54: the GGUF repo is datalab-to/surya-ocr-2.5-gguf (cache dir
+    models--datalab-to--surya-ocr-2.5-gguf); .53 looked for
+    ...-2.5 only, so a downloaded model on Windows always showed
+    model_cached=False.  Also accept blobs/ (Windows HF cache may
+    hold the real file there with snapshot links) and require a
+    non-trivial size so .incomplete partials never count.
+    """
+    import os
+    repos = ("models--datalab-to--surya-ocr-2.5-gguf",
+             "models--datalab-to--surya-ocr-2.5")
+    checks = []
+    for hub in _surya_hub_dirs():
+        for repo in repos:
+            checks += [(hub/repo, "snapshots/*/*.gguf"),
+                       (hub/repo, "snapshots/*/*/*.gguf"),
+                       (hub/repo, "blobs/*")]
+    homes = [Path.home()]
+    if os.environ.get("USERPROFILE"):
+        homes.append(Path(os.environ["USERPROFILE"]))
+    for home in homes:
+        checks += [(home/".cache"/"surya", "*.gguf"),
+                   (home/".cache"/"surya", "*/*.gguf")]
     for root, pattern in checks:
         try:
-            if root.is_dir() and any(f.is_file()
-                                     for f in root.glob(pattern)):
-                return True
+            if not root.is_dir():
+                continue
+            for f in root.glob(pattern):
+                try:
+                    if (f.is_file() and not f.name.endswith(".incomplete")
+                            and f.stat().st_size > 1_000_000):
+                        return True
+                except OSError:
+                    continue
         except Exception:
             continue
     return False
@@ -641,7 +690,8 @@ def surya_transcribe_image(image, timeout=1800, on_line=None) -> str:
     import os, subprocess, tempfile
     if not surya_available():
         raise RuntimeError(SURYA_DOWNLOAD_NOTE)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True) as tmp:
         img_path = Path(tmp) / "page.png"
         image.convert("RGB").save(img_path)
         env = dict(os.environ)
@@ -667,6 +717,15 @@ def surya_transcribe_image(image, timeout=1800, on_line=None) -> str:
             if text.strip():
                 return text
             raise RuntimeError("Surya OCR timed out")
+        try:
+            if proc.poll() is None:
+                proc.kill(); proc.wait(timeout=30)
+        except Exception:
+            pass
+        try:
+            if proc.stdout: proc.stdout.close()
+        except Exception:
+            pass
         text = _parse_surya_results(tmp)
         if text.strip():
             # Results written = success even if Surya force-killed

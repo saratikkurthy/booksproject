@@ -603,7 +603,7 @@ def render_typed_pdf(prepared, output_path, title, chapters,
     last_error = ""
     for scale in (1.0, 0.94, 0.88, 0.82, 0.76, 0.70, 0.64,
                   0.58, 0.52, 0.46, 0.40):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmp = Path(tmp)
             docx_path = tmp / "typed.docx"
             links, headings, sizes = _build_docx(

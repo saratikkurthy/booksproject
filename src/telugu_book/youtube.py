@@ -100,7 +100,7 @@ CODE_TO_LANGUAGE.update({
 LANGUAGE_CODES.update({v: k for k, v in CODE_TO_LANGUAGE.items()})
 
 SETUP_GUIDANCE = (
-    "One-time YouTube setup is missing on this Mac. Open Settings & "
+    "One-time YouTube setup is missing on this computer. Open Settings & "
     "Access → Setup status and click Install YouTube tools (on this "
     "Mac only). That installs yt-dlp and local Whisper into the "
     "Telugu Book environment and ffmpeg (Homebrew on Mac, winget on Windows) when "

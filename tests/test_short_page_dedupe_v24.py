@@ -21,7 +21,7 @@ DEDICATION = (
 
 class ShortPageDedupeV24(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+        self.assertEqual(APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
 
     def test_short_dedication_keeps_clean_only(self):
         out, removed = dedupe_whole_page_versions(DEDICATION)

@@ -763,7 +763,7 @@ def convert_docx_to_pdf(
     # LibreOffice could not see the configured Telugu font (Word falls
     # back, LibreOffice substitutes a Latin font and Telugu disappears).
     # Retry the PDF only with other Telugu fonts; the DOCX stays as-is.
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp)
         for fallback in TELUGU_FONT_FALLBACKS:
             if fallback == telugu_font:

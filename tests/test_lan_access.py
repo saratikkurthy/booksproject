@@ -140,10 +140,10 @@ class LanAccessTests(unittest.TestCase):
         self.assertIn("Regenerate access code", INDEX_HTML)
         self.assertIn("Same Wi-Fi", INDEX_HTML)
         self.assertIn("Family over internet (Tailscale)", INDEX_HTML)
-        self.assertIn("Install Tailscale on this Mac and each family device",
+        self.assertIn("Install Tailscale on this computer and each family device",
                       INDEX_HTML)
-        self.assertIn("share only this Mac in Tailscale admin", INDEX_HTML)
-        self.assertIn("Keep the Mac awake/plugged in", INDEX_HTML)
+        self.assertIn("share only this computer in Tailscale admin", INDEX_HTML)
+        self.assertIn("Keep the computer awake/plugged in", INDEX_HTML)
         self.assertIn("do not port-forward or use Tailscale Funnel",
                       INDEX_HTML)
         self.assertIn("full job control", INDEX_HTML)

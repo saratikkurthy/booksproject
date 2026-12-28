@@ -15,7 +15,7 @@ from telugu_book.web import INDEX_HTML
 
 class ResumePagesFixV45(unittest.TestCase):
     def test_build(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+        self.assertEqual(APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
 
     def test_card_resume_collects_resume_settings(self):
         self.assertIn(

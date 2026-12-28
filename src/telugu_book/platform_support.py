@@ -20,6 +20,23 @@ def is_macos(platform: str | None = None) -> bool:
     return (platform or sys.platform) == "darwin"
 
 
+def device_name(platform: str | None = None) -> str:
+    """User-facing name for the host: never say Mac on Windows."""
+    if is_windows(platform):
+        return "this Windows PC"
+    if is_macos(platform):
+        return "this Mac"
+    return "this computer"
+
+
+def firewall_hint(platform: str | None = None) -> str:
+    if is_windows(platform):
+        return "If Windows Firewall asks, click Allow access."
+    if is_macos(platform):
+        return "If macOS asks, click Allow for incoming connections."
+    return "Allow incoming connections if the firewall asks."
+
+
 def launcher_name(platform: str | None = None) -> str:
     return ("Start Telugu Book.bat" if is_windows(platform)
             else "Start Telugu Book.command")
