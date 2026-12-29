@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_build_stamp_52():
-    assert APP_BUILD == "2026-12-28.53-windows-surya-auto-install"
+    assert APP_BUILD == "2026-12-28.54-windows-surya-model-cache"
 
 
 def test_windows_ocr_only_launcher():

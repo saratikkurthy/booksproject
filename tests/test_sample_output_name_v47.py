@@ -40,7 +40,7 @@ SAMPLE_PAGES = "1-5,51,133,184,405"
 class SampleOutputNameV47(unittest.TestCase):
     def test_build(self):
         self.assertEqual(
-            APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+            APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
 
     def test_sample_resume_keeps_output_name_and_pages(self):
         opts = _options_from(

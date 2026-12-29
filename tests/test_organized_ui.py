@@ -20,7 +20,7 @@ def sidebar():
 
 class OrganizedNavTests(unittest.TestCase):
     def test_build_marker(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+        self.assertEqual(APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
 
     def test_sidebar_grouped_order_each_view_once(self):
         nav = re.findall(r'data-nav="([a-z]+)"', sidebar())

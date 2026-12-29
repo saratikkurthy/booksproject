@@ -157,7 +157,7 @@ class TeluguOcrInstaller:
         brew = self._which("brew")
         if not brew:
             self._fail(
-                "Homebrew was not found on this Mac, so Tesseract + "
+                "Homebrew was not found on this computer, so Tesseract + "
                 "the Telugu (tel) language pack could not be "
                 "installed automatically.",
                 "Install Homebrew once from https://brew.sh (macOS "

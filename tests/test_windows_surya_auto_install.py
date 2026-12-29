@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class WindowsSuryaAutoInstallTests(unittest.TestCase):
     def test_stamp_and_no_manual_step(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+        self.assertEqual(APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
         src = (ROOT/"src/telugu_book/surya_setup.py").read_text()
         self.assertNotIn("llama-server.exe was not found", src)
         self.assertNotIn("Follow WINDOWS.md", src)

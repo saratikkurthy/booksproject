@@ -22,7 +22,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from .vision_ocr import surya_status, surya_transcribe_image
+from .vision_ocr import (SURYA_GGUF_REPO, SURYA_MODEL_FILES,
+                         invalidate_surya_status, surya_status,
+                         surya_transcribe_image)
 from .youtube import find_tool
 from .youtube_setup import _stream_command, sanitize_log_line
 
@@ -266,6 +268,34 @@ class SuryaOcrInstaller:
                 + "; ".join(errors) + ").")
 
 
+    def _download_model(self):
+        """Explicitly download GGUF model+mmproj into HF cache.
+
+        .54: relying on the verification run to download left
+        Windows at model_cached=False when that run died on temp
+        cleanup.  Download first (resumes from cache), verify after.
+        Returns True if the download command succeeded.
+        """
+        code = (
+            "from huggingface_hub import hf_hub_download;"
+            f"repo={SURYA_GGUF_REPO!r};"
+            f"[print(hf_hub_download(repo, f), flush=True) "
+            f"for f in {list(SURYA_MODEL_FILES)!r}]")
+        self._update(step="model", progress=55,
+                     message="Downloading Surya model (~1.4 GB, "
+                             "resumes if interrupted)…")
+        self._log(f"Downloading Surya model {SURYA_GGUF_REPO} "
+                  f"{', '.join(SURYA_MODEL_FILES)}…")
+        rc = self._runner([str(self._python), "-c", code],
+                          timeout=MODEL_TIMEOUT, on_line=self._log)
+        invalidate_surya_status()
+        if rc != 0:
+            self._log("Explicit model download did not finish "
+                      f"(exit {rc}); verification run will retry "
+                      "the download.")
+            return False
+        return True
+
     def _install(self):
         st = self._status(); self._update(setup=st)
         self._log(f"Checking Surya: surya-ocr {'✓' if st.get('surya_cli') else 'missing'}"
@@ -303,7 +333,7 @@ class SuryaOcrInstaller:
             self._log("Installing surya-ocr into .venv (pip)…")
             code = self._runner(
                 [str(self._python), "-m", "pip", "install", "--upgrade",
-                 "surya-ocr"], timeout=PIP_TIMEOUT, on_line=self._log)
+                 "surya-ocr", "huggingface_hub"], timeout=PIP_TIMEOUT, on_line=self._log)
             if code != 0:
                 return self._fail(f"Installing surya-ocr failed (pip exited {code}).",
                     "Check the install log, then click Install Surya OCR again.",
@@ -312,6 +342,9 @@ class SuryaOcrInstaller:
         if not (st.get("surya_cli") and st.get("llama_server")):
             return self._fail("Surya installed but surya_ocr/llama-server was not found afterwards.",
                 "Click Install Surya OCR once more; if it still fails, send the install log.", st)
+        if not st.get("model_cached"):
+            self._download_model()
+            st = self._status()
         self._update(step="model", progress=60,
                      message="Downloading/verifying Surya model (~1.4 GB first time; can take several minutes)…")
         self._log("Verifying Surya on a test page — model already cached, reusing it (no redownload)…"

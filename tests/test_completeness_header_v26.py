@@ -54,7 +54,7 @@ def _blocks(*texts):
 class CompletenessHeaderV26(unittest.TestCase):
     def test_build(self):
         self.assertEqual(APP_BUILD,
-                         "2026-12-28.53-windows-surya-auto-install")
+                         "2026-12-28.54-windows-surya-model-cache")
         self.assertEqual(TYPED_RENDERER_VERSION, 27)
 
     def test_fragment_page_restored_without_duplication(self):

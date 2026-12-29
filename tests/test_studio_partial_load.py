@@ -60,7 +60,7 @@ class StudioPartialLoadTests(unittest.TestCase):
         return job
 
     def test_build_and_ui_error_detail(self):
-        self.assertEqual(APP_BUILD, "2026-12-28.53-windows-surya-auto-install")
+        self.assertEqual(APP_BUILD, "2026-12-28.54-windows-surya-model-cache")
         self.assertIn("Book Studio could not load", INDEX_HTML)
         self.assertIn("running job is unaffected", INDEX_HTML)
         self.assertIn("d.status.message", INDEX_HTML)

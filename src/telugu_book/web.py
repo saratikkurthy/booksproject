@@ -4763,7 +4763,7 @@ button{width:100%;padding:13px;margin-top:12px;font-size:16px;cursor:pointer;bor
 </style></head><body><div class="card">
 <h1>Telugu Book</h1>
 <p>Enter the access code shown in Settings &amp; Access in the Web UI
-on the Mac.</p>
+on this computer.</p>
 __ERROR__
 <form method="post" action="/login">
 <input name="code" autocomplete="one-time-code" autocapitalize="characters"
@@ -4886,7 +4886,7 @@ class WebApp:
         # optional viewer code (hashed) = view/download/chat only.
         # Localhost is always admin. Legacy plaintext editor code file
         # is kept so the code Sarat already shared keeps working and
-        # stays visible in Settings on the Mac.
+        # stays visible in Settings on this computer.
         self.role_store = RoleStore(
             self.manager.data_dir, migrate_legacy=False)
         try:
@@ -5100,7 +5100,7 @@ class WebApp:
                     return True
                 self.send_json(
                     {"error": "View-only access: this action needs the "
-                              "editor code (ask on the Mac in Settings "
+                              "editor code (ask on this computer in Settings "
                               "& Access)"}, 403)
                 return False
 
@@ -5138,7 +5138,7 @@ class WebApp:
                     return True
                 self.send_json(
                     {"error": "Tool installation can only be "
-                              "started on this Mac (localhost). "
+                              "started on this computer (localhost). "
                               "Family/editor/viewer access cannot "
                               "install tools."}, 403)
                 return False
@@ -5230,7 +5230,7 @@ class WebApp:
                                    "viewer_code_set": app.role_store.has_code(
                                        "viewer"),
                                    **access_urls(port)}
-                        if self.is_local:  # code only ever shown on the Mac
+                        if self.is_local:  # code only ever shown on this computer
                             payload["code"] = app.access_code
                         self.send_json(payload)
                     elif path == "/":
@@ -5262,7 +5262,7 @@ class WebApp:
                         payload["can_install_surya_ocr"] = bool(
                             self.is_local and self.role == "admin")
                         payload["surya_ocr"] = surya_status()
-                        # Install log/state is shown only on the Mac.
+                        # Install log/state is shown only on this computer.
                         if self.is_local:
                             payload["youtube_install"] = \
                                 app.youtube_installer.state()
@@ -5465,7 +5465,7 @@ class WebApp:
                             "candidates"))
                     elif path == "/api/backup":
                         # Backup download is editor/admin only: it
-                        # contains every book/checkpoint on the Mac.
+                        # contains every book/checkpoint on this computer.
                         if not self.require_editor("settings"):
                             return
                         try:
@@ -5795,7 +5795,7 @@ class WebApp:
                         return
                     if path == "/api/access/regenerate":
                         if not self.is_local:
-                            self.send_json({"error": "Only on the Mac"}, 403)
+                            self.send_json({"error": "Only on this computer"}, 403)
                             return
                         payload = {}
                         try:
@@ -6872,7 +6872,9 @@ class WebApp:
     def serve(self, host: str = "0.0.0.0", port: int = 8765) -> None:
         self.port = port
         server = ThreadingHTTPServer((host, port), self.handler_class())
-        print(f"Telugu Book web UI on this Mac: http://127.0.0.1:{port}")
+        from .platform_support import device_name, firewall_hint
+        print(f"Telugu Book web UI on {device_name()}: "
+              f"http://127.0.0.1:{port}")
         if host not in {"127.0.0.1", "localhost", "::1"}:
             urls = access_urls(port)
             for url in urls["urls"]:
@@ -6882,14 +6884,13 @@ class WebApp:
                       f"{url}")
             if not urls["tailscale_urls"]:
                 print("Family over internet: install/sign in to "
-                      "Tailscale on this Mac, then restart this server "
+                      "Tailscale on this computer, then restart this server "
                       "to see the private Tailscale address.")
             print(f"Access code for other devices: {self.access_code}")
             print("Private access only: same Wi-Fi or Tailscale. Do not "
                   "port-forward, use Tailscale Funnel, or otherwise "
                   "expose this publicly. Anyone with the code has full "
-                  "job control. If macOS asks, click Allow for "
-                  "incoming connections.")
+                  f"job control. {firewall_hint()}")
         print("Leave this window open. Press Ctrl+C only to stop.")
         print(f"Jobs and outputs are stored under: {self.manager.data_dir.resolve()}")
         try:
@@ -7029,7 +7030,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Local web UI + chatbot for the Telugu book pipeline")
     parser.add_argument("--host", default="0.0.0.0",
                         help="Bind address (default LAN/private Tailscale, access-code "
-                             "protected; 127.0.0.1 = this Mac only)")
+                             "protected; 127.0.0.1 = this computer only)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=Path("web-data"))
     parser.add_argument(
@@ -7551,7 +7552,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="navitem" data-nav="settings"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.9 2.9l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.9-2.9l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.9-2.9l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.9 2.9l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg></span><span class="navlabel">Settings</span></button>
   <button type="button" class="navitem" data-nav="help"><span class="navicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.6-3 4"/><path d="M12 17h.01"/></svg></span><span class="navlabel">Help</span></button>
  </nav>
- <div class="sidefoot"><div class="sidehealth" id="sideHealth">Checking setup…</div>Runs locally on this Mac.<br>Same Wi-Fi / private Tailscale access in Settings.</div>
+ <div class="sidefoot"><div class="sidehealth" id="sideHealth">Checking setup…</div>Runs locally on this computer.<br>Same Wi-Fi / private Tailscale access in Settings.</div>
 </aside>
 <div class="scrim" id="scrim"></div>
 <div class="content">
@@ -7682,7 +7683,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div data-prod-pane="automate" hidden>
    <div class="enh-grid">
     <div class="enh-card"><h3>Watch folder / inbox</h3><div id="inboxStatus" class="muted">Loading…</div>
-     <p class="muted">Drop PDFs into the inbox folder on the Mac, or upload here; new PDFs are queued automatically (already-queued files are skipped).</p>
+     <p class="muted">Drop PDFs into the inbox folder on this computer, or upload here; new PDFs are queued automatically (already-queued files are skipped).</p>
      <input id="inboxFiles" type="file" accept="application/pdf,.pdf" multiple>
      <p data-editor-only><button type="button" id="inboxUpload">Upload &amp; queue PDFs</button>
      <button type="button" class="secondary" id="inboxScan">Scan inbox &amp; queue new</button></p></div>
@@ -7982,7 +7983,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
    <p class="muted">Headings become chapters, paragraphs become Telugu paragraphs. Choose Source language <b>Auto</b> (Telugu-script page → Telugu verse mode, Devanagari page → Hindi, otherwise English), Hindi/English, Sanskrit for Devanagari verse mode, or Telugu for Telugu-script Sanskrit verses. Pages are ignored; use Maximum verses/paragraphs / Sample mode.</p></div>
   <div id="youtubePane" hidden><label>YouTube video or playlist URL</label>
    <input id="youtubeUrl" placeholder="https://www.youtube.com/watch?v=… or https://youtu.be/…">
-   <p class="muted">The video <b>audio</b> is fetched with yt-dlp and transcribed <b>locally</b> on this Mac (Whisper), then translated paragraph-wise into Telugu. Chapters come from YouTube chapters when present, otherwise time sections. A playlist becomes one chapter per video (cap in the Advanced section). Private/age-restricted videos cannot be fetched. Only the link you paste is fetched; transcription/translation stay local.</p>
+   <p class="muted">The video <b>audio</b> is fetched with yt-dlp and transcribed <b>locally</b> on this computer (Whisper), then translated paragraph-wise into Telugu. Chapters come from YouTube chapters when present, otherwise time sections. A playlist becomes one chapter per video (cap in the Advanced section). Private/age-restricted videos cannot be fetched. Only the link you paste is fetched; transcription/translation stay local.</p>
    <label>Transcription model (local Whisper)</label>
    <select id="youtubeTranscriptionModel" data-scope="new" data-option="youtube_transcription_model"><option value="tiny">Tiny — fastest, lowest accuracy · ~75 MB first download</option><option value="base">Base — fast, basic accuracy · ~145 MB first download</option><option value="small">Small — balanced speed/accuracy · ~465 MB first download</option><option value="medium">Medium — slower, better accuracy · ~1.5 GB first download</option><option value="large-v3-turbo">Large v3 Turbo — faster, good for clear speech · ~1.6 GB first download</option><option value="large-v3" selected>Large v3 — recommended for Telugu/Indic, singing &amp; music (slower, best accuracy) · ~3.1 GB first download</option></select>
    <p class="helptext">Large v3 is recommended for Telugu/Indic speech, singing and music; Turbo is faster for clear speech. First use downloads the selected model once (size in the label), then it runs locally/offline. Keep the computer awake. When the title or Source language names a language (e.g. Telugu), transcription is forced to that language with a title-based prompt instead of auto-detect. Captions fast-path, engine, timestamps, playlist cap, section/sample minutes are in the <b>Advanced → YouTube</b> section below.</p>
@@ -8002,7 +8003,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Subtitle (optional)</label><input id="subtitle" data-scope="new" data-option="subtitle" placeholder="అష్టాదశ ఉపపురాణాలలో ఒకటి">
   <label>Source note (optional)</label><input id="sourceNote" data-scope="new" data-option="source_note" placeholder="మూల ప్రతి / manuscript / collection details">
 <div class="stephead"><span class="step">3</span>Model, images &amp; start</div>
-  <label>Processing preset — quality vs speed (sets models below; change individually after)</label><select id="modelPreset" data-model-preset="new"><option value="quality" selected>Quality — best meanings, slowest (large books can take days)</option><option value="balanced">Balanced — faster MoE translation + quality correction</option><option value="fast">Fast — much faster MoE/small models, lower quality, sample first</option><option value="custom">Custom — my own model choices below</option></select><p class="helptext" id="modelPresetHelpNew"></p><label>Local model (new jobs only) — translation model</label><p class="helptext">Recommended: <b>gemma4:31b</b> if installed. Only models installed on this Mac are listed.</p><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
+  <label>Processing preset — quality vs speed (sets models below; change individually after)</label><select id="modelPreset" data-model-preset="new"><option value="quality" selected>Quality — best meanings, slowest (large books can take days)</option><option value="balanced">Balanced — faster MoE translation + quality correction</option><option value="fast">Fast — much faster MoE/small models, lower quality, sample first</option><option value="custom">Custom — my own model choices below</option></select><p class="helptext" id="modelPresetHelpNew"></p><label>Local model (new jobs only) — translation model</label><p class="helptext">Recommended: <b>gemma4:31b</b> if installed. Only models installed on this computer are listed.</p><select id="model" data-scope="new" data-option="model" data-model-role="model"></select>
   <label>Quality model for auto-flagged verses only (optional)</label><select id="qualityModel" data-scope="new" data-option="quality_model" data-model-role="quality_model" data-blank="None (flag only, no re-run)"></select>
   <label>Speed (parallel workers)</label><p class="helptext">Recommended: <b>4</b>. Higher is not always faster and can overload the model.</p><select id="workers" data-scope="new" data-option="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select>
   <label class="check"><input id="images" data-scope="new" data-option="images" type="checkbox" checked> Generate cover + scene images</label>
@@ -8053,7 +8054,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Image style</label><textarea id="ImageStyle" data-scope="new" data-option="image_style" rows="4" placeholder="">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
   <h3>Local LLM server</h3>
   <label>Local LLM backend</label><select id="LlmBackend" data-scope="new" data-option="llm_backend"><option value="ollama" selected>Ollama</option><option value="llamacpp">llama.cpp</option></select>
-  <label>Local LLM URL (this Mac only)</label><input id="LlmUrl" data-scope="new" data-option="llm_url" type="text" value="http://127.0.0.1:11434" placeholder="" >
+  <label>Local LLM URL (this computer only)</label><input id="LlmUrl" data-scope="new" data-option="llm_url" type="text" value="http://127.0.0.1:11434" placeholder="" >
   <label>LLM timeout (seconds)</label><input id="LlmTimeout" data-scope="new" data-option="llm_timeout" type="number" value="900" placeholder="" min="10" max="7200">
   <label>LLM retries</label><input id="LlmRetries" data-scope="new" data-option="llm_retries" type="number" value="3" placeholder="" min="0" max="10">
   <p class="muted">Model dropdowns list models installed in Ollama. With llama.cpp, choose/type the served model name in the main model dropdown if it is listed; the server must be running locally.</p>
@@ -8294,7 +8295,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <label>Image style</label><textarea id="moreImageStyle" data-scope="more" data-option="image_style" rows="4" placeholder="">authentic Hindu devotional miniature painting, Pahari/Rajput miniature style, sacred serene spiritual atmosphere, ancient India, accurate Hindu iconography for the named deity including correct attributes, vahana, weapons and clothing, rishis and devotees in dhoti, angavastram or saree with tilak, sacred thread and rudraksha where appropriate, Hindu temple shikhara or gopuram, diya, lotus, conch and kamandalu only when scene-appropriate, rich natural colour, fine detailed faces and hands, ornate floral border, no text, no letters, no watermark</textarea>
   <h3>Local LLM server</h3>
   <label>Local LLM backend</label><select id="moreLlmBackend" data-scope="more" data-option="llm_backend"><option value="ollama" selected>Ollama</option><option value="llamacpp">llama.cpp</option></select>
-  <label>Local LLM URL (this Mac only)</label><input id="moreLlmUrl" data-scope="more" data-option="llm_url" type="text" value="http://127.0.0.1:11434" placeholder="" >
+  <label>Local LLM URL (this computer only)</label><input id="moreLlmUrl" data-scope="more" data-option="llm_url" type="text" value="http://127.0.0.1:11434" placeholder="" >
   <label>LLM timeout (seconds)</label><input id="moreLlmTimeout" data-scope="more" data-option="llm_timeout" type="number" value="900" placeholder="" min="10" max="7200">
   <label>LLM retries</label><input id="moreLlmRetries" data-scope="more" data-option="llm_retries" type="number" value="3" placeholder="" min="0" max="10">
   <p class="muted">Model dropdowns list models installed in Ollama. With llama.cpp, choose/type the served model name in the main model dropdown if it is listed; the server must be running locally.</p>
@@ -8429,13 +8430,13 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <button type="button" class="secondary" data-settings-tab="version" aria-selected="false">Version &amp; updates</button>
  </div>
  <div class="card" data-settings-panel="health"><h2>Health diagnostics</h2>
-  <p class="muted">One click checks this Mac's local setup (build, tools, models, storage) and shows fix guidance. Nothing is sent to the cloud.</p>
+  <p class="muted">One click checks this computer's local setup (build, tools, models, storage) and shows fix guidance. Nothing is sent to the cloud.</p>
   <button type="button" id="runDiagnostics">Run diagnostics</button>
-  <div id="diagnosticsResult" class="muted" style="margin-top:12px" aria-live="polite">Not run yet. Existing <b>Setup status</b> below still installs YouTube/Telugu OCR tools on this Mac.</div>
+  <div id="diagnosticsResult" class="muted" style="margin-top:12px" aria-live="polite">Not run yet. Existing <b>Setup status</b> below still installs YouTube/Telugu OCR tools on this computer.</div>
  </div>
  <div class="card" data-settings-panel="backup" hidden><h2>Backup &amp; Restore</h2>
   <p class="muted" data-editor-only>Download a ZIP backup of books, checkpoints and settings, or restore one. Restore replaces current data — stop any running book first. Editor/admin only.</p>
-  <p class="muted" data-viewer-only hidden>View-only access cannot download or restore backups. Ask for the editor code on the Mac.</p>
+  <p class="muted" data-viewer-only hidden>View-only access cannot download or restore backups. Ask for the editor code on this computer.</p>
   <div data-editor-only>
    <p><a class="btn" href="/api/backup" id="backupDownload">Download backup ZIP</a></p>
    <label for="restoreFile">Restore from backup ZIP</label>
@@ -8452,7 +8453,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <div id="cleanupResult" class="muted" aria-live="polite"></div>
  </div>
  <div class="card" data-settings-panel="models" hidden><h2>Model manager</h2>
-  <p class="muted">Models installed in local Ollama on this Mac, with sizes and the default used for new books. The New Book dropdowns still list only installed models.</p>
+  <p class="muted">Models installed in local Ollama on this computer, with sizes and the default used for new books. The New Book dropdowns still list only installed models.</p>
   <div id="modelManagerList" class="muted">Loading models…</div>
   <div data-editor-only>
    <label for="modelTestSelect">Test a model (tiny local request)</label>
@@ -8468,7 +8469,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <p data-editor-only><a class="btn" href="/api/telemetry/export.csv">Export CSV</a>
   <a class="btn" href="/api/telemetry/export.json">Export JSON</a>
   <button type="button" class="secondary" id="refreshTelemetry">Refresh</button></p>
-  <p class="muted" data-viewer-only hidden>View-only access can see totals but cannot export telemetry. Ask for the editor code on the Mac.</p>
+  <p class="muted" data-viewer-only hidden>View-only access can see totals but cannot export telemetry. Ask for the editor code on this computer.</p>
  </div>
  <div class="card" data-settings-panel="presets" hidden><h2>Presets &amp; templates</h2>
   <p class="muted">Save the current New Book or Scanned PDF settings as a named preset and re-apply them later. Your last-used settings are also remembered on this device automatically.</p>
@@ -8494,7 +8495,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <span id="notificationStatus" class="muted" aria-live="polite"></span>
  </div>
  <div class="card" data-settings-panel="version" hidden><h2>Version &amp; local update check</h2>
-  <p class="muted">Installed build: <b>__APP_BUILD__</b>. This app is fully local, so there is no cloud update check — updates arrive as a zip you install on this Mac.</p>
+  <p class="muted">Installed build: <b>__APP_BUILD__</b>. This app is fully local, so there is no cloud update check — updates arrive as a zip you install on this computer.</p>
   <button type="button" class="secondary" id="checkBuild">Check installed build</button>
   <div id="buildCheckResult" class="muted" style="margin-top:10px" aria-live="polite"></div>
   <p class="muted">To update: quit the launcher, install everything in the new zip <b>including the src folder</b> while preserving <b>.venv</b> and <b>web-data</b>, relaunch, hard-refresh this page, and confirm the new build above and in the first Live Log line.</p>
@@ -8505,7 +8506,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <button class="secondary" id="refreshHealth" style="margin-top:10px">Recheck</button>
  <div class="installbox" id="youtubeInstallBox">
   <h3>YouTube tools</h3>
-  <p class="muted" style="margin:0">One click installs <b>yt-dlp</b> and <b>local Whisper</b> into this app’s environment and <b>ffmpeg</b> through Homebrew (Mac) / winget (Windows) when available. First install downloads packages and can take several minutes; keep the computer awake. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same failed YouTube job.</p>
+  <p class="muted" style="margin:0">One click installs <b>yt-dlp</b> and <b>local Whisper</b> into this app’s environment and <b>ffmpeg</b> through Homebrew (Mac) / winget (Windows) when available. First install downloads packages and can take several minutes; keep the computer awake. This button works only on this computer — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same failed YouTube job.</p>
   <div class="installprogress"><div class="bar"><i id="youtubeInstallProgress" style="width:0%"></i></div><span id="youtubeInstallPercent">0%</span></div>
   <div id="youtubeInstallStatus" class="muted" role="status">Checking YouTube tools…</div>
   <button id="installYoutubeTools" style="margin-top:12px" disabled>Install YouTube tools</button>
@@ -8513,7 +8514,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  </div>
  <div class="installbox" id="teluguOcrInstallBox">
   <h3>Telugu OCR</h3>
-  <p class="muted" style="margin:0">For the <b>Scanned PDF → Text PDF</b> menu: one click installs <b>Tesseract</b> and the <b>Telugu (tel)</b> language pack (<b>tesseract-lang</b>) through Homebrew. This button works only on this Mac — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same job.</p>
+  <p class="muted" style="margin:0">For the <b>Scanned PDF → Text PDF</b> menu: one click installs <b>Tesseract</b> and the <b>Telugu (tel)</b> language pack (<b>tesseract-lang</b>) through Homebrew (Mac) / winget (Windows). This button works only on this computer — family/editor/viewer access cannot install tools. After success, go to <b>My Books</b> and <b>Resume</b> the same job.</p>
   <div class="installprogress"><div class="bar"><i id="teluguOcrInstallProgress" style="width:0%"></i></div><span id="teluguOcrInstallPercent">0%</span></div>
   <div id="teluguOcrInstallStatus" class="muted" role="status">Checking Telugu OCR…</div>
   <button id="installTeluguOcr" style="margin-top:12px" disabled>Install Telugu OCR</button>
@@ -8531,9 +8532,9 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
  <div id="accessInfo" class="muted">Checking…</div>
  <button class="secondary" id="regenCode" style="margin-top:10px">Regenerate editor code (full control)</button>
  <button class="secondary" id="regenViewerCode" style="margin-top:10px">Generate view-only code</button>
- <p class="muted"><b>Family roles:</b> editor code = full control. View-only code = browse, download, search and chat only — cannot start/stop/delete/regenerate/edit. This Mac is always admin. Codes are shown only here on the Mac, once when generated.</p>
+ <p class="muted"><b>Family roles:</b> editor code = full control. View-only code = browse, download, search and chat only — cannot start/stop/delete/regenerate/edit. This computer is always admin. Codes are shown only here on this computer, once when generated.</p>
  <div id="roleCodeOut" class="muted"></div>
- <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the editor code has full job control; view-only code cannot change anything. Tailscale sharing can reach other services on this Mac unless Tailscale access controls restrict family to this Mac on TCP 8765. If macOS asks about incoming connections, click Allow.</p></details>
+ <p class="muted"><b>Private access only:</b> do not port-forward or use Tailscale Funnel. Anyone with the editor code has full job control; view-only code cannot change anything. Tailscale sharing can reach other services on this computer unless Tailscale access controls restrict family to this computer on TCP 8765. If the firewall asks about incoming connections, click Allow.</p></details>
 </section>
 <section class="view" id="view-help" data-view="help" hidden>
  <div class="card"><h2>Getting started</h2>
@@ -8550,14 +8551,14 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <h3>Keyboard shortcuts</h3>
   <p class="muted"><b>?</b> shortcuts help · <b>/</b> Library search · <b>g</b> then <b>d</b> Home, <b>l</b> Library (Tools), <b>n</b> Telugu Book, <b>s</b> Text PDF only, <b>j</b> My Books, <b>h</b> Help · <b>Esc</b> close dialog.</p>
   <h3>Library, presets, backup</h3>
-  <p class="muted">Library lists all books/scanned/website/YouTube jobs with search and filters; duplicates are badged. Presets in Settings save/re-apply New Book or Scanned settings; last settings are remembered on this device. Backup/Restore, cleanup, bulk delete, preset saving and model testing need the editor code (view-only cannot change anything); this Mac is admin.</p>
+  <p class="muted">Library lists all books/scanned/website/YouTube jobs with search and filters; duplicates are badged. Presets in Settings save/re-apply New Book or Scanned settings; last settings are remembered on this device. Backup/Restore, cleanup, bulk delete, preset saving and model testing need the editor code (view-only cannot change anything); this computer is admin.</p>
  </div>
  <div class="card"><h2>Make a Telugu book</h2><ol class="helpsteps">
   <li>Open <b>Create → Telugu Book</b> and select a PDF file, paste a PDF / archive.org URL, paste a <b>Website URL</b> (public article page), or paste a <b>YouTube URL</b> (video/playlist; audio is transcribed locally, then translated paragraph-wise into Telugu).</li>
-  <li>For a scanned Telugu PDF you only want as text: <b>Create → Text PDF only</b> menu (separate from Telugu Book), choose the PDF file or link, Sample first, Start conversion. The fresh typed PDF (clean typed pages, original layout + preserved images) is the main download and the searchable PDF (original scanned look, smaller) is secondary; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this Mac, then Resume the same job.</li>
+  <li>For a scanned Telugu PDF you only want as text: <b>Create → Text PDF only</b> menu (separate from Telugu Book), choose the PDF file or link, Sample first, Start conversion. The fresh typed PDF (clean typed pages, original layout + preserved images) is the main download and the searchable PDF (original scanned look, smaller) is secondary; TXT is on by default and Word/EPUB/plain-text PDF/page images are optional checkboxes (plain-text PDF is reflowed text, not same look). If the Telugu (tel) OCR pack is missing, use <b>Settings &amp; Access → Setup status → Install Telugu OCR</b> on this computer, then Resume the same job.</li>
   <li>Choose <b>Source language</b>: Sanskrit (Devanagari verses with pratipadartha, tatparyam, vivaranam), Telugu (Telugu-script Sanskrit verses with the same fields, original shown once), Hindi or English (paragraph-wise Telugu translation), or Auto for a website/YouTube. For YouTube every language is paragraph-wise Telugu (Telugu stays Telugu, cleaned).</li>
   <li>For a first test, tick <b>Sample</b>, leave Pages blank and click <b>Pre-check</b> — Pages auto-fills with a 5-page body sample (e.g. 5-9, skipping cover/front matter); verify it, then Process. Or enter explicit body Pages. Blank Pages without Sample means the full book. Website: first 12 paragraphs; YouTube: first minutes.</li>
-  <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this Mac only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
+  <li>YouTube setup: <b>Settings &amp; Access → Setup status → Install YouTube tools</b> (on this computer only) installs yt-dlp, ffmpeg and the local Whisper engine in one click — no command prompt. Watch the install log there; after success, <b>My Books → Resume</b> the same YouTube job. The transcription model downloads once on first use (size shown in New Book → YouTube URL).</li>
   <li>Check model and workers, then click <b>Process</b>.</li>
   <li>Watch progress in <b>Live Log</b>. Select any job in <b>Books / Jobs</b> to see its progress, resume it, or process more pages in the same job.</li>
   <li>Fix any verse/paragraph in <b>Review</b>, save, then Resume in Books / Jobs to rebuild Word/PDF.</li>
@@ -8565,7 +8566,7 @@ body.dark.high-contrast{--muted:#e3eaff;--line:#8fa1d6;--line2:#aebcf0}
   <li>To make bhavam detailed in an already processed book, select the job, open <b>Downloads → Regenerate bhavam</b>, choose model/workers, then <b>Regenerate all bhavam</b> (or one verse in Review). Other fields/images are reused and Word/PDF are rebuilt.</li>
   <li>To redo pictures only, select the processed job, open <b>Downloads → Regenerate images</b>, choose the image preset/style/frequency/size, then <b>Regenerate all images</b> (or cover only / one scene image). Text checkpoints are reused and Word/PDF are rebuilt.</li></ol></div>
  <div class="card"><h2>Monitor from phone or another device</h2>
-  <p class="muted">Open <b>Settings &amp; Access</b> on this Mac. For the same Wi-Fi, share the Same Wi-Fi address. For family in another location, install/sign in to Tailscale on this Mac and each family device, invite family users or share only this Mac in Tailscale admin, then share the Family over internet (Tailscale) address. Keep the computer awake/plugged in and Start Telugu Book running; family opens the Tailscale URL and enters the access code. Do not port-forward or use Funnel. If the Mac sleeps, the page is unreachable until it wakes.</p></div>
+  <p class="muted">Open <b>Settings &amp; Access</b> on this computer. For the same Wi-Fi, share the Same Wi-Fi address. For family in another location, install/sign in to Tailscale on this computer and each family device, invite family users or share only this computer in Tailscale admin, then share the Family over internet (Tailscale) address. Keep the computer awake/plugged in and Start Telugu Book running; family opens the Tailscale URL and enters the access code. Do not port-forward or use Funnel. If the computer sleeps, the page is unreachable until it wakes.</p></div>
  <div class="card"><h2>Good to know</h2><p class="muted">Processing is fully local; meanings are machine drafts. Already-processed pages/verses are reused from checkpoints on Resume. Sample a few pages and approve quality before a full book.</p></div>
 </section>
 </main>
@@ -8637,7 +8638,7 @@ if(j.status==='interrupted')return `Stopped at ${p}% — tap Resume to continue`
 if(['failed','error'].includes(j.status))return 'Something went wrong — see the message below, then Resume';
 return `${j.status} · ${p}%`}
 function nextStepText(j){if(!j)return'Tap <b>Start a New Book</b> above, or pick a book below.';
-if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this Mac awake and plugged in.';
+if(['running','queued','downloading'].includes(j.status))return'<b>What next:</b> wait, or watch Progress. Keep this computer awake and plugged in.';
 if(j.status==='done')return (j.options||{}).conversion_mode==='telugu-text'?(((j.file_sizes||{}).typed_stale||(j.file_sizes||{}).searchable_stale)?'<b>What next:</b> tap Resume to regenerate the fresh typed PDF; the old file is hidden.':'<b>What next:</b> download the fresh typed PDF (clean typed pages, original layout + images).'):'<b>What next:</b> download the Telugu PDF, chat about the book, or regenerate images / detailed bhavam.';
 if(j.status==='interrupted')return'<b>What next:</b> tap Resume — finished pages and verses are kept, only unfinished work continues.';
 if(['failed','error'].includes(j.status))return'<b>What next:</b> read the error in Progress, fix it if needed, then Resume. Finished work is kept.';
@@ -8657,7 +8658,7 @@ if(j.status==='interrupted')return `${kind}: “${j.title}” is stopped at ${p}
 if(['failed','error'].includes(j.status))return `${kind}: “${j.title}” stopped with an error at ${p}%. Finished work is saved.`;
 return `${kind}: “${j.title}” — ${j.status}, ${p}%.`}
 function whatNextText(j){if(!j)return'';
-if(['running','downloading'].includes(j.status))return'What happens next: it keeps working until it finishes. Keep this Mac awake and plugged in. Press Stop if you want the waiting job to run instead — finished work is saved.';
+if(['running','downloading'].includes(j.status))return'What happens next: it keeps working until it finishes. Keep this computer awake and plugged in. Press Stop if you want the waiting job to run instead — finished work is saved.';
 if(j.status==='queued')return'What happens next: it starts by itself when the running job stops or finishes. Nothing to press.';
 if(j.status==='done')return'What happens next: download the PDF below.';
 if(j.status==='interrupted')return'What happens next: press Resume to continue from where it stopped.';
@@ -8794,7 +8795,7 @@ function renderYoutubeInstall(state){
  const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;
  btn.disabled=!canInstallYoutubeTools||!!s.running;
  btn.textContent=s.running?'Installing YouTube tools…':'Install YouTube tools';
- btn.title=canInstallYoutubeTools?'Install yt-dlp, local Whisper and ffmpeg on this Mac':'Install YouTube tools can only be started on this Mac (localhost)';
+ btn.title=canInstallYoutubeTools?'Install yt-dlp, local Whisper and ffmpeg on this computer':'Install YouTube tools can only be started on this computer (localhost)';
  if(s.running&&!youtubeInstallTimer)youtubeInstallTimer=setInterval(pollYoutubeInstall,1500);
  if(!s.running&&youtubeInstallTimer){clearInterval(youtubeInstallTimer);youtubeInstallTimer=null}
 }
@@ -8806,8 +8807,8 @@ async function pollYoutubeInstall(){
  }catch(e){if(youtubeInstallTimer){clearInterval(youtubeInstallTimer);youtubeInstallTimer=null}$('youtubeInstallStatus').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
 }
 async function installYoutubeTools(){
- if(!canInstallYoutubeTools){alert('Install YouTube tools can only be started on this Mac (localhost).');return}
- if(!confirm('Install YouTube tools on this Mac?\n\nThis downloads yt-dlp/local Whisper packages and installs ffmpeg through Homebrew when available. It can take several minutes; keep the computer awake and do not start a book until it finishes.'))return;
+ if(!canInstallYoutubeTools){alert('Install YouTube tools can only be started on this computer (localhost).');return}
+ if(!confirm('Install YouTube tools on this computer?\n\nThis downloads yt-dlp/local Whisper packages and installs ffmpeg through Homebrew (Mac) / winget (Windows) when available. It can take several minutes; keep the computer awake and do not start a book until it finishes.'))return;
  const btn=$('installYoutubeTools');btn.disabled=true;btn.textContent='Installing YouTube tools…';
  try{const r=await fetch('/api/setup/youtube/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
   if(d.install)renderYoutubeInstall(d.install);
@@ -8830,7 +8831,7 @@ function renderTeluguOcrInstall(state){
  const lines=s.log||[];log.hidden=!lines.length;log.textContent=lines.join('\n');if(lines.length)log.scrollTop=log.scrollHeight;
  btn.disabled=!canInstallTeluguOcr||!!s.running;
  btn.textContent=s.running?'Installing Telugu OCR…':'Install Telugu OCR';
- btn.title=canInstallTeluguOcr?'Install Tesseract + Telugu (tel) pack on this Mac':'Install Telugu OCR can only be started on this Mac (localhost)';
+ btn.title=canInstallTeluguOcr?'Install Tesseract + Telugu (tel) pack on this computer':'Install Telugu OCR can only be started on this computer (localhost)';
  if(s.running&&!teluguOcrInstallTimer)teluguOcrInstallTimer=setInterval(pollTeluguOcrInstall,1500);
  if(!s.running&&teluguOcrInstallTimer){clearInterval(teluguOcrInstallTimer);teluguOcrInstallTimer=null}
 }
@@ -8842,8 +8843,8 @@ async function pollTeluguOcrInstall(){
  }catch(e){if(teluguOcrInstallTimer){clearInterval(teluguOcrInstallTimer);teluguOcrInstallTimer=null}$('teluguOcrInstallStatus').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
 }
 async function installTeluguOcr(){
- if(!canInstallTeluguOcr){alert('Install Telugu OCR can only be started on this Mac (localhost).');return}
- if(!confirm('Install Telugu OCR on this Mac?\n\nThis installs Tesseract and the Telugu (tel) language pack (tesseract-lang) through Homebrew. It can take several minutes; keep the computer awake and do not start a book until it finishes.'))return;
+ if(!canInstallTeluguOcr){alert('Install Telugu OCR can only be started on this computer (localhost).');return}
+ if(!confirm('Install Telugu OCR on this computer?\n\nThis installs Tesseract and the Telugu (tel) language pack (tesseract-lang) through Homebrew (Mac) / winget (Windows). It can take several minutes; keep the computer awake and do not start a book until it finishes.'))return;
  const btn=$('installTeluguOcr');btn.disabled=true;btn.textContent='Installing Telugu OCR…';
  try{const r=await fetch('/api/setup/telugu-ocr/install',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();
   if(d.install)renderTeluguOcrInstall(d.install);
@@ -8867,14 +8868,14 @@ async function health(){const o=collectOptions('new');const q=new URLSearchParam
 $('healthDetails').open=d.checks.some(c=>!c.ok&&!c.optional);$('health').innerHTML=d.checks.map(c=>`<div class="${c.ok?'ok':c.optional?'muted':'bad'}">${c.ok?'✓':c.optional?'⚠':'✗'} <b>${esc(c.label)}</b>${c.optional?' (optional)':''} · ${esc(c.detail)}${c.ok||c.optional?'':' — fix this before starting; see Help or ask Muse with this line.'}</div>`).join('');
 const bad=d.checks.filter(c=>!c.ok&&!c.optional);
 const yt=d.youtube||{};canInstallYoutubeTools=!!d.can_install_youtube_tools;youtubeToolsReady=!!yt.audio_ready;
-const yh=$('youtubeSetupHint');if(yh){yh.classList.toggle('ready',youtubeToolsReady);yh.innerHTML=youtubeToolsReady?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ <b>YouTube tools are not installed yet:</b> yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}.<br>${canInstallYoutubeTools?'Install them in one click, then Resume the same YouTube job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install YouTube tools. Family/editor/viewer access cannot install tools.'}${canInstallYoutubeTools?'<br><button type="button" onclick="openYoutubeInstall()">Open Settings to install YouTube tools</button>':''}`}
+const yh=$('youtubeSetupHint');if(yh){yh.classList.toggle('ready',youtubeToolsReady);yh.innerHTML=youtubeToolsReady?`✓ YouTube setup ready: yt-dlp + ffmpeg + ${esc(yt.engine)} (local transcription).`:`⚠ <b>YouTube tools are not installed yet:</b> yt-dlp ${yt.yt_dlp?'✓':'✗'} · ffmpeg ${yt.ffmpeg?'✓':'✗'} · local Whisper ${yt.engine?esc(yt.engine)+' ✓':'✗'}.<br>${canInstallYoutubeTools?'Install them in one click, then Resume the same YouTube job — do not recreate it.':'Ask on this computer to open Settings &amp; Access → Setup status → Install YouTube tools. Family/editor/viewer access cannot install tools.'}${canInstallYoutubeTools?'<br><button type="button" onclick="openYoutubeInstall()">Open Settings to install YouTube tools</button>':''}`}
 renderYoutubeInstall(d.youtube_install);
 const to=d.telugu_ocr||{};canInstallTeluguOcr=!!d.can_install_telugu_ocr;teluguOcrReady=!!(to.tesseract&&to.tel);
-const th=$('teluguOcrSetupHint');if(th){th.hidden=false;th.classList.toggle('ready',teluguOcrReady);th.innerHTML=teluguOcrReady?'✓ Telugu OCR ready: tesseract + Telugu (tel) pack.':`⚠ <b>Telugu OCR is not installed yet:</b> tesseract ${to.tesseract?'✓':'✗'} · Telugu (tel) ${to.tel?'✓':'✗'}.<br>${canInstallTeluguOcr?'Install it in one click, then start/Resume the same job — do not recreate it.':'Ask on the Mac to open Settings &amp; Access → Setup status → Install Telugu OCR. Family/editor/viewer access cannot install tools.'}${canInstallTeluguOcr?'<br><button type="button" onclick="openTeluguOcrInstall()">Open Settings to install Telugu OCR</button>':''}`}
+const th=$('teluguOcrSetupHint');if(th){th.hidden=false;th.classList.toggle('ready',teluguOcrReady);th.innerHTML=teluguOcrReady?'✓ Telugu OCR ready: tesseract + Telugu (tel) pack.':`⚠ <b>Telugu OCR is not installed yet:</b> tesseract ${to.tesseract?'✓':'✗'} · Telugu (tel) ${to.tel?'✓':'✗'}.<br>${canInstallTeluguOcr?'Install it in one click, then start/Resume the same job — do not recreate it.':'Ask on this computer to open Settings &amp; Access → Setup status → Install Telugu OCR. Family/editor/viewer access cannot install tools.'}${canInstallTeluguOcr?'<br><button type="button" onclick="openTeluguOcrInstall()">Open Settings to install Telugu OCR</button>':''}`}
 renderTeluguOcrInstall(d.telugu_ocr_install);
 const so=d.surya_ocr||{};canInstallSurya=!!d.can_install_surya_ocr;suryaReady=!!so.ready;const sc=$('scannedSurya');if(sc&&suryaReady&&!sc.dataset.touched){sc.checked=true;const v=$('scannedVision');if(v&&ollamaModelsAvailable!==false)v.checked=true}const sh2=$('suryaSetupHint');if(sh2)sh2.innerHTML=suryaReady?'✓ installed':'— not installed; <button type="button" onclick="openSuryaInstall()">Install Surya OCR</button>';renderSuryaInstall(d.surya_install);
 ocrOnlyMode=!!d.ocr_only;const sh=$('sideHealth');if(sh){sh.textContent=bad.length?'Setup needs attention':ocrOnlyMode?'OCR-only ready · no Ollama':'Setup ready · local';sh.classList.toggle('bad',!!bad.length)}
-const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:ocrOnlyMode?'✓ OCR-only setup ready — Text PDF only works without Ollama (translation/chat need Ollama + models).':'✓ Setup looks ready on this Mac.'}
+const dh=$('dashHealth');if(dh)dh.innerHTML=bad.length?`⚠ Setup needs attention: ${bad.map(c=>esc(c.label)).join(', ')} — open <b>Settings &amp; Access → Setup status</b>.`:ocrOnlyMode?'✓ OCR-only setup ready — Text PDF only works without Ollama (translation/chat need Ollama + models).':'✓ Setup looks ready on this computer.'}
 $('refreshHealth').onclick=health;$('ImageModel').onchange=health;
 $('model').onchange=()=>localStorage.setItem('teluguBookModel',$('model').value);
 for(const scope of ['new','more']){const backend=document.querySelector(`[data-scope="${scope}"][data-option="llm_backend"]`);const url=document.querySelector(`[data-scope="${scope}"][data-option="llm_url"]`);backend.onchange=()=>{if(backend.value==='llamacpp'&&url.value==='http://127.0.0.1:11434')url.value='http://127.0.0.1:8080';if(backend.value==='ollama'&&url.value==='http://127.0.0.1:8080')url.value='http://127.0.0.1:11434';refreshModels(scope);if(scope==='new')health()};url.onchange=()=>{refreshModels(scope);if(scope==='new')health()}}
@@ -9100,7 +9101,7 @@ $('accessInfo').innerHTML=
 (lan.length?links(lan):'<div>No LAN address found — check Wi-Fi.</div>')+
 `<h3 style="margin:16px 0 6px">Family over internet (Tailscale)</h3>`+
 (ts.length?links(ts)+'<div style="margin-top:6px">Share this private Tailscale address with family after they join Tailscale; they enter the access code below.</div>'
-:'<ol style="margin:6px 0 0 20px;padding:0"><li>Install Tailscale on this Mac and each family device, and sign in.</li><li>Invite family users or share only this Mac in Tailscale admin.</li><li>Keep the computer awake/plugged in and Start Telugu Book running.</li><li>Reopen this page; family opens the Tailscale URL shown here and enters the access code.</li></ol>')+
+:'<ol style="margin:6px 0 0 20px;padding:0"><li>Install Tailscale on this computer and each family device, and sign in.</li><li>Invite family users or share only this computer in Tailscale admin.</li><li>Keep the computer awake/plugged in and Start Telugu Book running.</li><li>Reopen this page; family opens the Tailscale URL shown here and enters the access code.</li></ol>')+
 `<div class="copyrow" style="margin-top:14px">Access code: <b style="font-size:18px;letter-spacing:2px">${esc(d.code)}</b><button type="button" class="secondary" onclick="navigator.clipboard.writeText('${esc(d.code)}');toast('Access code copied')">Copy code</button></div>`}catch(e){}}
 $('regenCode').onclick=async()=>{if(!confirm('Regenerate access code? Other devices must enter the new code.'))return;
 await fetch('/api/access/regenerate',{method:'POST'});loadAccess()};

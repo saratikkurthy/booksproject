@@ -75,9 +75,9 @@ class SuryaStatusInstantTests(unittest.TestCase):
         src = inspect.getsource(_vo._surya_model_cached)
         self.assertNotIn(".rglob(", src)
         with tempfile.TemporaryDirectory() as t:
-            snap = (Path(t)/"models--datalab-to--surya-ocr-2.5"
+            snap = (Path(t)/"models--datalab-to--surya-ocr-2.5-gguf"
                     /"snapshots"/"abc"); snap.mkdir(parents=True)
-            (snap/"surya-2.5.gguf").write_bytes(b"x")
+            (snap/"surya-2.5.gguf").write_bytes(b"x"*1_000_001)
             with _patch.dict(os.environ,
                              {"HUGGINGFACE_HUB_CACHE": t}):
                 self.assertTrue(_vo._surya_model_cached())
