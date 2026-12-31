@@ -1,0 +1,8 @@
+# Optional LOCAL AI photoreal images/video (install once: ./run.sh --ai or .\run.bat --ai)
+# First model use downloads tens of GB. Mac M2 Max 64GB: MPS. Windows: CUDA if present.
+diffusers>=0.37.1
+torch
+transformers
+accelerate
+safetensors
+peft
