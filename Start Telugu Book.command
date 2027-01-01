@@ -27,6 +27,16 @@ else:
     print("YouTube books: yt-dlp + ffmpeg + local Whisper ready.")
 ' 2>/dev/null || true
 fi
+# Replace any old detached Real Video server (it would serve a stale page
+# without progress), then start this build's video maker fresh.
+if [ -x ".venv/bin/python" ] && [ -f "video/app.py" ]; then
+  for pid in $(lsof -ti tcp:8770 2>/dev/null || true); do kill "$pid" 2>/dev/null || true; done
+  sleep 1
+  (nohup bash -c 'while true; do .venv/bin/python video/app.py --web --port 8770 >>/tmp/telugu-real-video.log 2>&1; echo "video server exited, restarting in 2s" >>/tmp/telugu-real-video.log; sleep 2; done' >/dev/null 2>&1 &)
+  sleep 2
+  curl -s http://127.0.0.1:8770/api/health || echo "Real Video maker not confirmed yet - see /tmp/telugu-real-video.log"
+  echo
+fi
 (sleep 2; open "http://127.0.0.1:8765") &
 if [ -x ".venv/bin/telugu-book-web" ]; then
   exec ".venv/bin/telugu-book-web" --host 0.0.0.0 --port 8765
