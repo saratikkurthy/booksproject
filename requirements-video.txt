@@ -1,0 +1,7 @@
+diffusers>=0.37.1
+torch
+transformers
+accelerate
+safetensors
+imageio
+imageio-ffmpeg

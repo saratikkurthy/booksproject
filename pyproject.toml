@@ -3,14 +3,26 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "telugu-animated-video"
+name = "telugu-book-local"
 version = "0.1.0"
-description = "Telugu Word script to short animated video (local, Mac + Windows)"
+description = "Fully local Sanskrit/Hindi scanned PDF to Telugu book (OCR, local LLM, DOCX-first PDF, checkpoint/resume)"
+readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["Pillow>=10.0", "python-docx>=1.1"]
+dependencies = [
+  "PyMuPDF>=1.24",
+  "Pillow>=10",
+  "python-docx>=1.1",
+]
+
+[project.optional-dependencies]
+parser = ["sanskrit-parser"]
+deskew = ["opencv-python-headless>=4.9"]
+images = ["diffusers>=0.30", "torch", "transformers", "accelerate", "safetensors"]
+youtube = ["yt-dlp", "faster-whisper", "mlx-whisper; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [project.scripts]
-telugu-video = "telugu_video.cli:main"
+telugu-book = "telugu_book.cli:main"
+telugu-book-web = "telugu_book.web:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
